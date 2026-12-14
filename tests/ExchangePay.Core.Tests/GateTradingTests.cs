@@ -224,7 +224,7 @@ public class GateTradingTests
         Assert.Empty(classic.Notes);
         Assert.Null(GateClient.AccountMode(Parse("""{"user_id":1234}""")));
         Assert.Equal("1", GateClient.AccountMode(Parse(ClassicAccount)));
-        Assert.Contains(GateExchange.Descriptor.SettlementKeyHints, h => h.Contains("classic mode", StringComparison.Ordinal) && h.Contains("Converting", StringComparison.Ordinal));
+        Assert.Contains(GateExchange.Descriptor.SettlementKeyHints, h => h.Contains("classic mode", StringComparison.Ordinal) && h.Contains("Selling", StringComparison.Ordinal));
     }
 
     [Fact]

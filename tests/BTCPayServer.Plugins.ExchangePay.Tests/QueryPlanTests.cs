@@ -1,4 +1,5 @@
 using System.Globalization;
+using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Controllers;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Hosting;
@@ -90,8 +91,24 @@ public sealed class QueryPlanTests(QueryPlanTests.Database database) : IClassFix
         var plans = (await RecordedAsync()).Periodic;
 
         var list = Assert.Single(plans, p => p.Touches("Deposits") && p.Statement.Text.Contains("\"PaymentId\" IS NULL") &&
+                                             !p.Statement.Text.Contains("\"SettlementCounted\"") &&
                                              p.Statement.Text.TrimStart().StartsWith("SELECT", StringComparison.Ordinal));
         Assert.True(list.Uses(ExchangePayDbContext.PaymentOwedIndex), list.ToString());
+    }
+
+    [Fact]
+    public async Task The_ledgers_sweep_reads_only_the_deposits_whose_count_and_state_disagree()
+    {
+        var plans = (await RecordedAsync()).Periodic;
+
+        // The store's own history, twenty thousand settled payments from before its ledger started, is
+        // in the index of what is not counted, and is not read.
+        var uncounted = Assert.Single(plans, p => p.Statement.Text.Contains("\"SettlementCounted\" IS NULL") &&
+                                                  p.Statement.Text.Contains("\"FirstSeen\" >="));
+        Assert.True(uncounted.Uses(ExchangePayDbContext.UncountedIndex), uncounted.ToString());
+        var miscounted = Assert.Single(plans, p => p.Statement.Text.Contains("\"SettlementCounted\" IS NOT NULL") &&
+                                                   p.Statement.Text.Contains("LIMIT"));
+        Assert.True(miscounted.Uses(ExchangePayDbContext.MiscountedIndex), miscounted.ToString());
     }
 
     [Fact]
@@ -312,6 +329,9 @@ public sealed class QueryPlanTests(QueryPlanTests.Database database) : IClassFix
             deposit[id] = await SentByAsync(async () => Pages.Model<DepositViewModel>(await DepositsPage().Deposit(row.Id)));
         }
 
+        // The store switches settlement on: its ledger starts now, after all of its history.
+        Assert.Empty(await host.Get<SettlementLedger>().SaveSettingsAsync(Store, new SettlementSettings { Enabled = true }, "user-plans"));
+
         // Long enough that every read and every look is due again; the invoice is still open.
         host.Advance(DepositWatcher.FollowInterval + TimeSpan.FromSeconds(1));
         var periodic = await SentByAsync(async () =>
@@ -321,6 +341,7 @@ public sealed class QueryPlanTests(QueryPlanTests.Database database) : IClassFix
             await host.PushHub.SyncAsync();
             await host.Refresher.RunOnceAsync();
             await host.Reconciler.RunAsync();
+            await host.Get<SettlementSweep>().Do(CancellationToken.None);
         });
 
         // The store's first account holds the open invoice's claim; with a second one, two could take the next.

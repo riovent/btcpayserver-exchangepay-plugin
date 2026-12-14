@@ -55,6 +55,27 @@ public class SweepAndKeyTests
     }
 
     [Fact]
+    public void The_sentences_write_numbers_with_a_point_whatever_the_language_of_the_server()
+    {
+        var before = System.Globalization.CultureInfo.CurrentCulture;
+        var comma = (System.Globalization.CultureInfo)System.Globalization.CultureInfo.InvariantCulture.Clone();
+        comma.NumberFormat.NumberDecimalSeparator = ",";
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = comma;
+            var tron = SweepPlanner.Routes("USDT", [Net("tron", 1.5m, min: 10m)], [Net("tron", null)], false);
+            var sent = SweepPlanner.Plan(new SweepPolicy { MaxFeePercent = 5m }, 250.75m, tron);
+            Assert.Equal("Send 249.25 over TRON, fee 1.5.", sent.Reason);
+            var kept = SweepPlanner.Plan(new SweepPolicy { MaxFeePercent = 0.5m }, 250.75m, tron);
+            Assert.Equal("The fee of 1.5 on TRON is more than 0.5% of 249.25.", kept.Reason);
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = before;
+        }
+    }
+
+    [Fact]
     public void Falls_back_to_the_next_route_when_the_cheapest_cannot_carry_the_amount()
     {
         var routes = SweepPlanner.Routes("USDT",

@@ -10,6 +10,7 @@ using BTCPayServer.Logging;
 using BTCPayServer.Payments;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Hosting;
+using BTCPayServer.Plugins.ExchangePay.Payouts;
 using BTCPayServer.Plugins.ExchangePay.Payments;
 using BTCPayServer.Plugins.ExchangePay.Rates;
 using BTCPayServer.Plugins.ExchangePay.Services;
@@ -104,10 +105,10 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
 
     // ---- The report in the log ----------------------------------------------------------------------
 
-    private static IReadOnlyList<LogLine> Report(ExchangePayAssets assets, ExchangePayDefaultRules.Plan? rates = null)
+    private static IReadOnlyList<LogLine> Report(ExchangePayAssets assets, ExchangePayDefaultRules.Plan? rates = null, PayoutSupport? payouts = null)
     {
         var logs = new CapturedLogs();
-        var task = new StartupReport(assets, rates ?? NoRules, logs.For<StartupReport>());
+        var task = new StartupReport(assets, rates ?? NoRules, payouts ?? new PayoutSupport(null), logs.For<StartupReport>());
         Assert.True(task.ExecuteAsync(CancellationToken.None).IsCompletedSuccessfully);
         return logs.Lines;
     }
@@ -824,7 +825,7 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
         lookup.Down = true;
 
         // The way BTCPay Server runs its start-up tasks: one after the other, and an exception ends the start.
-        IStartupTask[] tasks = [ReconcileTask(host), new StartupReport(host.Assets, NoRules, host.Logs.For<StartupReport>())];
+        IStartupTask[] tasks = [ReconcileTask(host), new StartupReport(host.Assets, NoRules, new PayoutSupport(null), host.Logs.For<StartupReport>())];
         foreach (var task in tasks)
             await task.ExecuteAsync(Cancel);
 
@@ -2272,23 +2273,59 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
         await using var server = Register();
         var provider = server.Provider;
 
-        // Four services that run for as long as the server does, each the one instance everything else talks to.
+        // Six services that run for as long as the server does, each the one instance everything else talks to.
         var hosted = provider.GetServices<IHostedService>().ToList();
-        Assert.Equal([typeof(DepositWatcher), typeof(PushHub), typeof(CatalogueRefresher), typeof(InvoiceEventListener)], hosted.Select(s => s.GetType()));
+        Assert.Equal([typeof(DepositWatcher), typeof(PushHub), typeof(CatalogueRefresher), typeof(InvoiceEventListener), typeof(SettlementWorker),
+                typeof(PayoutOffers)],
+            hosted.Select(s => s.GetType()));
         Assert.Same(server.Get<DepositWatcher>(), hosted[0]);
         Assert.Same(server.Get<PushHub>(), hosted[1]);
         Assert.Same(server.Get<CatalogueRefresher>(), hosted[2]);
         Assert.Same(server.Get<InvoiceEventListener>(), hosted[3]);
-        Assert.Equal(4, server.Own.Count(d => d.ServiceType == typeof(IHostedService)));
+        Assert.Same(server.Get<SettlementWorker>(), hosted[4]);
+        Assert.Same(server.Get<PayoutOffers>(), hosted[5]);
+        Assert.Equal(6, server.Own.Count(d => d.ServiceType == typeof(IHostedService)));
 
-        // The releaser, run by BTCPay Server's own launcher of periodic tasks.
-        var scheduled = Assert.Single(provider.GetServices<ScheduledTask>());
-        Assert.Equal((typeof(ReservationReleaser), TimeSpan.FromSeconds(15)), (scheduled.PeriodicTaskType, scheduled.Every));
-        Assert.Same(server.Get<ReservationReleaser>(), provider.GetService(scheduled.PeriodicTaskType));
+        // The releaser, the settlement ledger's sweep and the hourly check, run by BTCPay Server's own launcher of periodic tasks.
+        var scheduled = provider.GetServices<ScheduledTask>().ToList();
+        Assert.Equal(
+            [(typeof(ReservationReleaser), TimeSpan.FromSeconds(15)), (typeof(SettlementSweep), TimeSpan.FromMinutes(5)),
+             (typeof(SettlementHourlyCheck), TimeSpan.FromHours(1))],
+            scheduled.Select(s => (s.PeriodicTaskType, s.Every)));
+        Assert.Same(server.Get<ReservationReleaser>(), provider.GetService(scheduled[0].PeriodicTaskType));
+        Assert.Same(server.Get<SettlementSweep>(), provider.GetService(scheduled[1].PeriodicTaskType));
         Assert.IsAssignableFrom<IPeriodicTask>(server.Get<ReservationReleaser>());
+        Assert.Same(server.Get<SettlementHourlyCheck>(), provider.GetService(scheduled[2].PeriodicTaskType));
+        Assert.IsAssignableFrom<IPeriodicTask>(server.Get<SettlementSweep>());
+        Assert.IsAssignableFrom<IPeriodicTask>(server.Get<SettlementHourlyCheck>());
 
         // Before the server takes requests: first the claims are checked, then the report is written.
         Assert.Equal([typeof(ReconcileStartupTask), typeof(StartupReport)], provider.GetServices<IStartupTask>().Select(t => t.GetType()));
+    }
+
+    [Fact]
+    public async Task The_plugin_registers_one_payout_method_for_every_asset_whose_code_fits()
+    {
+        await using var server = Register(before: s => s.AddSingleton<IPayoutGateway>(new FakePayoutGateway()));
+        var provider = server.Provider;
+        var assets = server.Get<ExchangePayAssets>();
+        var handlers = provider.GetServices<IPayoutHandler>().ToList();
+
+        Assert.True(server.Get<PayoutSupport>().Available);
+        Assert.Equal(assets.All.Where(a => a.Code.Length <= 8).Select(a => $"{a.Code}-EXCHANGEPAY"),
+            handlers.Select(h => h.PayoutMethodId.ToString()));
+        Assert.All(handlers, h => Assert.True(h.PayoutMethodId.ToString().Length <= 20));
+        Assert.Equal(assets.All.Select(a => a.Code).Where(c => c.Length <= 8), handlers.Select(h => h.Currency));
+
+        // BTCPay finds the network it reads when it approves and prices a payout.
+        var dictionary = new BTCPayServer.Payouts.PayoutMethodHandlerDictionary(handlers);
+        var usdt = assets.All.Single(a => a.Code == "USDT");
+        var network = BTCPayServer.Extensions.TryGetNetwork(dictionary, BTCPayServer.Payouts.PayoutMethodId.Parse("USDT-EXCHANGEPAY"));
+        Assert.NotNull(network);
+        Assert.Equal("USDT", network!.NBXplorerNetwork.CryptoCode);
+        Assert.Equal(usdt.Decimals, network.Divisibility);
+        // The network is the handler's own: BTCPay's network provider does not get it.
+        Assert.Empty(server.Own.Where(d => d.ServiceType == typeof(BTCPayNetwork) || d.ServiceType == typeof(BTCPayNetworkBase)));
     }
 
     [Fact]
@@ -2507,8 +2544,11 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
         foreach (var service in Enumerable.Reverse(services))
             await service.StopAsync(Cancel);
 
-        Assert.Equal(3, services.OfType<BackgroundService>().Count());
-        Assert.All(services.OfType<BackgroundService>(), s => Assert.True(s.ExecuteTask!.IsCompletedSuccessfully));
+        Assert.Equal(5, services.OfType<BackgroundService>().Count());
+        // Each has ended, and none with an error. One that is stopped before its work began ends
+        // cancelled: the host starts the work on another thread, which on a busy machine can come
+        // after the stop.
+        Assert.All(services.OfType<BackgroundService>(), s => Assert.True(s.ExecuteTask is { IsCompleted: true, IsFaulted: false }));
         Assert.DoesNotContain(server.Logs.Lines, l => l.Level >= LogLevel.Warning);
     }
 

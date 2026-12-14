@@ -1,0 +1,714 @@
+using System.Globalization;
+using BTCPayServer.Plugins.ExchangePay.Configuration;
+using BTCPayServer.Plugins.ExchangePay.Data;
+using ExchangePay.Core;
+using ExchangePay.Core.Exchanges;
+using ExchangePay.Core.Sweeping;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Newtonsoft.Json;
+using Npgsql;
+
+namespace BTCPayServer.Plugins.ExchangePay.Services;
+
+/// <summary>What planning a transfer of one pool came to.</summary>
+/// <param name="RunId">The run that was made, or null.</param>
+/// <param name="Note">The pool's note: why no run was made, or what was passed over.</param>
+/// <param name="Wait">How long the pool waits when no run was made; null when the planning is simply left to the next pass.</param>
+public sealed record ForwardPlan(string? RunId, string? Note, PlanWait? Wait);
+
+/// <summary>
+/// Transfers to the main account: which pools are sent, over which network, to which
+/// destination and how much, and every check that must hold before a withdrawal leaves. A destination is
+/// an address of the main account. Nothing is ever sent to one that a person has not confirmed, and only
+/// its proof amount is sent until that proof arrived.
+/// </summary>
+public sealed class SettlementForwarding(
+    IDbContextFactory<ExchangePayDbContext> dbFactory,
+    ExchangeClientProvider clients,
+    AccountService accounts,
+    ILogger<SettlementForwarding> logger)
+{
+    public const string SwitchedOffText = "Transfers to the main account are switched off for this store.";
+    public const string NoMainText = "No main account is chosen for this store.";
+    public const string MainGoneText = "The main account is no longer one of this store's main accounts.";
+    public const string MainOffText = "The main account is switched off.";
+    public const string MainKeyRefusedText = "The exchange refused the main account's key. Test the key first.";
+    public const string MainChangedText = "The main account has changed since this transfer was planned.";
+    public const string AccountOffText = "The exchange account is switched off.";
+    public const string MayNotWithdrawText = "The exchange account may not withdraw.";
+    public const string CannotWithdrawText = "The plugin can't withdraw from this exchange account.";
+    public const string KeyRefusedText = "The exchange refused this account's key. Test the key first.";
+    public const string KeyCheckText = "The key of this account does not pass the check for withdrawing. Test the key first.";
+    public const string NoRouteText = "No network with a known withdrawal fee takes {0} from this account to the main account.";
+    public const string WaitsForConfirmText = "The address on {0} (fee {1}) waits for you to confirm it.";
+    public const string NewAddressText = "The main account's address of {0} on {1} was read and waits for you to confirm it.";
+    public const string SuspendedText = "The address on {0} is suspended: {1}";
+    public const string BusyText = "A transfer over {0} is still on its way.";
+    public const string BelowProofText = "The pool holds less than the proof amount ({0} {1}) and its fee on {2}.";
+    public const string ProofTooSmallText = "The proof amount {0} {1} is below the exchange's minimum on {2}.";
+    public const string AddressReadFailedText = "The main account's address could not be read: {0}";
+    public const string AddressChangedText = "The exchange now gives another address.";
+    public const string ReceiverAddressText = "This address belongs to an account that receives payments.";
+    public const string DestinationGoneText = "The address of this transfer was replaced or suspended.";
+    public const string DestinationChangedText = "The address of this transfer is not the one the step was made for.";
+    public const string NoNetworkText = "The exchange no longer allows withdrawals of {0} on {1}.";
+    public const string FeeRoseText = "The withdrawal fee on {0} is now {1}, more than the {2} planned.";
+    public const string CatalogueFailedText = "The account's networks could not be read again: {0}";
+    public const string PlannedText = "Transfer of {0} {1} to the main account planned over {2}, fee {3}.";
+    public const string ProofPlannedText = "Proof transfer of {0} {1} to the main account planned over {2}, fee {3}.";
+    public const string AwaitsApprovalText = " It waits for a person to approve it.";
+
+    /// <summary>A destination's address is read again before a transfer when it was read longer ago than this.</summary>
+    public static readonly TimeSpan AddressServes = TimeSpan.FromHours(1);
+    /// <summary>The sending account's networks are read again before a withdrawal when they are older than this.</summary>
+    public static readonly TimeSpan CatalogueServes = TimeSpan.FromMinutes(10);
+
+    private const string Schema = ExchangePayConstants.DatabaseSchema;
+    private const string PlanLock = "SELECT pg_advisory_xact_lock(hashtext('exchangepay-plan:' || {0}))";
+    private const string LockDestination = $"SELECT * FROM \"{Schema}\".\"SettlementDestinations\" WHERE \"Id\" = {{0}} FOR UPDATE";
+
+    // ---- Who may forward ---------------------------------------------------------------------------
+
+    /// <summary>Why an account's pools are not sent to the main account, or null when they may be.</summary>
+    public static string? WhyNotForwarding(AccountData account, SettlementSettings settings)
+    {
+        if (!settings.Forward)
+            return SwitchedOffText;
+        if (string.IsNullOrEmpty(settings.MainAccountId))
+            return NoMainText;
+        if (!account.Enabled)
+            return AccountOffText;
+        if (!account.MayWithdraw)
+            return MayNotWithdrawText;
+        if (AccountCapabilities.Parse(account.Capabilities) is not { SupportsWithdrawal: true })
+            return CannotWithdrawText;
+        if (account.AuthFailedAt is not null || account.MoneyKeyRefusedAt is not null)
+            return KeyRefusedText;
+        if (!AccountService.CheckStoredKey(account).Ok)
+            return KeyCheckText;
+        return null;
+    }
+
+    /// <summary>
+    /// The store's main account, when it is one and may take a transfer from <paramref name="source"/>: the rule
+    /// that one key never serves both roles is checked again here.
+    /// </summary>
+    internal static async Task<(AccountData? Main, string? Why)> MainAccountAsync(ExchangePayDbContext db, AccountData source, SettlementSettings settings,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(settings.MainAccountId))
+            return (null, NoMainText);
+        var main = await db.Accounts.AsNoTracking()
+            .FirstOrDefaultAsync(a => a.Id == settings.MainAccountId && a.StoreId == source.StoreId && a.Role == AccountRole.Main, cancellationToken);
+        if (main is null)
+            return (null, MainGoneText);
+        if (!main.Enabled)
+            return (null, MainOffText);
+        if (main.AuthFailedAt is not null)
+            return (null, MainKeyRefusedText);
+        var name = ExchangeRegistry.Find(source.Exchange)?.DisplayName ?? source.Exchange;
+        if (await AccountService.RoleConflictAsync(db, source.Exchange, source.AccountUid, source.AccountKey, AccountRole.Receive, source.Id, name,
+                cancellationToken) is { } conflict)
+            return (null, conflict);
+        if (main.AccountKey == source.AccountKey)
+            return (null, AccountService.ReceiveAlsoMainText);
+        return (main, null);
+    }
+
+    /// <summary>
+    /// Whether an address, with its memo, is one that a receiving account was given
+    /// for payments, in its stored addresses or in a reservation that is still active.
+    /// </summary>
+    internal static async Task<bool> BelongsToReceiverAsync(ExchangePayDbContext db, string address, string? memo, CancellationToken cancellationToken)
+    {
+        var wanted = address.Trim().ToLowerInvariant();
+        var wantedMemo = (memo ?? "").Trim();
+        var cached = await (
+            from c in db.AddressCache.AsNoTracking()
+            join a in db.Accounts.AsNoTracking() on c.AccountId equals a.Id
+            where a.Role == AccountRole.Receive && c.Address.ToLower() == wanted
+            select c.Memo).ToListAsync(cancellationToken);
+        var reserved = await db.Reservations.AsNoTracking()
+            .Where(r => r.Active && r.Address != null && r.Address.ToLower() == wanted)
+            .Select(r => r.Memo).ToListAsync(cancellationToken);
+        return cached.Concat(reserved).Any(m => string.Equals((m ?? "").Trim(), wantedMemo, StringComparison.Ordinal));
+    }
+
+    /// <summary>The state a destination is in.</summary>
+    public static DestinationState StateOf(SettlementDestinationData destination) =>
+        destination.ReplacedAt is not null ? DestinationState.Replaced
+        : destination.SuspendedAt is not null ? DestinationState.Suspended
+        : destination.ConfirmedAt is null ? DestinationState.Read
+        : destination.ProvenAt is null ? DestinationState.Confirmed
+        : DestinationState.Proven;
+
+    /// <summary>
+    /// The proof amount a confirmation offers: the larger of the sending accounts' withdrawal
+    /// minimum and the main account's deposit minimum plus the fee, rounded up to the coarsest precision.
+    /// Null when no minimum is known: the person then gives the amount.
+    /// </summary>
+    public static decimal? DefaultProofAmount(IEnumerable<AssetNetwork> sources, AssetNetwork? main)
+    {
+        var known = new List<decimal>();
+        var precision = 8;
+        foreach (var source in sources)
+        {
+            if (source.WithdrawMin is > 0m and var min)
+                known.Add(min);
+            if (main?.MinDeposit is > 0m and var minDeposit)
+                known.Add(minDeposit + (source.WithdrawFee ?? 0m));
+            if (source.WithdrawPrecision is { } p)
+                precision = Math.Min(precision, p);
+        }
+        if (known.Count == 0)
+            return null;
+        return RoundUp(known.Max(), Math.Max(precision, 0));
+    }
+
+    private static decimal RoundUp(decimal value, int decimals)
+    {
+        var down = SweepPlanner.RoundDown(value, decimals);
+        if (down == value)
+            return value;
+        var step = 1m;
+        for (var i = 0; i < Math.Min(decimals, 18); i++)
+            step /= 10m;
+        return down + step;
+    }
+
+    /// <summary>The networks an account allows transfers over: all of them, or those of its list, in its order.</summary>
+    internal static IReadOnlyList<SweepRoute> AllowedRoutes(AccountData account, IReadOnlyList<SweepRoute> routes)
+    {
+        if (string.IsNullOrWhiteSpace(account.ForwardNetworks))
+            return routes;
+        List<string>? allowed;
+        try
+        {
+            allowed = JsonConvert.DeserializeObject<List<string>>(account.ForwardNetworks);
+        }
+        catch (JsonException)
+        {
+            allowed = null;
+        }
+        if (allowed is null || allowed.Count == 0)
+            return routes;
+        return allowed.Select(id => routes.FirstOrDefault(r => string.Equals(r.Source.NetworkId, id, StringComparison.OrdinalIgnoreCase)))
+            .OfType<SweepRoute>().Distinct().ToArray();
+    }
+
+    internal static string NetworkName(AssetNetwork network) => network.NetworkId;
+
+    // ---- Destinations ----------------------------------------------------------------------------
+
+    /// <summary>Reads the main account's address for an asset on a network.</summary>
+    internal async Task<DepositAddress> ReadAddressAsync(AccountData main, string asset, string chain, CancellationToken cancellationToken)
+    {
+        using var limit = new CancellationTokenSource(MoneyRequests.CallLimit);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, cancellationToken);
+        return await clients.GetClient(main).GetDepositAddressAsync(asset, chain, linked.Token);
+    }
+
+    /// <summary>
+    /// What checking a destination before a transfer came to: a refusal (the destination may not be used
+    /// now), and whether that refusal passes with time (a read that failed) rather than needing a person.
+    /// </summary>
+    internal sealed record DestinationCheck(string? Refusal, bool Passes);
+
+    /// <summary>
+    /// Checks a destination before a transfer is planned or sent: its address read
+    /// within the hour (read again otherwise; a changed address or memo suspends it), and not one that a
+    /// receiving account was given (which suspends it too). A read that fails suspends nothing.
+    /// </summary>
+    internal async Task<DestinationCheck> CheckDestinationAsync(SettlementDestinationData destination, AccountData main, CancellationToken cancellationToken)
+    {
+        await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
+        {
+            var now = await db.NowAsync(cancellationToken);
+            if (await BelongsToReceiverAsync(db, destination.Address, destination.Memo, cancellationToken))
+                return new DestinationCheck(await SuspendAsync(destination, ReceiverAddressText, cancellationToken), false);
+            if (now - destination.ReadAt < AddressServes)
+                return new DestinationCheck(null, false);
+        }
+        DepositAddress read;
+        try
+        {
+            read = await ReadAddressAsync(main, destination.Asset, destination.Chain, cancellationToken);
+        }
+        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(e, "Destination {DestinationId}: the main account's address of {Asset} on {Network} could not be read again",
+                destination.Id, destination.Asset, destination.NetworkId);
+            return new DestinationCheck(string.Format(CultureInfo.InvariantCulture, AddressReadFailedText, ErrorText.Describe(e)), true);
+        }
+        if (!SameAddress(read.Address, read.Memo, destination.Address, destination.Memo))
+            return new DestinationCheck(await SuspendAsync(destination, AddressChangedText, cancellationToken), false);
+        await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
+        {
+            var now = await db.NowAsync(cancellationToken);
+            await db.SettlementDestinations.Where(d => d.Id == destination.Id && d.ReplacedAt == null && d.SuspendedAt == null)
+                .ExecuteUpdateAsync(set => set.SetProperty(d => d.ReadAt, now), cancellationToken);
+            destination.ReadAt = now;
+        }
+        return new DestinationCheck(null, false);
+    }
+
+    internal static bool SameAddress(string address, string? memo, string otherAddress, string? otherMemo) =>
+        string.Equals(address.Trim(), otherAddress.Trim(), StringComparison.Ordinal) &&
+        string.Equals((memo ?? "").Trim(), (otherMemo ?? "").Trim(), StringComparison.Ordinal);
+
+    /// <summary>Suspends a destination with the sentence its page prints. Returns that sentence.</summary>
+    private async Task<string> SuspendAsync(SettlementDestinationData destination, string reason, CancellationToken cancellationToken)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(CancellationToken.None);
+        var now = await db.NowAsync(CancellationToken.None);
+        var suspended = await db.SettlementDestinations.Where(d => d.Id == destination.Id && d.SuspendedAt == null && d.ReplacedAt == null)
+            .ExecuteUpdateAsync(set => set
+                .SetProperty(d => d.SuspendedAt, now)
+                .SetProperty(d => d.SuspendedReason, reason), CancellationToken.None);
+        if (suspended == 1)
+            logger.LogWarning("Destination {DestinationId} ({Asset} on {Network} of main account {MainAccountId}) is suspended: {Reason}",
+                destination.Id, destination.Asset, destination.NetworkId, destination.MainAccountId, reason);
+        destination.SuspendedAt ??= now;
+        destination.SuspendedReason ??= reason;
+        return string.Format(CultureInfo.InvariantCulture, SuspendedText, destination.NetworkId, reason);
+    }
+
+    /// <summary>Reads the main account's address of a network for the first time and stores it as <c>Read</c>.</summary>
+    private async Task<SettlementDestinationData?> AddDestinationAsync(AccountData main, string asset, SweepRoute route, CancellationToken cancellationToken)
+    {
+        var read = await ReadAddressAsync(main, asset, route.Destination.Chain, cancellationToken);
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var now = await db.NowAsync(cancellationToken);
+        var destination = new SettlementDestinationData
+        {
+            Id = AccountService.NewId(),
+            StoreId = main.StoreId,
+            MainAccountId = main.Id,
+            MainAccountKey = main.AccountKey,
+            Asset = asset,
+            NetworkId = route.Destination.NetworkId,
+            Chain = route.Destination.Chain,
+            Address = read.Address,
+            Memo = string.IsNullOrWhiteSpace(read.Memo) ? null : read.Memo,
+            ReadAt = now
+        };
+        db.SettlementDestinations.Add(destination);
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+            logger.LogInformation("Store {StoreId}: the main account's address of {Asset} on {Network} was read and waits for a person to confirm it",
+                main.StoreId, asset, route.Destination.NetworkId);
+            return destination;
+        }
+        catch (DbUpdateException e) when (e.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+        {
+            // Another pool of the store read it at the same moment; its row stands.
+            return null;
+        }
+    }
+
+    /// <summary>A new <c>Read</c> row in place of a destination (decision ReplaceDestination); the old row stays as a record.</summary>
+    internal async Task<SettlementDestinationData> ReadReplacementAsync(SettlementDestinationData old, AccountData main, CancellationToken cancellationToken)
+    {
+        var read = await ReadAddressAsync(main, old.Asset, old.Chain, cancellationToken);
+        return new SettlementDestinationData
+        {
+            Id = AccountService.NewId(),
+            StoreId = old.StoreId,
+            MainAccountId = old.MainAccountId,
+            MainAccountKey = old.MainAccountKey,
+            Asset = old.Asset,
+            NetworkId = old.NetworkId,
+            Chain = old.Chain,
+            Address = read.Address,
+            Memo = string.IsNullOrWhiteSpace(read.Memo) ? null : read.Memo
+        };
+    }
+
+    /// <summary>Destinations a transfer is on its way to: an open run towards them, or an arrival still awaited.</summary>
+    internal static Task<List<string>> BusyAsync(ExchangePayDbContext db, IReadOnlyCollection<string> destinationIds, CancellationToken cancellationToken) =>
+        db.SettlementRuns.AsNoTracking()
+            .Where(r => r.DestinationId != null && destinationIds.Contains(r.DestinationId) &&
+                        (r.FinishedAt == null || r.ArrivalState == ArrivalState.Waiting || r.ArrivalState == ArrivalState.Overdue))
+            .Select(r => r.DestinationId!).Distinct().ToListAsync(cancellationToken);
+
+    // ---- Planning ----------------------------------------------------------------------------------
+
+    private sealed record Choice(SweepRoute Route, SettlementDestinationData Destination, decimal Amount, bool IsProof);
+
+    /// <summary>
+    /// Plans a transfer of the pool to the main account: the network, the
+    /// destination and the amount, and inserts the run with its reservation of the amount and the fee.
+    /// The caller has checked the pool, the settings and that the account forwards.
+    /// </summary>
+    internal async Task<ForwardPlan> PlanAsync(SettlementPoolData pool, AccountData account, SettlementSettings settings, CancellationToken cancellationToken)
+    {
+        AccountData main;
+        await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
+        {
+            var (found, why) = await MainAccountAsync(db, account, settings, cancellationToken);
+            if (found is null)
+                return new ForwardPlan(null, $"{SettlementPlanner.KeptText} {why}", PlanWait.Stops);
+            main = found;
+        }
+        var routes = AllowedRoutes(account, SweepPlanner.Routes(pool.Asset, AccountService.ParseCatalogue(account.Catalogue),
+            AccountService.ParseCatalogue(main.Catalogue), account.Exchange == main.Exchange));
+        if (routes.Count == 0)
+            return new ForwardPlan(null, string.Format(CultureInfo.InvariantCulture, NoRouteText, pool.Asset), PlanWait.NeedsMore);
+
+        List<SettlementDestinationData> current;
+        List<string> busy;
+        await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
+        {
+            current = await db.SettlementDestinations.AsNoTracking()
+                .Where(d => d.StoreId == pool.StoreId && d.MainAccountId == main.Id && d.Asset == pool.Asset && d.ReplacedAt == null)
+                .ToListAsync(cancellationToken);
+            busy = await BusyAsync(db, current.Select(d => d.Id).ToArray(), cancellationToken);
+        }
+
+        var notes = new List<string>();
+        var wait = PlanWait.Stops;
+        var mode = ExchangeRegistry.Find(account.Exchange)?.WithdrawFeeMode ?? WithdrawFeeMode.Unknown;
+        Choice? choice = null;
+        foreach (var route in routes)
+        {
+            var network = NetworkName(route.Source);
+            var fee = SettlementPlanner.Plain(route.Fee);
+            var destination = current.FirstOrDefault(d => d.NetworkId == route.Destination.NetworkId);
+            if (destination is null)
+            {
+                try
+                {
+                    destination = await AddDestinationAsync(main, pool.Asset, route, cancellationToken);
+                }
+                catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+                {
+                    logger.LogWarning(e, "Pool {PoolId}: the main account's address of {Asset} on {Network} could not be read", pool.Id, pool.Asset, network);
+                    notes.Add(string.Format(CultureInfo.InvariantCulture, AddressReadFailedText, ErrorText.Describe(e)));
+                    wait = PlanWait.Passes;
+                    continue;
+                }
+                notes.Add(string.Format(CultureInfo.InvariantCulture, NewAddressText, pool.Asset, network));
+                continue;
+            }
+            switch (StateOf(destination))
+            {
+                case DestinationState.Read:
+                    notes.Add(string.Format(CultureInfo.InvariantCulture, WaitsForConfirmText, network, fee));
+                    continue;
+                case DestinationState.Suspended:
+                    notes.Add(string.Format(CultureInfo.InvariantCulture, SuspendedText, network, destination.SuspendedReason));
+                    continue;
+                case DestinationState.Replaced:
+                    continue;
+            }
+            if (busy.Contains(destination.Id))
+            {
+                notes.Add(string.Format(CultureInfo.InvariantCulture, BusyText, network));
+                if (wait == PlanWait.Stops)
+                    wait = PlanWait.Passes;
+                continue;
+            }
+
+            decimal amount;
+            var isProof = StateOf(destination) == DestinationState.Confirmed;
+            if (isProof)
+            {
+                amount = destination.ProofAmount ?? 0m;
+                var smallest = Math.Max(route.Source.WithdrawMin ?? 0m,
+                    (route.Destination.MinDeposit ?? 0m) + (mode == WithdrawFeeMode.OnTop ? 0m : route.Fee));
+                if (amount <= 0m || amount < smallest || SweepPlanner.RoundDown(amount, route.Source.WithdrawPrecision ?? 8) != amount)
+                {
+                    notes.Add(string.Format(CultureInfo.InvariantCulture, ProofTooSmallText, SettlementPlanner.Plain(amount), pool.Asset, network));
+                    continue;
+                }
+                if (pool.Available < amount + route.Fee)
+                {
+                    notes.Add(string.Format(CultureInfo.InvariantCulture, BelowProofText, SettlementPlanner.Plain(amount), pool.Asset, network));
+                    if (wait == PlanWait.Stops)
+                        wait = PlanWait.NeedsMore;
+                    continue;
+                }
+            }
+            else
+            {
+                var policy = new SweepPolicy
+                {
+                    MinAmount = pool.Asset == SettlementSql.TargetOf(account, settings) ? settings.ForwardMinAmount : 0m,
+                    KeepAmount = 0m,
+                    MaxFeePercent = settings.ForwardMaxFeePercent
+                };
+                var decision = SweepPlanner.Plan(policy, pool.Available, [route]);
+                if (!decision.ShouldSweep)
+                {
+                    notes.Add(decision.Reason);
+                    if (wait == PlanWait.Stops)
+                        wait = PlanWait.NeedsMore;
+                    continue;
+                }
+                amount = decision.Amount;
+            }
+
+            // Only a destination that is about to be used is read again: reads of the main account are few.
+            var check = await CheckDestinationAsync(destination, main, cancellationToken);
+            if (check.Refusal is { } refused)
+            {
+                notes.Add(refused);
+                if (check.Passes)
+                    wait = PlanWait.Passes;
+                continue;
+            }
+            choice = new Choice(route, destination, amount, isProof);
+            break;
+        }
+        if (choice is null)
+            return new ForwardPlan(null, string.Join(" ", notes.Distinct()), wait);
+        return await InsertAsync(pool, account, main, choice, mode, notes, cancellationToken);
+    }
+
+    private async Task<ForwardPlan> InsertAsync(SettlementPoolData pool, AccountData account, AccountData main, Choice choice, WithdrawFeeMode mode,
+        List<string> passedOver, CancellationToken cancellationToken)
+    {
+        var fee = choice.Route.Fee;
+        var amount = choice.Amount;
+        try
+        {
+            return await SettlementSql.TransactAsync(dbFactory, async db =>
+            {
+                await db.Database.ExecuteSqlRawAsync(PlanLock, [pool.StoreId], cancellationToken);
+                var settings = await SettlementSql.SettingsAsync(db, pool.StoreId, share: true, cancellationToken);
+                var held = (await db.Accounts.FromSqlRaw(SettlementSql.ShareAccount, account.Id).AsNoTracking().ToListAsync(cancellationToken)).FirstOrDefault();
+                if (!settings.Enabled)
+                    return new ForwardPlan(null, SettlementPlanner.SwitchedOffText, PlanWait.Stops);
+                if (held is null)
+                    return new ForwardPlan(null, SettlementPlanner.AccountGoneText, PlanWait.Stops);
+                if (WhyNotForwarding(held, settings) is { } notForwarding)
+                    return new ForwardPlan(null, $"{SettlementPlanner.KeptText} {notForwarding}", PlanWait.Stops);
+                if (settings.MainAccountId != main.Id)
+                    return new ForwardPlan(null, null, null);
+                var storeScope = SettlementPauseData.StoreScope(pool.StoreId);
+                var accountScope = SettlementPauseData.AccountScope(pool.AccountKey);
+                if (await db.SettlementPauses.AnyAsync(p => p.LiftedAt == null && (p.Scope == storeScope || p.Scope == accountScope), cancellationToken))
+                    return new ForwardPlan(null, SettlementPlanner.PausedText, PlanWait.Stops);
+
+                var current = (await db.SettlementPools.FromSqlRaw(SettlementSql.LockPool, pool.Id).AsNoTracking().ToListAsync(cancellationToken)).Single();
+                if (current.Shortfall > 0m)
+                    return new ForwardPlan(null, string.Format(CultureInfo.InvariantCulture, SettlementPlanner.ShortfallText,
+                        SettlementPlanner.Plain(current.Shortfall), current.Asset), PlanWait.Stops);
+                if (current.Available < amount + fee)
+                    return new ForwardPlan(null, null, null);
+                var destination = (await db.SettlementDestinations.FromSqlRaw(LockDestination, choice.Destination.Id).ToListAsync(cancellationToken)).Single();
+                var state = StateOf(destination);
+                if (state != (choice.IsProof ? DestinationState.Confirmed : DestinationState.Proven) ||
+                    (await BusyAsync(db, [destination.Id], cancellationToken)).Count > 0)
+                    return new ForwardPlan(null, null, null);
+
+                if (await db.Database.ExecuteSqlRawAsync(SettlementSql.Reserve, [pool.Id, amount + fee], cancellationToken) != 1)
+                    return new ForwardPlan(null, null, null);
+                var now = await db.NowAsync(cancellationToken);
+                var manual = settings.ForwardApproval == ForwardApproval.Manual;
+                var run = new SettlementRunData
+                {
+                    Id = AccountService.NewId(),
+                    StoreId = pool.StoreId,
+                    AccountId = held.Id,
+                    AccountKey = pool.AccountKey,
+                    HoldKey = AccountService.HoldKey(held),
+                    Kind = SettlementRunKind.Forward,
+                    Asset = pool.Asset,
+                    PoolId = pool.Id,
+                    Amount = amount,
+                    ReservedAmount = amount + fee,
+                    State = manual ? SettlementRunState.AwaitingApproval : SettlementRunState.Ready,
+                    Reason = "",
+                    IsProof = choice.IsProof,
+                    DestinationId = destination.Id,
+                    ExpectedArrival = mode switch
+                    {
+                        WithdrawFeeMode.OnTop => amount,
+                        WithdrawFeeMode.FromAmount => amount - fee,
+                        _ => null
+                    },
+                    ArrivalState = ArrivalState.None,
+                    CreatedAt = now,
+                    UpdatedAt = now
+                };
+                db.SettlementRuns.Add(run);
+                if (choice.IsProof)
+                    destination.ProofRunId = run.Id;
+                await db.SaveChangesAsync(cancellationToken);
+                var network = NetworkName(choice.Route.Source);
+                var note = string.Format(CultureInfo.InvariantCulture, choice.IsProof ? ProofPlannedText : PlannedText,
+                               SettlementPlanner.Plain(amount), pool.Asset, network, SettlementPlanner.Plain(fee)) +
+                           (manual ? AwaitsApprovalText : "") +
+                           (passedOver.Count > 0 ? " " + string.Join(" ", passedOver.Distinct()) : "");
+                await db.SettlementPools.Where(p => p.Id == pool.Id).ExecuteUpdateAsync(set => set
+                    .SetProperty(p => p.PlanAfter, (DateTimeOffset?)null)
+                    .SetProperty(p => p.PlanNote, note), cancellationToken);
+                logger.LogInformation("Store {StoreId}: run {RunId} sends {Amount} {Asset} from account {AccountKey} to the main account over {Network}, fee {Fee}{Proof}{Manual}",
+                    pool.StoreId, run.Id, amount, pool.Asset, pool.AccountKey, network, fee, choice.IsProof ? " (proof)" : "", manual ? ", waiting for approval" : "");
+                return new ForwardPlan(run.Id, null, null);
+            }, cancellationToken);
+        }
+        catch (DbUpdateException e) when (e.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+        {
+            return new ForwardPlan(null, null, null);
+        }
+    }
+
+    // ---- Sending ----------------------------------------------------------------------------------
+
+    /// <summary>Why a <c>Ready</c> transfer is cancelled before its withdrawal is made: the account, the main account, its destination.</summary>
+    internal async Task<string?> WhyNotStartingAsync(SettlementRunData run, AccountData account, SettlementSettings settings, CancellationToken cancellationToken)
+    {
+        if (WhyNotForwarding(account, settings) is { } why)
+            return why;
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var (main, notMain) = await MainAccountAsync(db, account, settings, cancellationToken);
+        if (main is null)
+            return notMain;
+        var destination = await db.SettlementDestinations.AsNoTracking().FirstOrDefaultAsync(d => d.Id == run.DestinationId, cancellationToken);
+        if (destination is null || destination.MainAccountId != main.Id)
+            return MainChangedText;
+        var state = StateOf(destination);
+        if (state is not (DestinationState.Confirmed or DestinationState.Proven) || (state == DestinationState.Confirmed && !run.IsProof))
+            return DestinationGoneText;
+        return null;
+    }
+
+    /// <summary>The withdrawal step of a transfer, made from its destination and the sending account's network.</summary>
+    internal async Task<(SettlementStepData? Draft, string? Why)> WithdrawalAsync(SettlementRunData run, AccountData account, CancellationToken cancellationToken)
+    {
+        SettlementDestinationData? destination;
+        await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
+            destination = await db.SettlementDestinations.AsNoTracking().FirstOrDefaultAsync(d => d.Id == run.DestinationId, cancellationToken);
+        if (destination is null)
+            return (null, DestinationGoneText);
+        var network = AccountService.ParseCatalogue(account.Catalogue)
+            .FirstOrDefault(n => string.Equals(n.Asset, run.Asset, StringComparison.OrdinalIgnoreCase) && n.NetworkId == destination.NetworkId);
+        if (network is not { WithdrawEnabled: true })
+            return (null, string.Format(CultureInfo.InvariantCulture, NoNetworkText, run.Asset, destination.NetworkId));
+        return (new SettlementStepData
+        {
+            Seq = 1,
+            Kind = SettlementStepKind.Withdraw,
+            Asset = run.Asset,
+            Amount = run.Amount,
+            FromWallet = WalletKind.Funding,
+            Chain = network.Chain,
+            NetworkId = destination.NetworkId,
+            Address = destination.Address,
+            Memo = destination.Memo,
+            PlannedFee = run.ReservedAmount - run.Amount
+        }, null);
+    }
+
+    /// <summary>
+    /// The checks just before a withdrawal to the main account is sent: one key never serving both roles, the address not one a receiving account was given, the
+    /// main account still the store's, the same destination neither suspended nor replaced and read within
+    /// the hour, and the network still taking withdrawals for no more than the fee that was planned. A
+    /// refusal cancels the step; a read that fails throws, and the step is tried again in a minute.
+    /// </summary>
+    internal Func<SettlementStepData, CancellationToken, Task<SendCheckResult>> SendCheck(SettlementRunData run) =>
+        async (step, cancellationToken) =>
+        {
+            AccountData? account;
+            SettlementSettings settings;
+            SettlementDestinationData? destination;
+            AccountData? main;
+            string? notMain;
+            await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
+            {
+                settings = await SettlementSql.SettingsAsync(db, run.StoreId, share: false, cancellationToken);
+                account = await db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == run.AccountId, cancellationToken);
+                if (account is null)
+                    return new SendCheckResult(SettlementPlanner.AccountGoneText, null);
+                if (WhyNotForwarding(account, settings) is { } why)
+                    return new SendCheckResult(why, null);
+                (main, notMain) = await MainAccountAsync(db, account, settings, cancellationToken);
+                destination = await db.SettlementDestinations.AsNoTracking().FirstOrDefaultAsync(d => d.Id == run.DestinationId, cancellationToken);
+            }
+            if (main is null)
+                return new SendCheckResult(notMain, null);
+            if (destination is null || destination.MainAccountId != main.Id)
+                return new SendCheckResult(MainChangedText, null);
+            var state = StateOf(destination);
+            if (state is not (DestinationState.Confirmed or DestinationState.Proven) || (state == DestinationState.Confirmed && !run.IsProof))
+                return new SendCheckResult(DestinationGoneText, null);
+            if (step.Address is null || !SameAddress(step.Address, step.Memo, destination.Address, destination.Memo) || step.NetworkId != destination.NetworkId)
+                return new SendCheckResult(DestinationChangedText, null);
+            var checkedDestination = await CheckDestinationAsync(destination, main, cancellationToken);
+            if (checkedDestination.Refusal is { } refused)
+            {
+                if (checkedDestination.Passes)
+                    throw new InvalidOperationException(refused);
+                return new SendCheckResult(refused, null);
+            }
+
+            if (account.CatalogueAt is not { } readAt || DateTimeOffset.UtcNow - readAt > CatalogueServes)
+            {
+                if (await accounts.RefreshCatalogueInBackgroundAsync(account.Id, cancellationToken) is { } failed)
+                    throw new InvalidOperationException(string.Format(CultureInfo.InvariantCulture, CatalogueFailedText, failed));
+                await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+                account = await db.Accounts.AsNoTracking().FirstAsync(a => a.Id == run.AccountId, cancellationToken);
+            }
+            var network = AccountService.ParseCatalogue(account.Catalogue)
+                .FirstOrDefault(n => string.Equals(n.Asset, step.Asset, StringComparison.OrdinalIgnoreCase) && n.NetworkId == step.NetworkId);
+            if (network is not { WithdrawEnabled: true, WithdrawFee: >= 0m })
+                return new SendCheckResult(string.Format(CultureInfo.InvariantCulture, NoNetworkText, step.Asset, step.NetworkId), null);
+            if (network.WithdrawFee > (step.PlannedFee ?? 0m))
+                return new SendCheckResult(string.Format(CultureInfo.InvariantCulture, FeeRoseText, step.NetworkId,
+                    SettlementPlanner.Plain(network.WithdrawFee.Value), SettlementPlanner.Plain(step.PlannedFee ?? 0m)), null);
+            return new SendCheckResult(null, null);
+        };
+
+    /// <summary>A transfer that ended without a withdrawal leaves its destination's proof open for the next one.</summary>
+    internal static Task ClearProofAsync(ExchangePayDbContext db, SettlementRunData run, CancellationToken cancellationToken) =>
+        db.SettlementDestinations.Where(d => d.Id == run.DestinationId && d.ProofRunId == run.Id && d.ProvenAt == null)
+            .ExecuteUpdateAsync(set => set.SetProperty(d => d.ProofRunId, (string?)null), cancellationToken);
+
+    /// <summary>
+    /// Whether the stored network of a transfer still fits it, for its approval: the network
+    /// takes withdrawals for no more than the fee that was planned, and the destination may take it.
+    /// </summary>
+    internal static async Task<string?> WhyNotApprovedAsync(ExchangePayDbContext db, SettlementRunData run, CancellationToken cancellationToken)
+    {
+        var account = await db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == run.AccountId, cancellationToken);
+        if (account is null)
+            return SettlementPlanner.AccountGoneText;
+        var settings = await SettlementSql.SettingsAsync(db, run.StoreId, share: false, cancellationToken);
+        if (WhyNotForwarding(account, settings) is { } why)
+            return why;
+        var destination = await db.SettlementDestinations.AsNoTracking().FirstOrDefaultAsync(d => d.Id == run.DestinationId, cancellationToken);
+        if (destination is null || destination.MainAccountId != settings.MainAccountId)
+            return MainChangedText;
+        var state = StateOf(destination);
+        if (state is not (DestinationState.Confirmed or DestinationState.Proven) || (state == DestinationState.Confirmed && !run.IsProof))
+            return DestinationGoneText;
+        var network = AccountService.ParseCatalogue(account.Catalogue)
+            .FirstOrDefault(n => string.Equals(n.Asset, run.Asset, StringComparison.OrdinalIgnoreCase) && n.NetworkId == destination.NetworkId);
+        var planned = run.ReservedAmount - run.Amount;
+        if (network is not { WithdrawEnabled: true, WithdrawFee: >= 0m })
+            return string.Format(CultureInfo.InvariantCulture, NoNetworkText, run.Asset, destination.NetworkId);
+        if (network.WithdrawFee > planned)
+            return string.Format(CultureInfo.InvariantCulture, FeeRoseText, destination.NetworkId,
+                SettlementPlanner.Plain(network.WithdrawFee.Value), SettlementPlanner.Plain(planned));
+        return null;
+    }
+}
+
+/// <summary>The states of a destination.</summary>
+public enum DestinationState
+{
+    /// <summary>Read from the main account; nothing is sent until a person confirms it.</summary>
+    Read,
+    /// <summary>Confirmed; only the proof amount is sent.</summary>
+    Confirmed,
+    /// <summary>The proof arrived; ordinary transfers are sent.</summary>
+    Proven,
+    /// <summary>Something did not fit; nothing is sent.</summary>
+    Suspended,
+    /// <summary>Another row took its place; nothing is sent.</summary>
+    Replaced
+}

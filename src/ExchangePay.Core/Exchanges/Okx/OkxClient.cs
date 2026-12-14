@@ -399,7 +399,7 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
     }
 
     /// <summary>Raw status of a request that OKX named itself and that its answer to a lookup does not hold.</summary>
-    internal const string NotListed = "not listed";
+    internal const string NotListed = ExchangeLookup.NotListed;
 
     /// <summary>
     /// Reads the entry a lookup found. An entry that cannot be read does not tell where the request stands.

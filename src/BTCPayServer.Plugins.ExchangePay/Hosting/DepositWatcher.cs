@@ -305,6 +305,28 @@ public sealed class DepositWatcher(
     }
 
     /// <summary>
+    /// Waits for what the looks started and did not wait for: the reads that are under way and the pass
+    /// over the payments that were never written. For tests that run the watcher as the server does. A
+    /// test that ends while such work goes on leaves it writing, into the settlement ledger too, while
+    /// the next test empties the tables.
+    /// </summary>
+    internal async Task StartedWorkAsync()
+    {
+        var work = new List<Task>();
+        foreach (var state in _states.Values)
+        {
+            lock (state)
+            {
+                if (state.Read is { } read)
+                    work.Add(read);
+            }
+        }
+        if (_owedPass is { } pass)
+            work.Add(pass);
+        await Task.WhenAll(work);
+    }
+
+    /// <summary>
     /// Writes the payments of deposits that belong to an invoice, are final at the exchange and have no
     /// payment on record. Such a deposit is not returned by any read once its invoice is no longer
     /// watched, and it needs none: everything the payment says is stored. Bounded like the follow of

@@ -64,7 +64,7 @@ public static class KeyPolicy
         return new KeyCheckResult(errors, warnings);
     }
 
-    /// <summary>A key that sweeps must be able to withdraw and must be locked to the server's IP address.</summary>
+    /// <summary>A key that sends funds out must be able to withdraw and must be locked to the server's IP address.</summary>
     public static KeyCheckResult CheckSweepKey(KeyPermissionReport report)
     {
         ArgumentNullException.ThrowIfNull(report);
@@ -73,7 +73,7 @@ public static class KeyPolicy
         if (report.CanRead == false)
             errors.Add("This key can't read the account.");
         if (report.CanWithdraw == false)
-            errors.Add("This key can't withdraw, so it can't sweep.");
+            errors.Add("This key can't withdraw, so it can't send funds out.");
         if (report.IpRestricted == false)
             errors.Add("This key isn't restricted to an IP address. Restrict it to your server's IP address first.");
         if (report.IpRestricted is null)
@@ -106,8 +106,8 @@ public static class KeyPolicy
         return new KeyCheckResult(errors, warnings);
     }
 
-    // A key that sells and sends funds out needs both rights and, like a sweep key, the IP restriction.
-    // Where a rule is also a rule of the sweep key or of the trade key, it has that key's text, so one
+    // A key that sells and sends funds out needs both rights and, like a key that only sends funds out, the IP restriction.
+    // Where a rule is also a rule of that key or of the trade key, it has that key's text, so one
     // fault reads the same whatever else the account does.
     private static KeyCheckResult CheckTradeAndWithdrawKey(KeyPermissionReport report)
     {
@@ -118,7 +118,7 @@ public static class KeyPolicy
         if (report.CanTrade == false)
             errors.Add("This key can't trade, so it can't sell.");
         if (report.CanWithdraw == false)
-            errors.Add("This key can't withdraw, so it can't sweep.");
+            errors.Add("This key can't withdraw, so it can't send funds out.");
         if (report.IpRestricted == false)
             errors.Add("This key isn't restricted to an IP address. Restrict it to your server's IP address first.");
         if (report.CanTrade is null)

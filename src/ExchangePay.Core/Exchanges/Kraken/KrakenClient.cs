@@ -652,7 +652,7 @@ public sealed class KrakenClient(
             if (string.Equals(row.Str("refid"), referenceId, StringComparison.Ordinal))
                 return ParseWithdrawal(row, referenceId);
         }
-        return new WithdrawalStatus { WithdrawalId = referenceId, State = WithdrawalState.Unknown, RawStatus = "not listed" };
+        return new WithdrawalStatus { WithdrawalId = referenceId, State = WithdrawalState.Unknown, RawStatus = ExchangeLookup.NotListed };
     }
 
     /// <summary>The rows of the answer: the bare list of the reference, or a list wrapped the way a paged answer wraps it.</summary>
@@ -888,7 +888,7 @@ public sealed class KrakenClient(
     /// (not verified live).
     /// </summary>
     private static SpotOrderResult NotListed(string orderId) =>
-        new() { OrderId = orderId, State = SpotOrderState.Pending, RawStatus = "not listed" };
+        new() { OrderId = orderId, State = SpotOrderState.Pending, RawStatus = ExchangeLookup.NotListed };
 
     /// <summary>The orders of one list that carry the client order id, and whether the list held any that do not.</summary>
     internal sealed record ListedOrders(IReadOnlyList<(string Id, JsonElement Order)> Matches, bool Others);

@@ -1,10 +1,13 @@
 @using ExchangePay.Core.Reservations
+@using BTCPayServer.Plugins.ExchangePay.Configuration
 @model StoreSettingsViewModel
 @{
     ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["ExchangePay settings"]).SetCategory(WellKnownCategories.Store));
     var input = Model.Input;
     bool Is(string? value, object choice) => string.Equals(value, choice.ToString(), StringComparison.Ordinal);
     var exchanges = string.Join(", ", Model.NetworkLockExchanges);
+    var settlement = Model.Settlement;
+    var sInput = settlement.Input;
 }
 
 <form method="post" asp-action="Settings" asp-route-storeId="@Model.StoreId" autocomplete="off" id="SettingsForm">
@@ -151,3 +154,201 @@
         </div>
     </div>
 </form>
+
+<div class="row">
+    <div class="col-xl-8 col-xxl-constrain">
+        <form method="post" asp-action="Settlement" asp-route-storeId="@Model.StoreId" autocomplete="off" id="SettlementForm">
+            <h3 class="settings-section__heading settings-section__heading--spaced" id="Settlement" text-translate="true">Settlement</h3>
+            <div class="settings-section">
+                <div class="alert alert-warning" role="alert" id="SettlementExperimental" text-translate="true">New: tested against simulated exchanges only. Start with small limits and look at the first runs.</div>
+                @if (settlement.Errors.Count > 0)
+                {
+                    <div class="alert alert-danger" role="alert" id="SettlementErrors">
+                        <span text-translate="true">Nothing was saved.</span>
+                        @foreach (var error in settlement.ErrorsOf("Enabled"))
+                        {
+                            <div>@error</div>
+                        }
+                    </div>
+                }
+                @if (settlement.AskToStart)
+                {
+                    <div class="alert alert-info" role="alert" id="StartQuestion">
+                        <p text-translate="true">Start settling from now? Payments credited before now stay as they are.</p>
+                        <button type="submit" name="StartConfirmed" value="true" class="btn btn-primary" id="StartSettling" text-translate="true">Start settling from now</button>
+                        <a asp-action="Settings" asp-route-storeId="@Model.StoreId" class="btn btn-secondary ms-2" role="button" text-translate="true">Not now</a>
+                    </div>
+                }
+                <div class="form-group">
+                    <label class="d-flex align-items-center mb-0">
+                        <input id="SettlementEnabled" name="Enabled" type="checkbox" value="true" class="btcpay-toggle me-3" checked="@sInput.Enabled" />
+                        <span>
+                            <span text-translate="true">Settle automatically</span>
+                            <span class="form-text d-block" text-translate="true">Off: the plugin only receives payments. On: it sells and sends what it credited from now on, within the limits below. Payments credited before you switch this on are never touched.</span>
+                        </span>
+                    </label>
+                </div>
+                <div class="form-group">
+                    <label class="d-flex align-items-center mb-2">
+                        <input id="Convert" name="Convert" type="checkbox" value="true" class="btcpay-toggle me-3" checked="@sInput.Convert" />
+                        <span text-translate="true">Sell received assets for</span>
+                    </label>
+                    <select id="TargetAsset" name="TargetAsset" class="form-select w-auto">
+                        @foreach (var code in settlement.Targets)
+                        {
+                            <option value="@code" selected="@string.Equals(code, sInput.TargetAsset, StringComparison.OrdinalIgnoreCase)">@code</option>
+                        }
+                    </select>
+                    @foreach (var error in settlement.ErrorsOf("TargetAsset"))
+                    {
+                        <div class="text-danger">@error</div>
+                    }
+                    <div class="form-text" text-translate="true">A market order on the exchange that received the payment. The exchange's trading fee applies. Only accounts you allowed to sell, under Accounts, sell.</div>
+                </div>
+                <div class="form-group">
+                    <span class="form-label d-block" text-translate="true">When</span>
+                    <div class="form-check">
+                        <input class="form-check-input" type="radio" name="Trigger" id="TriggerOnCredit" value="@SettlementTrigger.OnCredit" checked="@Is(sInput.Trigger, SettlementTrigger.OnCredit)" />
+                        <label class="form-check-label" for="TriggerOnCredit" text-translate="true">As soon as a payment is credited</label>
+                    </div>
+                    <div class="form-check">
+                        <input class="form-check-input" type="radio" name="Trigger" id="TriggerInterval" value="@SettlementTrigger.Interval" checked="@Is(sInput.Trigger, SettlementTrigger.Interval)" />
+                        <label class="form-check-label" for="TriggerInterval" text-translate="true">Every</label>
+                        <div class="input-group w-200px mt-1">
+                            <input id="IntervalMinutes" name="IntervalMinutes" class="form-control" inputmode="numeric" value="@sInput.IntervalMinutes" />
+                            <span class="input-group-text" text-translate="true">minutes</span>
+                        </div>
+                    </div>
+                    <div class="form-check">
+                        <input class="form-check-input" type="radio" name="Trigger" id="TriggerManual" value="@SettlementTrigger.Manual" checked="@Is(sInput.Trigger, SettlementTrigger.Manual)" />
+                        <label class="form-check-label" for="TriggerManual" text-translate="true">Only when I press Settle now on the Settlement page</label>
+                    </div>
+                    @foreach (var error in settlement.ErrorsOf("Trigger").Concat(settlement.ErrorsOf("IntervalMinutes")))
+                    {
+                        <div class="text-danger">@error</div>
+                    }
+                    <div class="form-text">@StringLocalizer["The interval is {0} to {1} minutes.", settlement.MinIntervalMinutes, settlement.MaxIntervalMinutes]</div>
+                </div>
+                <div class="form-group">
+                    <label for="MinSaleValue" class="form-label" text-translate="true">Smallest sale</label>
+                    <input id="MinSaleValue" name="MinSaleValue" class="form-control w-200px" inputmode="decimal" value="@sInput.MinSaleValue" />
+                    @foreach (var error in settlement.ErrorsOf("MinSaleValue"))
+                    {
+                        <div class="text-danger">@error</div>
+                    }
+                    <div class="form-text" text-translate="true">In the asset you sell for. Less than this waits until more has come in. 0: only the exchange's own minimum applies.</div>
+                </div>
+                <div class="form-group">
+                    <label for="MaxSaleValue" class="form-label" text-translate="true">Largest sale</label>
+                    <input id="MaxSaleValue" name="MaxSaleValue" class="form-control w-200px" inputmode="decimal" value="@sInput.MaxSaleValue" />
+                    @foreach (var error in settlement.ErrorsOf("MaxSaleValue"))
+                    {
+                        <div class="text-danger">@error</div>
+                    }
+                    <div class="form-text" text-translate="true">In the asset you sell for. More than this is sold in several sales.</div>
+                </div>
+                <div class="form-group">
+                    <label for="MaxSaleValuePerDay" class="form-label" text-translate="true">Largest total in 24 hours</label>
+                    <input id="MaxSaleValuePerDay" name="MaxSaleValuePerDay" class="form-control w-200px" inputmode="decimal" value="@sInput.MaxSaleValuePerDay" />
+                    @foreach (var error in settlement.ErrorsOf("MaxSaleValuePerDay"))
+                    {
+                        <div class="text-danger">@error</div>
+                    }
+                    <div class="form-text" text-translate="true">In the asset you sell for, over all accounts of this store. Once it is reached, sales wait.</div>
+                </div>
+                <div class="form-group">
+                    <label for="MaxPriceGapPercent" class="form-label" text-translate="true">Largest price gap</label>
+                    <div class="input-group w-200px">
+                        <input id="MaxPriceGapPercent" name="MaxPriceGapPercent" class="form-control" inputmode="decimal" value="@sInput.MaxPriceGapPercent" />
+                        <span class="input-group-text">%</span>
+                    </div>
+                    @foreach (var error in settlement.ErrorsOf("MaxPriceGapPercent"))
+                    {
+                        <div class="text-danger">@error</div>
+                    }
+                    <div class="form-text" text-translate="true">0.1 to 20. A sale is not sent when the exchange's price is further than this from the expected price.</div>
+                </div>
+                <input type="hidden" name="ForwardingShown" value="true" />
+                <div class="form-group" id="ForwardSection">
+                    <label class="d-flex align-items-center mb-2">
+                        <input id="Forward" name="Forward" type="checkbox" value="true" class="btcpay-toggle me-3" checked="@sInput.Forward" />
+                        <span text-translate="true">Send to my main account</span>
+                    </label>
+                    @if (settlement.MainAccounts.Count == 0)
+                    {
+                        <p class="form-text mb-0" id="NoMainAccount" text-translate="true">This store has no main account yet. Connect the exchange account you want to collect funds in under Accounts and choose the role "Main account".</p>
+                    }
+                    else
+                    {
+                        <select id="MainAccountId" name="MainAccountId" class="form-select w-auto" aria-label="@StringLocalizer["Main account"]">
+                            <option value="" selected="@string.IsNullOrEmpty(sInput.MainAccountId)" text-translate="true">Choose the main account</option>
+                            @foreach (var main in settlement.MainAccounts)
+                            {
+                                <option value="@main.Id" selected="@string.Equals(main.Id, sInput.MainAccountId, StringComparison.Ordinal)">@main.Label (@main.ExchangeName)@(main.Enabled ? "" : " - " + StringLocalizer["disabled"].Value)</option>
+                            }
+                        </select>
+                    }
+                    @foreach (var error in settlement.ErrorsOf("MainAccountId"))
+                    {
+                        <div class="text-danger">@error</div>
+                    }
+                    <div class="form-text" text-translate="true">What was settled leaves each account by withdrawal to the main account, only from accounts you allowed to withdraw under Accounts, and only to an address you confirmed on the Settlement page. The exchange's withdrawal fee applies.</div>
+                </div>
+                <div class="form-group">
+                    <label for="ForwardMinAmount" class="form-label" text-translate="true">Smallest transfer</label>
+                    <input id="ForwardMinAmount" name="ForwardMinAmount" class="form-control w-200px" inputmode="decimal" value="@sInput.ForwardMinAmount" />
+                    @foreach (var error in settlement.ErrorsOf("ForwardMinAmount"))
+                    {
+                        <div class="text-danger">@error</div>
+                    }
+                    <div class="form-text" text-translate="true">In the asset you sell for. Less than this waits until more has come in. 0: only the exchanges' own minimums apply.</div>
+                </div>
+                <div class="form-group">
+                    <label for="ForwardMaxFeePercent" class="form-label" text-translate="true">Largest fee share</label>
+                    <div class="input-group w-200px">
+                        <input id="ForwardMaxFeePercent" name="ForwardMaxFeePercent" class="form-control" inputmode="decimal" value="@sInput.ForwardMaxFeePercent" />
+                        <span class="input-group-text">%</span>
+                    </div>
+                    @foreach (var error in settlement.ErrorsOf("ForwardMaxFeePercent"))
+                    {
+                        <div class="text-danger">@error</div>
+                    }
+                    <div class="form-text" text-translate="true">A transfer waits while the withdrawal fee is more than this share of its amount.</div>
+                </div>
+                <div class="form-group">
+                    <label class="d-flex align-items-center mb-0">
+                        <input id="ForwardApproval" name="ForwardApproval" type="checkbox" value="true" class="btcpay-toggle me-3" checked="@sInput.ForwardApproval" />
+                        <span>
+                            <span text-translate="true">Ask me before each transfer</span>
+                            <span class="form-text d-block" text-translate="true">Each transfer waits on the Settlement page until you approve it.</span>
+                        </span>
+                    </label>
+                    @foreach (var error in settlement.ErrorsOf("ForwardApproval"))
+                    {
+                        <div class="text-danger">@error</div>
+                    }
+                </div>
+                <div class="form-group">
+                    <label class="d-flex align-items-center mb-0">
+                        <input id="ForwardUnconverted" name="ForwardUnconverted" type="checkbox" value="true" class="btcpay-toggle me-3" checked="@sInput.ForwardUnconverted" />
+                        <span>
+                            <span text-translate="true">Also send assets that could not be sold</span>
+                            <span class="form-text d-block" text-translate="true">An asset the account can't sell, or that you did not let it sell, is sent as it is. Off: it stays on the account.</span>
+                        </span>
+                    </label>
+                </div>
+                <p id="LedgerStarted">
+                    @if (settlement.LedgerStartAt is { } started)
+                    {
+                        <span text-translate="true">Ledger started</span> @started.ToBrowserDate()
+                    }
+                    else
+                    {
+                        <span text-translate="true">The ledger starts when you switch settlement on.</span>
+                    }
+                </p>
+                <button type="submit" class="btn btn-primary" id="SaveSettlement" text-translate="true">Save settlement settings</button>
+            </div>
+        </form>
+    </div>
+</div>

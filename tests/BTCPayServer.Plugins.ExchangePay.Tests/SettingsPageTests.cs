@@ -1,5 +1,6 @@
 using BTCPayServer.Plugins.ExchangePay.Controllers;
 using BTCPayServer.Plugins.ExchangePay.Models;
+using BTCPayServer.Plugins.ExchangePay.Services;
 using BTCPayServer.Plugins.ExchangePay.Tests.Support;
 using ExchangePay.Core.Reservations;
 using Microsoft.AspNetCore.Mvc;
@@ -14,7 +15,7 @@ public sealed class SettingsPageTests(TestDatabase database) : IClassFixture<Tes
     private const string Other = "store-settings-other";
 
     private static UIExchangePaySettingsController Controller(TestHost host, string store = Store) =>
-        Pages.Arm(new UIExchangePaySettingsController(host.Settings, host.Accounts, host.Reservations, new PlainLocalizer()), store);
+        Pages.Arm(new UIExchangePaySettingsController(host.Settings, host.Accounts, host.Reservations, host.Get<SettlementLedger>(), host.Assets, new PlainLocalizer()), store);
 
     private static StoreSettingsInput Valid(Action<StoreSettingsInput>? change = null)
     {

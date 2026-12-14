@@ -1353,9 +1353,9 @@ public class OkxTradingTests
     }
 
     [Fact]
-    public void The_key_hints_say_what_converting_needs()
+    public void The_key_hints_say_what_selling_needs()
     {
-        var hint = Assert.Single(OkxExchange.Descriptor.SettlementKeyHints, h => h.Contains("Converting", StringComparison.Ordinal));
+        var hint = Assert.Single(OkxExchange.Descriptor.SettlementKeyHints, h => h.Contains("Selling", StringComparison.Ordinal));
         Assert.Contains("\"Trade\"", hint);
         Assert.Contains("Spot mode or Futures mode", hint);
         Assert.Contains("borrowing switched off", hint);

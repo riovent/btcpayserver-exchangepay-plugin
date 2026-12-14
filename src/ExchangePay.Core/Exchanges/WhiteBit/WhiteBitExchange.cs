@@ -32,8 +32,12 @@ public static class WhiteBitExchange
         ],
         SettlementKeyHints =
         [
-            "Sweeping to a main account also needs /api/v4/main-account/balance and /api/v4/main-account/withdraw, and two-factor authentication switched on for the WhiteBIT account. It is not available on whitebit.eu and whitebit.tr.",
-            "Converting to another asset before a sweep also needs /api/v4/main-account/transfer, /api/v4/main-account/transfer/history, /api/v4/trade-account/balance, /api/v4/order/market, /api/v4/orders, /api/v4/trade-account/order/history and /api/v4/trade-account/executed-history. Like sweeping, it is not available on whitebit.eu and whitebit.tr."
+            "Sending funds to a main account and paying payouts also need /api/v4/main-account/balance and /api/v4/main-account/withdraw, and two-factor authentication switched on for the WhiteBIT account. It is not available on whitebit.eu and whitebit.tr.",
+            "Selling received funds before they are sent on also needs /api/v4/main-account/transfer, /api/v4/main-account/transfer/history, /api/v4/trade-account/balance, /api/v4/order/market, /api/v4/orders, /api/v4/trade-account/order/history and /api/v4/trade-account/executed-history. Like sending funds out, it is not available on whitebit.eu and whitebit.tr."
+        ],
+        SellingKeyHints =
+        [
+            "Selling needs /api/v4/main-account/transfer, /api/v4/main-account/transfer/history, /api/v4/trade-account/balance, /api/v4/order/market, /api/v4/orders, /api/v4/trade-account/order/history and /api/v4/trade-account/executed-history. It is not available on whitebit.eu and whitebit.tr."
         ],
         Chains = WhiteBitChains.Map,
         CreateClient = (http, options, time) => new WhiteBitClient(http, options, time),

@@ -107,7 +107,8 @@ public sealed class DepositService(
     IInvoiceLookup invoices,
     ExchangePayAssets assets,
     TimeProvider time,
-    ILogger<DepositService> logger)
+    ILogger<DepositService> logger,
+    SettlementLedger ledger)
 {
     public const int MaxPageSize = 200;
     private const int MaxTextLength = 512;
@@ -548,6 +549,7 @@ public sealed class DepositService(
                         row.DepositId, row.InvoiceId);
                     return outcome;
                 }
+                await SyncLedgerAsync(row);
                 if (outcome == PaymentRecordOutcome.Added && row.State == DepositState.Held)
                     await WriteHeldLogAsync(row, payment.Details.Exchange, cancellationToken);
                 break;
@@ -711,9 +713,30 @@ public sealed class DepositService(
                 return outcome;
             }
         }
+        await SyncLedgerAsync(row);
         if (change.HasFlag(Change.State) && row.State == DepositState.Held)
             await WriteHeldLogAsync(row, payment.Details.Exchange, cancellationToken);
         return outcome;
+    }
+
+    /// <summary>
+    /// Brings the settlement ledger in line with an owned deposit whose payment was just written or
+    /// changed. Every way a payment is written ends here: a read that credits a deposit or follows it, a
+    /// payment that is made up for, and a deposit a person assigned. Not cancelled with the request that
+    /// led here, because the payment has changed at this point. A failure changes nothing about the
+    /// payment: the ledger's sweep finds the deposit within five minutes.
+    /// </summary>
+    private async Task SyncLedgerAsync(DepositData row)
+    {
+        try
+        {
+            await ledger.SyncDepositAsync(row.Id, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Deposit {DepositId} of invoice {InvoiceId}: the settlement ledger could not be brought in line with it now. The ledger's sweep does it.",
+                row.DepositId, row.InvoiceId);
+        }
     }
 
     private async Task WriteHeldLogAsync(DepositData row, string? exchangeId, CancellationToken cancellationToken)

@@ -50,9 +50,7 @@ public class TestDatabase : IAsyncLifetime
             connection.Options = "-c default_transaction_isolation=" + level.Replace(" ", "\\ ");
         ConnectionString = connection.ConnectionString;
 
-        var options = new DbContextOptionsBuilder<ExchangePayDbContext>();
-        options.UseBTCPayServerDatabase(ConnectionString, ExchangePayConstants.MigrationsHistoryTable);
-        Factory = new ContextFactory(options.Options);
+        Factory = new ContextFactory(Options().Options);
 
         await using var db = await Factory.CreateDbContextAsync();
         if (LastMigration is { } target)
@@ -76,10 +74,22 @@ public class TestDatabase : IAsyncLifetime
     /// <summary>The same database through contexts that carry interceptors, so a test can step in where it is written.</summary>
     public IDbContextFactory<ExchangePayDbContext> FactoryWith(params IInterceptor[] interceptors)
     {
-        var options = new DbContextOptionsBuilder<ExchangePayDbContext>();
-        options.UseBTCPayServerDatabase(ConnectionString, ExchangePayConstants.MigrationsHistoryTable);
+        var options = Options();
         options.AddInterceptors(interceptors);
         return new ContextFactory(options.Options);
+    }
+
+    /// <summary>
+    /// The options of the tests' contexts. A query that takes a batch without an order is an error here:
+    /// on a server Entity Framework only writes a warning into the log, and the database returns
+    /// whichever rows it likes.
+    /// </summary>
+    private DbContextOptionsBuilder<ExchangePayDbContext> Options()
+    {
+        var options = new DbContextOptionsBuilder<ExchangePayDbContext>();
+        options.UseBTCPayServerDatabase(ConnectionString, ExchangePayConstants.MigrationsHistoryTable);
+        options.ConfigureWarnings(w => w.Throw(CoreEventId.RowLimitingOperationWithoutOrderByWarning));
+        return options;
     }
 
     /// <summary>The tables of settlement and payouts.</summary>

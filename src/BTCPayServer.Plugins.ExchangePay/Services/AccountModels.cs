@@ -1,5 +1,6 @@
 using BTCPayServer.Plugins.ExchangePay.Data;
 using ExchangePay.Core;
+using ExchangePay.Core.Security;
 
 namespace BTCPayServer.Plugins.ExchangePay.Services;
 
@@ -38,6 +39,29 @@ public sealed record AccountUpdate
     public string? Passphrase { get; init; }
     public string? WebhookSecret { get; init; }
     public bool ClearWebhookSecret { get; init; }
+    /// <summary>
+    /// Whether the account may sell. Null keeps what is saved. Switching it on tests the saved key (or the
+    /// new one) for selling; a key that fails the check saves nothing.
+    /// </summary>
+    public bool? MayTrade { get; init; }
+    /// <summary>The asset this account sells for. Null keeps what is saved; an empty text means the store's choice.</summary>
+    public string? SettlementTarget { get; init; }
+    /// <summary>
+    /// Whether the account may withdraw (send what it holds to the main account). Null keeps what is saved.
+    /// Switching it on tests the saved key (or the new one) for withdrawing; a key that fails saves nothing.
+    /// </summary>
+    public bool? MayWithdraw { get; init; }
+    /// <summary>
+    /// The networks transfers from this account may use, in the order of preference. Null keeps what is
+    /// saved; an empty list means any network both sides have.
+    /// </summary>
+    public IReadOnlyList<string>? ForwardNetworks { get; init; }
+    /// <summary>
+    /// Whether the account may pay BTCPay payouts. Null keeps what is saved. It needs "may withdraw";
+    /// switching it on tests the saved key (or the new one) for withdrawing, and a key that fails saves
+    /// nothing. An account that may no longer withdraw pays no payouts either.
+    /// </summary>
+    public bool? PayPayouts { get; init; }
 
     public override string ToString() => $"AccountUpdate {{ Label = {Label} }}";
 }
@@ -71,6 +95,21 @@ public sealed record AccountView
     /// <summary>Set when the exchange rejected the key; the account is not read until it is saved again.</summary>
     public DateTimeOffset? AuthFailedAt { get; init; }
     public DateTimeOffset CreatedAt { get; init; }
+    /// <summary>The merchant allowed this account to sell.</summary>
+    public bool MayTrade { get; init; }
+    /// <summary>The asset this account sells for; null means the store's choice.</summary>
+    public string? SettlementTarget { get; init; }
+    /// <summary>The merchant allowed this account to withdraw.</summary>
+    public bool MayWithdraw { get; init; }
+    /// <summary>The merchant allowed this account to pay BTCPay payouts.</summary>
+    public bool PayPayouts { get; init; }
+    /// <summary>The networks transfers from this account may use, in the order of preference; empty means any.</summary>
+    public IReadOnlyList<string> ForwardNetworks { get; init; } = [];
+    /// <summary>What the exchange lets this account and key do, as last read; null while nothing was read.</summary>
+    public AccountCapabilities? Capabilities { get; init; }
+    public DateTimeOffset? CapabilitiesAt { get; init; }
+    /// <summary>What the stored key report says about the key for the account's use, as the key policy words it.</summary>
+    public KeyCheckResult KeyCheck { get; init; } = new([], []);
 
     /// <summary>Payers can be sent to this account: it is enabled, receives, and its key was not refused.</summary>
     public bool CanReceive => Enabled && Role == AccountRole.Receive && AuthFailedAt is null;

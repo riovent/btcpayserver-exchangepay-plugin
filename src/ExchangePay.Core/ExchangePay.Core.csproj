@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <Configurations>Release;Debug;Altcoins-Debug</Configurations>
-    <Description>Exchange API clients, deposit attribution and sweep planning used by the ExchangePay plugin for BTCPay Server. No BTCPay dependency.</Description>
+    <Description>Exchange API clients, deposit attribution and transfer planning used by the ExchangePay plugin for BTCPay Server. No BTCPay dependency.</Description>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="ExchangePay.Core.Tests" />

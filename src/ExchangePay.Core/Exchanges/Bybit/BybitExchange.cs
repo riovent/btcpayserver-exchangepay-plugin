@@ -38,10 +38,16 @@ public static class BybitExchange
         ],
         SettlementKeyHints =
         [
-            "Sweeping to a main account needs a read-write key with Wallet > Withdraw, and the destination address saved in Bybit's withdrawal address book.",
-            "Converting to a settlement asset before sweeping also needs Spot > Trade and Wallet > Account Transfer on that key: the coin is moved to the Unified Trading Account, sold there and moved back.",
-            "Keep the deposit wallet on Funding (the default): a deposit that Bybit credits to the Unified Trading Account instead is not seen in the Funding balance, and is then neither converted nor swept.",
-            "Converting to a settlement asset is not available on Bybit EU."
+            "Sending funds to a main account needs a read-write key with Wallet > Withdraw, and the destination address saved in Bybit's withdrawal address book.",
+            "Selling received funds before they are sent on also needs Spot > Trade and Wallet > Account Transfer on that key: the coin is moved to the Unified Trading Account, sold there and moved back.",
+            "Keep the deposit wallet on Funding (the default): a deposit that Bybit credits to the Unified Trading Account instead is not seen in the Funding balance, and is then neither sold nor sent on.",
+            "Selling is not available on Bybit EU."
+        ],
+        SellingKeyHints =
+        [
+            "Selling needs Spot > Trade and Wallet > Account Transfer on the key: the coin is moved to the Unified Trading Account, sold there and moved back.",
+            "Keep the deposit wallet on Funding (the default): a deposit that Bybit credits to the Unified Trading Account instead is not seen in the Funding balance, and is then not sold.",
+            "Selling is not available on Bybit EU."
         ],
         Chains = BybitChains.Map,
         CreateClient = (http, options, time) => new BybitClient(http, options, time),

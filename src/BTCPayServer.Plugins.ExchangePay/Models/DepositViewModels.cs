@@ -74,6 +74,8 @@ public sealed class DepositRowViewModel
     public RecordedPaymentStatus? PaymentStatus { get; init; }
     public bool AssignedManually { get; init; }
     public DateTimeOffset? SetAsideAt { get; init; }
+    /// <summary>What the settlement ledger counted of the deposit; null when it counts nothing of it.</summary>
+    public decimal? SettlementCounted { get; init; }
     /// <summary>What the deposit still waits for, and what the server does about it by itself.</summary>
     public DepositOutlook Outlook { get; init; } = DepositOutlook.Nothing;
 
@@ -129,6 +131,7 @@ public sealed class DepositRowViewModel
             PaymentOutOfLine = deposit.PaymentId is not null && !DepositService.PaymentInLine(deposit.State, deposit.PaymentStatus),
             AssignedManually = deposit.AssignedManually,
             SetAsideAt = deposit.SetAsideAt,
+            SettlementCounted = deposit.SettlementCounted,
             Outlook = outlook ?? DepositOutlook.Nothing
         };
     }

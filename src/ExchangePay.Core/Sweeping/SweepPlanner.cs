@@ -72,34 +72,40 @@ public static class SweepPlanner
             amount = RoundDown(amount, route.Source.WithdrawPrecision ?? 8);
             if (amount <= 0)
             {
-                lastReason = $"Nothing is left to send after the amount to keep and the fee of {route.Fee}.";
+                lastReason = Invariant($"Nothing is left to send after the amount to keep and the fee of {route.Fee}.");
                 continue;
             }
             if (amount < policy.MinAmount)
             {
-                lastReason = $"{amount} is below the sweep minimum of {policy.MinAmount}.";
+                lastReason = Invariant($"{amount} is below the sweep minimum of {policy.MinAmount}.");
                 continue;
             }
             if (route.Source.WithdrawMin is { } min && amount < min)
             {
-                lastReason = $"{amount} is below the exchange's withdrawal minimum of {min} on {route.Source.Chain}.";
+                lastReason = Invariant($"{amount} is below the exchange's withdrawal minimum of {min} on {route.Source.Chain}.");
                 continue;
             }
             // The fee may come out of the amount, so what arrives can be the amount minus the fee.
             if (route.Destination.MinDeposit is { } minDeposit && amount - route.Fee < minDeposit)
             {
-                lastReason = $"What would arrive is below the main account's deposit minimum of {minDeposit} on {route.Destination.Chain}.";
+                lastReason = Invariant($"What would arrive is below the main account's deposit minimum of {minDeposit} on {route.Destination.Chain}.");
                 continue;
             }
             if (route.Fee > 0 && route.Fee > amount * policy.MaxFeePercent / 100m)
             {
-                lastReason = $"The fee of {route.Fee} on {route.Source.Chain} is more than {policy.MaxFeePercent}% of {amount}.";
+                lastReason = Invariant($"The fee of {route.Fee} on {route.Source.Chain} is more than {policy.MaxFeePercent}% of {amount}.");
                 continue;
             }
-            return new SweepDecision(true, amount, route, $"Send {amount} over {route.Source.Chain}, fee {route.Fee}.");
+            return new SweepDecision(true, amount, route, Invariant($"Send {amount} over {route.Source.Chain}, fee {route.Fee}."));
         }
         return SweepDecision.Skip(lastReason ?? "No route passes the limits.");
     }
+
+    /// <summary>
+    /// A sentence with its numbers written with a point, whatever the language of the server: the
+    /// sentence is stored and shown beside others that are written that way.
+    /// </summary>
+    private static string Invariant(FormattableString sentence) => FormattableString.Invariant(sentence);
 
     public static decimal RoundDown(decimal value, int decimals)
     {

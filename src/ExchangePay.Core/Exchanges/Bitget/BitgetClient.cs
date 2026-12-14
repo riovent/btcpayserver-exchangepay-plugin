@@ -28,7 +28,7 @@ public sealed class BitgetClient(HttpClient http, ExchangeConnectionOptions opti
     // one withdrawal that was asked for. Past that the lookup says that it cannot tell.
     internal const int MaxLookupPages = 50;
     /// <summary>The raw status of a request Bitget gave an id to and does not list.</summary>
-    internal const string NotListed = "not listed";
+    internal const string NotListed = ExchangeLookup.NotListed;
     private const string SuccessCode = "00000";
     // "The order does not exist" in Bitget's error list, where it stands with the other order errors
     // (43002 "Pending order failed", 43004 "There is no order to cancel"). 31007 has nearly the same words

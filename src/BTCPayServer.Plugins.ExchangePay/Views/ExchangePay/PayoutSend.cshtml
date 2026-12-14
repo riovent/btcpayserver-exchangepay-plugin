@@ -1,0 +1,173 @@
+@using BTCPayServer.Plugins.ExchangePay.Services
+@model PayoutSendViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Send from an exchange account"]).SetCategory(WellKnownCategories.Store));
+    string Amount(decimal? value) => value is { } v ? SettlementPlanner.Plain(v) : "";
+    var sendable = Model.Sendable.ToList();
+    var others = Model.Payouts.Where(p => !p.CanSend).ToList();
+}
+
+<div class="sticky-header align-items-start">
+    <div class="d-flex flex-column gap-1 flex-grow-1">
+        <nav aria-label="breadcrumb">
+            <ol class="breadcrumb mb-0">
+                <li class="breadcrumb-item">
+                    <a asp-action="Withdrawals" asp-route-storeId="@Model.StoreId" text-translate="true">Payout withdrawals</a>
+                </li>
+                <li class="breadcrumb-item active" aria-current="page" text-translate="true">Send</li>
+            </ol>
+        </nav>
+        <h2 class="mb-0">@ViewData["Title"]</h2>
+    </div>
+</div>
+<partial name="/Views/ExchangePay/_PayoutNav.cshtml" />
+<partial name="_StatusMessage" />
+<div asp-validation-summary="ModelOnly" class="text-danger" id="SendErrors"></div>
+
+<div class="row">
+    <div class="col-xxl-constrain">
+        @if (Model.Started.Count > 0)
+        {
+            <div class="alert alert-success" id="Started">
+                <div text-translate="true">Written, and sent one after the other:</div>
+                <ul class="mb-0">
+                    @foreach (var started in Model.Started)
+                    {
+                        <li>
+                            <a asp-action="Withdrawal" asp-route-storeId="@Model.StoreId" asp-route-rowId="@started.RowId"><span data-sensitive>@StringLocalizer["{0} {1} from {2}", Amount(started.Amount), started.Asset, started.AccountLabel]</span></a>
+                        </li>
+                    }
+                </ul>
+            </div>
+        }
+        @if (Model.Payouts.Count == 0 && Model.Started.Count == 0)
+        {
+            <p class="text-secondary" id="NoPayouts" text-translate="true">No payout was chosen. Choose approved payouts on BTCPay's payouts page and press "Send" there.</p>
+        }
+        @if (Model.LeftOut > 0)
+        {
+            <div class="alert alert-warning" id="LeftOut">@StringLocalizer["{0} more payouts were chosen. One page sends {1} payouts; send these first, then choose the others again.", Model.LeftOut, PayoutPages.MaxPayouts]</div>
+        }
+
+        @if (sendable.Count > 0)
+        {
+            <div class="alert alert-warning" id="PayoutsExperimental">
+                <div text-translate="true">New: tested against simulated exchanges only. Start with small payouts and look at the first ones.</div>
+                <div text-translate="true">Send the first payout from each exchange to an address of your own and compare what arrives with what was sent.</div>
+            </div>
+            <p id="WhoPays" text-translate="true">The recipient receives exactly the payout's amount. The exchange's withdrawal fee is the store's and leaves the account with it. Compare every address with the one you mean to pay: a withdrawal cannot be called back.</p>
+            <form method="post" asp-action="SendPayouts" asp-route-storeId="@Model.StoreId" id="SendForm">
+                @for (var i = 0; i < sendable.Count; i++)
+                {
+                    var payout = sendable[i];
+                    <div class="card mb-3 payout" id="Payout-@i">
+                        <div class="card-body">
+                            <h5 class="card-title"><span data-sensitive>@Amount(payout.Amount) @payout.Asset</span></h5>
+                            <input type="hidden" name="Payouts[@i].PayoutId" value="@payout.PayoutId" />
+                            <input type="hidden" name="Payouts[@i].Amount" value="@Amount(payout.Amount)" />
+                            <input type="hidden" name="Payouts[@i].Destination" value="@payout.Destination" />
+                            @if (payout.Note is { } note)
+                            {
+                                <div class="alert alert-danger payout-note"><span data-sensitive>@StringLocalizer[note]</span></div>
+                            }
+                            <table class="table table-borderless table-sm mb-2">
+                                <tbody>
+                                <tr><th class="fw-semibold w-25" text-translate="true">Payout</th><td class="font-monospace text-break">@payout.PayoutId</td></tr>
+                                <tr><th class="fw-semibold" text-translate="true">The recipient receives</th><td><span data-sensitive>@Amount(payout.Amount) @payout.Asset</span></td></tr>
+                                <tr><th class="fw-semibold" text-translate="true">Network</th><td>@payout.Network</td></tr>
+                                <tr><th class="fw-semibold" text-translate="true">Address</th><td class="font-monospace text-break"><span data-sensitive>@payout.Address</span></td></tr>
+                                @if (payout.Memo is { Length: > 0 } memo)
+                                {
+                                    <tr><th class="fw-semibold" text-translate="true">Memo</th><td class="font-monospace text-break"><span data-sensitive>@memo</span></td></tr>
+                                }
+                                </tbody>
+                            </table>
+                            <fieldset class="mb-2 payout-offers">
+                                <legend class="h6" text-translate="true">Paid from</legend>
+                                @for (var j = 0; j < payout.Offers.Count; j++)
+                                {
+                                    var offer = payout.Offers[j];
+                                    <div class="form-check">
+                                        <input type="hidden" name="Payouts[@i].Offers[@j].AccountId" value="@offer.AccountId" />
+                                        <input type="hidden" name="Payouts[@i].Offers[@j].Fee" value="@Amount(offer.Fee)" />
+                                        <input type="hidden" name="Payouts[@i].Offers[@j].Total" value="@Amount(offer.Total)" />
+                                        <input type="radio" class="form-check-input" name="Payouts[@i].AccountId" value="@offer.AccountId" id="Account-@i-@j" checked="@(offer.AccountId == payout.ChosenAccountId)" />
+                                        <label class="form-check-label" for="Account-@i-@j">
+                                            @offer.AccountLabel <span class="text-secondary">(@offer.ExchangeName)</span>:
+                                            <span data-sensitive>
+                                                @StringLocalizer["fee {0} {1}, {2} {1} leaves the account.", Amount(offer.Fee), payout.Asset!, Amount(offer.Total)]
+                                                @if (offer.PoolAmount > 0m)
+                                                {
+                                                    @StringLocalizer["{0} {1} of it comes out of the settlement pool.", Amount(offer.PoolAmount), payout.Asset!]
+                                                }
+                                            </span>
+                                        </label>
+                                    </div>
+                                }
+                            </fieldset>
+                            @if (payout.Refusals.Count > 0)
+                            {
+                                <ul class="text-secondary mb-2 payout-refusals">
+                                    @foreach (var refusal in payout.Refusals)
+                                    {
+                                        <li>@refusal.AccountLabel (@refusal.ExchangeName): <span data-sensitive>@StringLocalizer[refusal.Reason]</span></li>
+                                    }
+                                </ul>
+                            }
+                            @if (payout.EarlierSentence is { } earlier)
+                            {
+                                <div class="alert alert-warning mb-0 payout-earlier">
+                                    <div><span data-sensitive>@StringLocalizer[earlier]</span></div>
+                                    <div class="form-check mt-2">
+                                        <input type="checkbox" class="form-check-input" name="Payouts[@i].LookedAtHistory" value="true" id="Looked-@i" checked="@payout.LookedAtHistory" />
+                                        <label class="form-check-label" for="Looked-@i">@StringLocalizer["I have looked at the withdrawal history of {0}", payout.EarlierExchange!]</label>
+                                    </div>
+                                </div>
+                            }
+                        </div>
+                    </div>
+                }
+                <button type="submit" class="btn btn-primary" id="Send">@(sendable.Count == 1 ? StringLocalizer["Send 1 payout"] : StringLocalizer["Send {0} payouts", sendable.Count])</button>
+            </form>
+        }
+
+        @if (others.Count > 0)
+        {
+            <h3 class="mt-4 mb-3" text-translate="true">Cannot be sent now</h3>
+            <ul class="list-group" id="NotSendable">
+                @foreach (var payout in others)
+                {
+                    <li class="list-group-item">
+                        <div class="font-monospace text-break">@payout.PayoutId</div>
+                        @if (payout.Amount is { } amount && payout.Asset is { } asset)
+                        {
+                            <div><span data-sensitive>@Amount(amount) @asset</span></div>
+                        }
+                        @if (payout.Address is { } address)
+                        {
+                            <div>@payout.Network: <span class="font-monospace text-break" data-sensitive>@address</span></div>
+                        }
+                        @if (payout.Note is { } note)
+                        {
+                            <div class="text-danger payout-note"><span data-sensitive>@StringLocalizer[note]</span></div>
+                        }
+                        <div class="payout-reason"><span data-sensitive>@StringLocalizer[payout.Reason ?? PayoutPages.NoAccountCanPayText]</span></div>
+                        @if (payout.Refusals.Count > 0)
+                        {
+                            <ul class="text-secondary mb-0 payout-refusals">
+                                @foreach (var refusal in payout.Refusals)
+                                {
+                                    <li>@refusal.AccountLabel (@refusal.ExchangeName): <span data-sensitive>@StringLocalizer[refusal.Reason]</span></li>
+                                }
+                            </ul>
+                        }
+                        @if (payout.WithdrawalId is { } withdrawalId)
+                        {
+                            <a asp-action="Withdrawal" asp-route-storeId="@Model.StoreId" asp-route-rowId="@withdrawalId" text-translate="true">Look at its withdrawal.</a>
+                        }
+                    </li>
+                }
+            </ul>
+        }
+    </div>
+</div>

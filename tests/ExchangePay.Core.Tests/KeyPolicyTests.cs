@@ -10,7 +10,7 @@ public class KeyPolicyTests
     // has to be made here too and cannot slip in.
     private const string CannotRead = "This key can't read the account.";
     private const string CannotTrade = "This key can't trade, so it can't sell.";
-    private const string CannotWithdraw = "This key can't withdraw, so it can't sweep.";
+    private const string CannotWithdraw = "This key can't withdraw, so it can't send funds out.";
     private const string NotIpRestricted = "This key isn't restricted to an IP address. Restrict it to your server's IP address first.";
     private const string ReceiveKeyWithdrawsOpenly = "This key can withdraw and is not restricted to an IP address. Use a key that can't withdraw, or restrict the key to your server's IP address.";
     private const string TradeKeyWithdrawsOpenly = "This key can withdraw and is not restricted to an IP address. Use a key that can only read and trade, or restrict the key to your server's IP address.";

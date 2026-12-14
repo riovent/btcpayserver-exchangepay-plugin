@@ -44,10 +44,31 @@ What a report can rely on as the intended behaviour:
 - **What a key may do.** Receiving payments needs a key that can read the account, and at some
   exchanges one that can also create or show deposit addresses. When an exchange reports that a key
   can withdraw and is not restricted to an IP address, the plugin refuses the key. When a key can trade
-  or withdraw, or the exchange does not report its rights, the account page says so.
-- **What the plugin does with an account.** It reads the account, its deposit addresses and its
-  deposit history, and asks for a deposit address where the exchange needs that. No page, setting or
-  background job of the plugin starts a trade, a transfer or a withdrawal.
+  or withdraw, or the exchange does not report its rights, the account page says so. An account is
+  allowed to sell only with a key that can trade, and to withdraw or to pay payouts only with a key
+  that can withdraw and is restricted to an IP address, as far as the exchange reports these.
+- **What the plugin does with an account that only receives.** It reads the account, its deposit
+  addresses and its deposit history, and asks for a deposit address where the exchange needs that.
+  This is every account until its own form allows more.
+- **When the plugin trades.** Only from an account whose form says "This account may sell", in a
+  store whose settings say "Settle automatically" and "Sell received assets for". It sells with
+  market orders, at most what the store's payments brought into that account since settlement was
+  switched on, within the limits of the store's settings. It buys nothing and cancels nothing.
+- **When the plugin withdraws.** Only from an account whose form says "This account may withdraw",
+  and only to one of two kinds of address. The first is a deposit address of the store's main
+  account that the plugin read from that account's own API and that a signed-in user confirmed on
+  the Settlement page; the first transfer there is a small one, and larger ones follow only after
+  it was seen among the main account's deposits. The second is the destination of a payout of
+  BTCPay Server, from an account whose form also says "This account may pay payouts", and only
+  after a user who may manage the store's payouts pressed "Send" for that payout and confirmed the
+  figures the page showed. No payout is sent without a person.
+- **Requests that move money.** A sale or a withdrawal is sent to the exchange at most once. When
+  its result is not known, the plugin asks the exchange by the request's id and, where that cannot
+  settle it, waits for a person. It never sends the request again by itself.
+- **Who may do what.** The plugin's settings, the accounts and every decision about a sale or a
+  transfer need BTCPay Server's right to change the store's settings. Paying a payout from an
+  exchange account, and every decision about such a withdrawal, needs the right to manage the
+  store's payouts.
 - **What credits an invoice.** Only a deposit that the exchange's API returns for the account, read
   with the account's own key. Nothing a payer's browser sends and nothing a webhook call says is
   credited.

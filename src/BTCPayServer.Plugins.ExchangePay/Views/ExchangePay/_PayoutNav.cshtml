@@ -1,0 +1,5 @@
+@using BTCPayServer.Client
+@* The plugin's tabs lead to settings pages, so only a person who may change the store's settings sees them here. *@
+<div permission="@Policies.CanModifyStoreSettings">
+    <partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Settlement")" />
+</div>

@@ -276,6 +276,12 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
 
                     b.HasIndex("AccountKey", "Timestamp");
 
+                    b.HasIndex(new[] { "Id" }, "IX_Deposits_Miscounted")
+                        .HasFilter("\"SettlementCounted\" IS NOT NULL AND (\"InvoiceId\" IS NULL OR \"PaymentId\" IS NULL OR \"State\" <> 'Settled' OR \"PaymentStatus\" IS NULL OR \"PaymentStatus\" <> 'Settled' OR \"SettlementCounted\" <> \"Amount\")");
+
+                    b.HasIndex(new[] { "StoreId", "FirstSeen" }, "IX_Deposits_Uncounted")
+                        .HasFilter("\"SettlementCounted\" IS NULL AND \"InvoiceId\" IS NOT NULL AND \"PaymentId\" IS NOT NULL AND \"State\" = 'Settled' AND \"PaymentStatus\" = 'Settled' AND \"Amount\" > 0");
+
                     b.HasIndex(new[] { "FirstSeen" }, "IX_Deposits_PaymentOwed")
                         .HasFilter("\"InvoiceId\" IS NOT NULL AND \"PaymentId\" IS NULL");
 
@@ -1080,6 +1086,9 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<decimal?>("PlannedFee")
+                        .HasColumnType("numeric");
+
+                    b.Property<decimal?>("PriceBeforeSend")
                         .HasColumnType("numeric");
 
                     b.Property<string>("RawStatus")

@@ -30,8 +30,12 @@ public static class BitgetExchange
         ],
         SettlementKeyHints =
         [
-            "Sweeping to a main account needs the Withdraw permission, which Bitget only accepts on a key bound to your server's IP address, and the destination address saved in Bitget's withdrawal address book.",
-            "Converting to a settlement asset before sweeping also needs the spot Trade permission on that key."
+            "Sending funds to a main account needs the Withdraw permission, which Bitget only accepts on a key bound to your server's IP address, and the destination address saved in Bitget's withdrawal address book.",
+            "Selling received funds before they are sent on also needs the spot Trade permission on that key."
+        ],
+        SellingKeyHints =
+        [
+            "Selling needs the spot Trade permission on the key."
         ],
         Chains = BitgetChains.Map,
         CreateClient = (http, options, time) => new BitgetClient(http, options, time),

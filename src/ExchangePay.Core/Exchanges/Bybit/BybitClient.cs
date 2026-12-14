@@ -485,7 +485,7 @@ public sealed class BybitClient(HttpClient http, ExchangeConnectionOptions optio
         }
         // Bybit gave this id out itself, so "never accepted" cannot be the reason. Without a time range
         // the list covers 30 days; an older withdrawal is simply not shown any more.
-        return new WithdrawalStatus { WithdrawalId = withdrawalId, State = WithdrawalState.Unknown };
+        return new WithdrawalStatus { WithdrawalId = withdrawalId, State = WithdrawalState.Unknown, RawStatus = ExchangeLookup.NotListed };
     }
 
     /// <summary>

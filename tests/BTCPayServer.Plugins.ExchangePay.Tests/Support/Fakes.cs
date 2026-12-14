@@ -29,6 +29,12 @@ public sealed class FakeExchange
     public bool SupportsWithdrawal { get; set; }
     public bool HasSeparateTradingWallet { get; set; }
 
+    /// <summary>The market a sale asks for; by default every pair is offered with no limits.</summary>
+    public Func<string, string, SpotMarket?>? Market { get; set; }
+
+    /// <summary>Thrown by the read of a market for as long as it is set.</summary>
+    public Exception? MarketError { get; set; }
+
     /// <summary>Thrown by the matching call for as long as it is set.</summary>
     public Exception? AccountError { get; set; }
     public Exception? NetworksError { get; set; }
@@ -50,6 +56,9 @@ public sealed class FakeExchange
     public int AccountCalls;
     public int NetworkCalls;
 
+    /// <summary>Balances, sales, withdrawals and transfers between wallets.</summary>
+    public FakeMoneyDesk Money { get; } = new();
+
     public IReadOnlyList<DepositQuery> DepositQueries
     {
         get { lock (_gate) return _queries.ToArray(); }
@@ -61,7 +70,8 @@ public sealed class FakeExchange
     }
 
     public FakeExchange Offer(string asset, string networkId, string? chain = null, decimal? minDeposit = null,
-        bool? memoRequired = null, bool depositEnabled = true)
+        bool? memoRequired = null, bool depositEnabled = true, decimal? withdrawFee = null, decimal? withdrawMin = null,
+        int? withdrawPrecision = null, bool withdrawEnabled = true)
     {
         lock (_gate)
         {
@@ -72,7 +82,11 @@ public sealed class FakeExchange
                 NetworkId = networkId,
                 MinDeposit = minDeposit,
                 MemoRequired = memoRequired,
-                DepositEnabled = depositEnabled
+                DepositEnabled = depositEnabled,
+                WithdrawFee = withdrawFee,
+                WithdrawMin = withdrawMin,
+                WithdrawPrecision = withdrawPrecision,
+                WithdrawEnabled = withdrawEnabled
             });
         }
         return this;
@@ -208,31 +222,96 @@ public sealed class FakeExchangeClient(ExchangeKind kind, FakeExchange exchange,
     }
 
     public Task<IReadOnlyList<AssetBalance>> GetBalancesAsync(IReadOnlyCollection<string>? assets, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException();
-
-    public Task<WithdrawalResult> WithdrawAsync(WithdrawalRequest request, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException();
-
-    public Task<WithdrawalStatus?> GetWithdrawalAsync(string? withdrawalId, string clientId, string asset, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException();
-
-    public Task<SpotMarket?> GetSpotMarketAsync(string baseAsset, string quoteAsset, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException();
+        Task.FromResult(exchange.Money.Balances(WalletKind.Funding, assets));
 
     public Task<IReadOnlyList<AssetBalance>> GetTradingBalancesAsync(IReadOnlyCollection<string>? assets, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException();
+        Task.FromResult(exchange.Money.Balances(HasSeparateTradingWallet ? WalletKind.Trading : WalletKind.Funding, assets));
 
-    public Task<WalletTransferResult> TransferAsync(WalletTransferRequest request, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException();
+    public async Task<WithdrawalResult> WithdrawAsync(WithdrawalRequest request, CancellationToken cancellationToken = default)
+    {
+        var desk = exchange.Money;
+        var taken = await desk.TakeAsync("withdraw", request.ClientId, request.Asset, request.Amount,
+            (r, script) =>
+            {
+                r.WithdrawalState = script.WithdrawalState;
+                desk.Move(WalletKind.Funding, request.Asset, -request.Amount);
+            },
+            id => new FakeMoneyRequest { Kind = "withdraw", ClientId = request.ClientId, Id = id, Asset = request.Asset, Amount = request.Amount });
+        return new WithdrawalResult(taken.Id);
+    }
+
+    public Task<WithdrawalStatus?> GetWithdrawalAsync(string? withdrawalId, string clientId, string asset, CancellationToken cancellationToken = default) =>
+        Task.FromResult(exchange.Money.Find("withdraw", withdrawalId, clientId) is { } r
+            ? new WithdrawalStatus { WithdrawalId = r.Id, State = r.WithdrawalState, TxId = r.TxId, Fee = r.Fee, Amount = r.Amount, RawStatus = r.WithdrawalState.ToString() }
+            : withdrawalId is not null && exchange.Money.NamesUnlistedById
+                ? new WithdrawalStatus { WithdrawalId = withdrawalId, State = WithdrawalState.Unknown, RawStatus = ExchangeLookup.NotListed }
+                : null);
+
+    public Task<SpotMarket?> GetSpotMarketAsync(string baseAsset, string quoteAsset, CancellationToken cancellationToken = default)
+    {
+        if (exchange.MarketError is { } error)
+            throw error;
+        return Task.FromResult(exchange.Market is { } market
+            ? market(baseAsset, quoteAsset)
+            : new SpotMarket { Symbol = baseAsset + quoteAsset, Base = baseAsset, Quote = quoteAsset });
+    }
+
+    public async Task<WalletTransferResult> TransferAsync(WalletTransferRequest request, CancellationToken cancellationToken = default)
+    {
+        var desk = exchange.Money;
+        var taken = await desk.TakeAsync("transfer", request.ClientId, request.Asset, request.Amount,
+            (r, script) =>
+            {
+                r.TransferState = script.TransferState;
+                if (script.TransferState != WalletTransferState.Failed)
+                {
+                    desk.Move(request.From, request.Asset, -request.Amount);
+                    desk.Move(request.To, request.Asset, request.Amount);
+                }
+            },
+            id => new FakeMoneyRequest { Kind = "transfer", ClientId = request.ClientId, Id = id, Asset = request.Asset, Amount = request.Amount });
+        return new WalletTransferResult(taken.Id, taken.TransferState);
+    }
 
     public Task<WalletTransferResult?> GetTransferAsync(string? transferId, string clientId, string asset, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException();
+        Task.FromResult(exchange.Money.Find("transfer", transferId, clientId) is { } r ? new WalletTransferResult(r.Id, r.TransferState) : null);
 
-    public Task<SpotOrderResult> SellMarketAsync(SpotSellRequest request, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException();
+    public async Task<SpotOrderResult> SellMarketAsync(SpotSellRequest request, CancellationToken cancellationToken = default)
+    {
+        var desk = exchange.Money;
+        var wallet = HasSeparateTradingWallet ? WalletKind.Trading : WalletKind.Funding;
+        var taken = await desk.TakeAsync("sell", request.ClientId, request.Market.Base, request.Amount,
+            (r, script) =>
+            {
+                r.SaleState = script.SaleState;
+                r.Sold = script.SaleState == SpotOrderState.Failed ? script.Sold ?? 0m : script.Sold ?? request.Amount;
+                r.Received = r.Sold * desk.Price;
+                desk.Move(wallet, request.Market.Base, -r.Sold);
+                desk.Move(wallet, request.Market.Quote, r.Received);
+                if (r.Sold > 0m && desk.SaleFee > 0m && desk.SaleFeeAsset is { } feeAsset)
+                {
+                    r.Fee = desk.SaleFee;
+                    r.FeeAsset = feeAsset;
+                    desk.Move(wallet, feeAsset, -desk.SaleFee);
+                }
+            },
+            id => new FakeMoneyRequest { Kind = "sell", ClientId = request.ClientId, Id = id, Asset = request.Market.Base, Amount = request.Amount });
+        return Order(taken);
+    }
 
     public Task<SpotOrderResult?> GetOrderAsync(SpotMarket market, string? orderId, string clientId, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException();
+        Task.FromResult(exchange.Money.Find("sell", orderId, clientId) is { } r ? Order(r) : null);
+
+    private static SpotOrderResult Order(FakeMoneyRequest r) => new()
+    {
+        OrderId = r.Id,
+        State = r.SaleState,
+        Sold = r.Sold,
+        Received = r.Received,
+        Fee = r.Fee ?? 0m,
+        FeeAsset = r.FeeAsset,
+        RawStatus = r.SaleState.ToString()
+    };
 }
 
 /// <summary>Hands out fake clients by API key. A key nobody registered is rejected like a wrong key.</summary>
@@ -280,6 +359,8 @@ public sealed class FakeStores : IStoreGateway
         return store;
     }
 
+    public void Remove(string storeId) => _stores.TryRemove(storeId, out _);
+
     public Task<BTCPayServer.Data.StoreData?> FindAsync(string storeId, CancellationToken cancellationToken = default) =>
         Task.FromResult(_stores.GetValueOrDefault(storeId));
 
@@ -289,6 +370,13 @@ public sealed class FakeStores : IStoreGateway
         _stores[store.Id] = store;
         return Task.CompletedTask;
     }
+    /// <summary>The names of the store's users, by store and user id.</summary>
+    public ConcurrentDictionary<string, Dictionary<string, string>> Users { get; } = new(StringComparer.Ordinal);
+
+    public Task<IReadOnlyDictionary<string, string>> UserNamesAsync(string storeId, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyDictionary<string, string>>(Users.TryGetValue(storeId, out var users)
+            ? new Dictionary<string, string>(users, StringComparer.Ordinal)
+            : new Dictionary<string, string>(StringComparer.Ordinal));
 }
 
 /// <summary>

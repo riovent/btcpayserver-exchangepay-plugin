@@ -8,6 +8,7 @@ using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Hosting;
 using BTCPayServer.Plugins.ExchangePay.Payments;
+using BTCPayServer.Plugins.ExchangePay.Payouts;
 using BTCPayServer.Plugins.ExchangePay.Rates;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using BTCPayServer.Services.Rates;
@@ -42,6 +43,7 @@ public class ExchangePayPlugin : BaseBTCPayServerPlugin
         AddServices(services, assets);
         AddBTCPayAdapters(services);
         AddPaymentMethods(services, assets);
+        AddPayoutMethods(services, assets);
         AddBackgroundWork(services);
         AddRates(services, assets);
 
@@ -78,6 +80,7 @@ public class ExchangePayPlugin : BaseBTCPayServerPlugin
         services.AddSingleton<AccountService>();
         services.AddSingleton<StoreSettingsService>();
         services.AddSingleton<AddressCacheService>();
+        services.AddSingleton<SettlementLedger>();
         services.AddSingleton<DepositService>();
         services.AddSingleton<DepositReader>();
         services.AddSingleton<IAccountHistoryReader>(provider => provider.GetRequiredService<DepositReader>());
@@ -97,9 +100,30 @@ public class ExchangePayPlugin : BaseBTCPayServerPlugin
         });
         services.AddSingleton<PushHub>();
         services.AddSingleton<OverviewService>();
+        services.AddSingleton<SettlementOverview>();
+        services.AddSingleton<PayoutPages>();
         services.AddSingleton<CatalogueRefresher>();
         services.AddSingleton<ReservationReleaser>();
         services.AddSingleton<ReservationReconciler>();
+        services.AddSingleton<SettlementSweep>();
+        services.AddSingleton<SettlementClock>();
+        services.AddSingleton<PayoutLateResults>();
+        services.AddSingleton<MoneyRequests>();
+        services.TryAddSingleton<TickerCache>();
+        services.TryAddSingleton<ISettlementPrices, TickerPrices>();
+        services.AddSingleton<SettlementSignal>();
+        services.AddSingleton<SettlementBooking>();
+        services.AddSingleton<SettlementForwarding>();
+        services.AddSingleton<SettlementArrivals>();
+        services.AddSingleton<SettlementPlanner>();
+        services.AddSingleton<SettlementRuns>();
+        services.AddSingleton<PayoutPlanner>();
+        services.AddSingleton<PayoutWithdrawals>();
+        services.AddSingleton<SettlementWorker>();
+        services.AddSingleton<SettlementChecks>();
+        services.AddSingleton<SettlementDecisions>();
+        services.AddSingleton<SettlementHourlyCheck>();
+        services.AddSingleton<PayoutOffers>();
     }
 
     /// <summary>The places where the plugin's services reach into BTCPay Server's invoices, payments, stores and rates.</summary>
@@ -109,6 +133,7 @@ public class ExchangePayPlugin : BaseBTCPayServerPlugin
         services.TryAddSingleton<IInvoiceLookup, BTCPayInvoiceLookup>();
         services.TryAddSingleton<IStoreGateway, BTCPayStoreGateway>();
         services.TryAddSingleton<IStoreRates, BTCPayStoreRates>();
+        services.TryAddSingleton<IPayoutGateway, BTCPayPayoutGateway>();
     }
 
     private static void AddPaymentMethods(IServiceCollection services, ExchangePayAssets assets)
@@ -128,6 +153,25 @@ public class ExchangePayPlugin : BaseBTCPayServerPlugin
         services.AddUIExtension("store-integrations-nav", ExchangePayConstants.StoreNavPartial);
     }
 
+    /// <summary>
+    /// One payout handler per asset whose code fits a payout method id. When the
+    /// network object BTCPay needs cannot be built, none is registered and the start-up report says why.
+    /// </summary>
+    internal static void AddPayoutMethods(IServiceCollection services, ExchangePayAssets assets)
+    {
+        var failure = PayoutNetworks.Check();
+        services.AddSingleton(new PayoutSupport(failure));
+        if (failure is not null)
+            return;
+        foreach (var asset in assets.All.Where(PayoutNetworks.Fits))
+        {
+            var network = PayoutNetworks.Create(asset);
+            services.AddSingleton<IPayoutHandler>(provider => new ExchangePayPayoutHandler(asset, network,
+                provider.GetRequiredService<PayoutOffers>(), provider.GetRequiredService<IPayoutGateway>(),
+                provider.GetService<IOptions<BTCPayServerOptions>>()?.Value.RootPath));
+        }
+    }
+
     private static void AddBackgroundWork(IServiceCollection services)
     {
         services.AddHostedService(provider => provider.GetRequiredService<DepositWatcher>());
@@ -136,13 +180,18 @@ public class ExchangePayPlugin : BaseBTCPayServerPlugin
         services.AddSingleton<InvoiceEventListener>();
         services.AddHostedService(provider => provider.GetRequiredService<InvoiceEventListener>());
         services.AddScheduledTask<ReservationReleaser>(ReservationReleaser.Interval);
+        services.AddScheduledTask<SettlementSweep>(SettlementSweep.Interval);
+        services.AddScheduledTask<SettlementHourlyCheck>(SettlementHourlyCheck.Interval);
+        // Always registered; it does nothing while no store has settlement switched on.
+        services.AddHostedService(provider => provider.GetRequiredService<SettlementWorker>());
+        services.AddHostedService(provider => provider.GetRequiredService<PayoutOffers>());
         services.AddStartupTask<ReconcileStartupTask>();
         services.AddStartupTask<StartupReport>();
     }
 
     internal static void AddRates(IServiceCollection services, ExchangePayAssets assets)
     {
-        services.AddSingleton<TickerCache>();
+        services.TryAddSingleton<TickerCache>();
         foreach (var source in ExchangePayRates.Sources)
         {
             services.AddSingleton<IRateProvider>(provider =>

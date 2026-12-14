@@ -30,7 +30,9 @@ public sealed class MigrationTests(TestDatabase database) : IClassFixture<TestDa
     public async Task The_migrations_apply_to_an_empty_database_in_their_order()
     {
         await using var db = database.CreateContext();
-        Assert.Equal(["20261213000000_Init", "20261214000000_SettlementAndPayouts"], await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(["20261213000000_Init", "20261214000000_SettlementAndPayouts", "20261214120000_SettlementLedgerSweep",
+                "20261215000000_StepPriceBeforeSend"],
+            await db.Database.GetAppliedMigrationsAsync());
     }
 
     [Fact]
@@ -199,6 +201,18 @@ public sealed class MigrationTests(TestDatabase database) : IClassFixture<TestDa
 
         Assert.Equal("((\"InvoiceId\" IS NOT NULL) AND (\"PaymentId\" IS NULL))", await ConditionOfAsync(ExchangePayDbContext.PaymentOwedIndex));
         Assert.Equal("((\"InvoiceId\" IS NULL) AND (\"SetAsideAt\" IS NULL))", await ConditionOfAsync(ExchangePayDbContext.UndecidedIndex));
+
+        // The ledger's sweep: what a counted deposit is, apart from the store's ledger start, by the
+        // names its state and its payment's status are stored under.
+        Assert.Equal(
+            "((\"SettlementCounted\" IS NULL) AND (\"InvoiceId\" IS NOT NULL) AND (\"PaymentId\" IS NOT NULL) AND " +
+            "(\"State\" = 'Settled') AND (\"PaymentStatus\" = 'Settled') AND (\"Amount\" > (0)::numeric))",
+            await ConditionOfAsync(ExchangePayDbContext.UncountedIndex));
+        Assert.Equal(
+            "((\"SettlementCounted\" IS NOT NULL) AND ((\"InvoiceId\" IS NULL) OR (\"PaymentId\" IS NULL) OR " +
+            "(\"State\" <> 'Settled') OR (\"PaymentStatus\" IS NULL) OR (\"PaymentStatus\" <> 'Settled') OR " +
+            "(\"SettlementCounted\" <> \"Amount\")))",
+            await ConditionOfAsync(ExchangePayDbContext.MiscountedIndex));
     }
 
     /// <summary>The condition of an index over a part of a table, as PostgreSQL holds it, without the types it adds to each text.</summary>

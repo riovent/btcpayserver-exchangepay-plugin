@@ -1,0 +1,397 @@
+@using BTCPayServer.Client
+@using BTCPayServer.Plugins.ExchangePay.Controllers
+@using BTCPayServer.Plugins.ExchangePay.Services
+@model SettlementPageViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Settlement"]).SetCategory(WellKnownCategories.Store));
+    string Amount(decimal value) => SettlementPlanner.Plain(value);
+    string StateText(SettlementRunState state) => state switch
+    {
+        SettlementRunState.AwaitingApproval => StringLocalizer["Waits for approval"].Value,
+        SettlementRunState.Ready => StringLocalizer["Ready"].Value,
+        SettlementRunState.Running => StringLocalizer["Running"].Value,
+        SettlementRunState.NeedsPerson => StringLocalizer["Needs you"].Value,
+        SettlementRunState.Done => StringLocalizer["Done"].Value,
+        SettlementRunState.Failed => StringLocalizer["Failed"].Value,
+        _ => StringLocalizer["Stopped"].Value
+    };
+    string StateClass(SettlementRunState state) => state switch
+    {
+        SettlementRunState.Done => "bg-success",
+        SettlementRunState.Failed => "bg-danger",
+        SettlementRunState.NeedsPerson => "bg-warning",
+        _ => "bg-secondary"
+    };
+
+    async Task RunsTable(IReadOnlyList<RunRowViewModel> runs, string id, bool withSwitch)
+    {
+        <div class="table-responsive">
+            <table class="table table-hover" id="@id">
+                <thead>
+                <tr>
+                    @if (withSwitch)
+                    {
+                        <vc:date-column column-name="@StringLocalizer["Started"].Value" />
+                    }
+                    else
+                    {
+                        <th class="date-col" text-translate="true">Started</th>
+                    }
+                    <th text-translate="true">Account</th>
+                    <th text-translate="true">State</th>
+                    <th text-translate="true">What it says</th>
+                </tr>
+                </thead>
+                <tbody>
+                @foreach (var run in runs)
+                {
+                    <tr>
+                        <td class="date-col text-nowrap">
+                            <a asp-action="Run" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id">@run.CreatedAt.ToBrowserDate()</a>
+                        </td>
+                        <td>@run.AccountLabel</td>
+                        <td><span class="badge @StateClass(run.State)">@StateText(run.State)</span></td>
+                        <td>
+                            <span data-sensitive>@StringLocalizer[run.Sentence]</span>
+                            @if (run.ArrivalSentence is { } arrival)
+                            {
+                                <div class="text-secondary"><span data-sensitive>@StringLocalizer[arrival]</span></div>
+                            }
+                        </td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        </div>
+    }
+}
+
+<div class="sticky-header">
+    <h2 class="my-1">@ViewData["Title"]</h2>
+    @if (Model.Enabled)
+    {
+        <div class="d-flex gap-2">
+            <form method="post" asp-action="SettleNow" asp-route-storeId="@Model.StoreId">
+                <button type="submit" class="btn btn-primary" id="SettleNow" text-translate="true">Settle now</button>
+            </form>
+            @if (Model.PausedByPerson)
+            {
+                <form method="post" asp-action="Resume" asp-route-storeId="@Model.StoreId">
+                    <button type="submit" class="btn btn-secondary" id="Resume" text-translate="true">Resume</button>
+                </form>
+            }
+            else
+            {
+                <form method="post" asp-action="Pause" asp-route-storeId="@Model.StoreId">
+                    <button type="submit" class="btn btn-secondary" id="Pause" text-translate="true">Pause</button>
+                </form>
+            }
+        </div>
+    }
+</div>
+<partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Settlement")" />
+<partial name="_StatusMessage" />
+
+<div class="row">
+    <div class="col-xxl-constrain">
+        @if (!Model.Enabled)
+        {
+            <p id="SettlementOff">
+                <span text-translate="true">Settlement is switched off for this store. Payments stay on the exchange accounts as they arrive.</span>
+                <a asp-controller="UIExchangePaySettings" asp-action="Settings" asp-route-storeId="@Model.StoreId" asp-fragment="Settlement" text-translate="true">Switch it on in the settings.</a>
+            </p>
+        }
+        else
+        {
+            <p class="text-secondary" id="SettlementOn">
+                @if (Model.Convert)
+                {
+                    @StringLocalizer["Payments are sold for {0} on the account that received them.", Model.TargetAsset]
+                }
+                else
+                {
+                    @StringLocalizer["Payments are counted. Selling is switched off in the settings."]
+                }
+                @if (Model.LedgerStartAt is { } start)
+                {
+                    <span>@StringLocalizer["Payments credited since"] @start.ToBrowserDate() @StringLocalizer["are counted."]</span>
+                }
+            </p>
+        }
+
+        @if (Model.Pauses.Count > 0)
+        {
+            <h3 class="mt-4 mb-3" text-translate="true">Pauses</h3>
+            <div id="Pauses">
+                @foreach (var pause in Model.Pauses)
+                {
+                    <div class="alert alert-warning" id="Pause-@pause.Id">
+                        <div>
+                            @if (pause.AccountLabel is { } label)
+                            {
+                                <strong>@label:</strong>
+                            }
+                            <span data-sensitive>@StringLocalizer[pause.Sentence]</span>
+                            @if (pause.RunId is { } runId)
+                            {
+                                <a asp-action="Run" asp-route-storeId="@Model.StoreId" asp-route-runId="@runId" class="alert-link" text-translate="true">Look at the run.</a>
+                            }
+                            @if (pause.PayoutWithdrawalId is { } withdrawalId)
+                            {
+                                <a permission="@Policies.CanManagePayouts" asp-controller="UIExchangePayPayouts" asp-action="Withdrawal" asp-route-storeId="@Model.StoreId" asp-route-rowId="@withdrawalId" class="alert-link" text-translate="true">Look at the withdrawal.</a>
+                            }
+                        </div>
+                        @if (pause.LiftedByResume)
+                        {
+                            <div class="mt-1" text-translate="true">Resume lifts it.</div>
+                        }
+                        else if (pause.LiftedByNewLedger)
+                        {
+                            <form method="post" asp-action="NewLedger" asp-route-storeId="@Model.StoreId" class="mt-2">
+                                <button type="submit" class="btn btn-sm btn-primary" id="NewLedger" text-translate="true">Start a new ledger</button>
+                            </form>
+                        }
+                        else
+                        {
+                            <form method="post" asp-action="LiftPause" asp-route-storeId="@Model.StoreId" asp-route-pauseId="@pause.Id" class="mt-2">
+                                @if (pause.NeedsLooked)
+                                {
+                                    <div class="form-check">
+                                        <input type="checkbox" class="form-check-input" name="looked" value="true" id="Looked-@pause.Id" />
+                                        <label class="form-check-label" for="Looked-@pause.Id" text-translate="true">I looked at what happened.</label>
+                                    </div>
+                                }
+                                @if (pause.NeedsSameAccount)
+                                {
+                                    <div class="form-check">
+                                        <input type="checkbox" class="form-check-input" name="sameAccount" value="true" id="SameAccount-@pause.Id" />
+                                        <label class="form-check-label" for="SameAccount-@pause.Id">@StringLocalizer["This key belongs to the same {0} account as before.", pause.ExchangeName ?? ""]</label>
+                                    </div>
+                                }
+                                @if (pause.ChecksBalance)
+                                {
+                                    <div class="form-text mb-1" text-translate="true">The balance is read again and compared with the ledger. The pause is lifted only when nothing is lower than the ledger expects. If funds were moved at the exchange on purpose, take them out of their pool below first.</div>
+                                }
+                                <button type="submit" class="btn btn-sm btn-primary" id="Lift-@pause.Id" text-translate="true">Lift the pause</button>
+                            </form>
+                        }
+                    </div>
+                }
+            </div>
+        }
+
+        @if (Model.NeedsYou.Count > 0)
+        {
+            <h3 class="mt-4 mb-3" text-translate="true">Needs you</h3>
+            <ul class="list-group mb-4" id="NeedsYou">
+                @foreach (var row in Model.NeedsYou)
+                {
+                    <li class="list-group-item d-flex justify-content-between align-items-start gap-3">
+                        <span data-sensitive>@StringLocalizer[row.Sentence]</span>
+                        @switch (row.Kind)
+                        {
+                            case NeedsYouKind.Run:
+                                <a asp-action="Run" asp-route-storeId="@Model.StoreId" asp-route-runId="@row.RunId" class="btn btn-sm btn-primary text-nowrap" text-translate="true">Decide</a>
+                                break;
+                            case NeedsYouKind.PoolStopped:
+                                <form method="post" asp-action="RetryPool" asp-route-storeId="@Model.StoreId" asp-route-poolId="@row.PoolId">
+                                    <input type="hidden" name="seen" value="@row.PoolSeen" />
+                                    <button type="submit" class="btn btn-sm btn-primary text-nowrap" text-translate="true">Try again</button>
+                                </form>
+                                break;
+                            case NeedsYouKind.Approval:
+                                <div class="d-flex gap-2">
+                                    <form method="post" asp-action="ApproveForward" asp-route-storeId="@Model.StoreId" asp-route-runId="@row.RunId">
+                                        <input type="hidden" name="seen" value="@row.RunSeen" />
+                                        <button type="submit" class="btn btn-sm btn-primary text-nowrap" id="Approve-@row.RunId" text-translate="true">Approve</button>
+                                    </form>
+                                    <form method="post" asp-action="DeclineForward" asp-route-storeId="@Model.StoreId" asp-route-runId="@row.RunId">
+                                        <input type="hidden" name="seen" value="@row.RunSeen" />
+                                        <button type="submit" class="btn btn-sm btn-outline-secondary text-nowrap" id="Decline-@row.RunId" text-translate="true">Decline</button>
+                                    </form>
+                                </div>
+                                break;
+                            case NeedsYouKind.Destination:
+                                <a href="#Destination-@row.DestinationId" class="btn btn-sm btn-primary text-nowrap" text-translate="true">Look at the address</a>
+                                break;
+                            case NeedsYouKind.Payout:
+                                <a permission="@Policies.CanManagePayouts" asp-controller="UIExchangePayPayouts" asp-action="Withdrawal" asp-route-storeId="@Model.StoreId" asp-route-rowId="@row.PayoutWithdrawalId" class="btn btn-sm btn-primary text-nowrap" text-translate="true">Look at it</a>
+                                <span not-permission="@Policies.CanManagePayouts" class="text-secondary text-nowrap" text-translate="true">For a person who may manage payouts</span>
+                                break;
+                            case NeedsYouKind.Arrival:
+                                <div class="d-flex gap-2">
+                                    <a asp-action="Run" asp-route-storeId="@Model.StoreId" asp-route-runId="@row.RunId" class="btn btn-sm btn-outline-secondary text-nowrap" text-translate="true">Look at it</a>
+                                    <form method="post" asp-action="ConfirmArrival" asp-route-storeId="@Model.StoreId" asp-route-runId="@row.RunId">
+                                        <input type="hidden" name="seen" value="@row.RunSeen" />
+                                        <button type="submit" class="btn btn-sm btn-primary text-nowrap" id="Arrived-@row.RunId" text-translate="true">It arrived</button>
+                                    </form>
+                                </div>
+                                break;
+                            default:
+                                <form method="post" asp-action="WriteOff" asp-route-storeId="@Model.StoreId" asp-route-poolId="@row.PoolId">
+                                    <input type="hidden" name="seen" value="@row.PoolSeen" />
+                                    <button type="submit" class="btn btn-sm btn-outline-danger text-nowrap" text-translate="true">Write it off</button>
+                                </form>
+                                break;
+                        }
+                    </li>
+                }
+            </ul>
+        }
+
+        <h3 class="mt-4 mb-3" text-translate="true">Pools</h3>
+        @if (Model.Pools.Count == 0)
+        {
+            <p class="text-secondary" id="NoPools" text-translate="true">Nothing has been counted for settlement yet.</p>
+        }
+        else
+        {
+            <div class="table-responsive">
+                <table class="table table-hover" id="PoolsTable">
+                    <thead>
+                    <tr>
+                        <th text-translate="true">Account</th>
+                        <th text-translate="true">Asset</th>
+                        <th class="text-end" text-translate="true">Available</th>
+                        <th class="text-end" text-translate="true">Reserved</th>
+                        <th class="text-end" text-translate="true">Missing</th>
+                        <th text-translate="true">What happens next</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    @foreach (var pool in Model.Pools)
+                    {
+                        <tr>
+                            <td>@pool.AccountLabel <span class="text-secondary">(@pool.ExchangeName)</span></td>
+                            <td>@pool.Asset</td>
+                            <td class="text-end"><span data-sensitive>@Amount(pool.Available)</span></td>
+                            <td class="text-end"><span data-sensitive>@Amount(pool.Reserved)</span></td>
+                            <td class="text-end"><span data-sensitive>@Amount(pool.Shortfall)</span></td>
+                            <td>
+                                @if (pool.Note.Length > 0)
+                                {
+                                    <span data-sensitive>@StringLocalizer[pool.Note]</span>
+                                }
+                                @if (pool.PlanAfter is { } after)
+                                {
+                                    <div class="text-secondary">@StringLocalizer["Looked at again from"] @after.ToBrowserDate()</div>
+                                }
+                                @if (pool.CanTakeOut)
+                                {
+                                    <form method="post" asp-action="TakeOut" asp-route-storeId="@Model.StoreId" asp-route-poolId="@pool.Id" class="d-flex gap-2 mt-1">
+                                        <input type="hidden" name="seen" value="@pool.Seen" />
+                                        <input type="text" name="amount" class="form-control form-control-sm w-auto" inputmode="decimal" aria-label="@StringLocalizer["Amount to take out"]" />
+                                        <button type="submit" class="btn btn-sm btn-outline-secondary text-nowrap" text-translate="true">Take out of the pool</button>
+                                    </form>
+                                }
+                            </td>
+                        </tr>
+                    }
+                    </tbody>
+                </table>
+            </div>
+        }
+        @if (Model.NotFinalDeposits > 0)
+        {
+            <p class="text-secondary" id="NotFinal">@StringLocalizer["{0} counted deposits are not final after 14 days.", Model.NotFinalDeposits]</p>
+        }
+
+        @if (Model.Forward || Model.Destinations.Count > 0)
+        {
+            <h3 class="mt-4 mb-3" text-translate="true">Destinations</h3>
+            @if (Model.Forward)
+            {
+                <p class="text-secondary" id="ForwardOn">
+                    @if (Model.MainAccountLabel is { } mainLabel)
+                    {
+                        @StringLocalizer["Settled funds are sent to the main account {0}, only to addresses confirmed here.", mainLabel]
+                    }
+                    else
+                    {
+                        @StringLocalizer["Settled funds are to be sent to a main account, but the one the settings name is no longer on this store."]
+                    }
+                </p>
+            }
+            @if (Model.Destinations.Count == 0)
+            {
+                <p class="text-secondary" id="NoDestinations" text-translate="true">No address of the main account has been read yet. It is read when the first transfer is planned.</p>
+            }
+            else
+            {
+                <div class="table-responsive">
+                    <table class="table table-hover" id="DestinationsTable">
+                        <thead>
+                        <tr>
+                            <th text-translate="true">Asset</th>
+                            <th text-translate="true">Network</th>
+                            <th text-translate="true">Address</th>
+                            <th text-translate="true">State</th>
+                            <th text-translate="true">Last arrival</th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        @foreach (var destination in Model.Destinations)
+                        {
+                            <tr id="Destination-@destination.Id">
+                                <td>@destination.Asset</td>
+                                <td>@destination.Network <div class="text-secondary">@destination.MainAccountLabel</div></td>
+                                <td class="text-break">
+                                    <span class="font-monospace" data-sensitive>@destination.Address</span>
+                                    @if (destination.Memo is { Length: > 0 } memo)
+                                    {
+                                        <div><span text-translate="true">Memo:</span> <span class="font-monospace" data-sensitive>@memo</span></div>
+                                    }
+                                </td>
+                                <td>
+                                    <span data-sensitive>@StringLocalizer[destination.Sentence]</span>
+                                    @if (destination.CanConfirm)
+                                    {
+                                        <form method="post" asp-action="ConfirmDestination" asp-route-storeId="@Model.StoreId" asp-route-destinationId="@destination.Id" class="mt-2">
+                                            <label class="form-label" for="Proof-@destination.Id" text-translate="true">Proof transfer</label>
+                                            <div class="d-flex gap-2">
+                                                <input type="text" name="proofAmount" id="Proof-@destination.Id" class="form-control form-control-sm w-auto" inputmode="decimal"
+                                                       value="@(destination.ProofAmount is { } proof ? Amount(proof) : "")" />
+                                                <button type="submit" class="btn btn-sm btn-primary text-nowrap" id="Confirm-@destination.Id" text-translate="true">Confirm the address</button>
+                                            </div>
+                                            <div class="form-text" text-translate="true">The first transfer to this address sends only this amount. Ordinary transfers follow once it has arrived.</div>
+                                        </form>
+                                    }
+                                    @if (destination.CanReplace)
+                                    {
+                                        <form method="post" asp-action="ReplaceDestination" asp-route-storeId="@Model.StoreId" asp-route-destinationId="@destination.Id" class="mt-2">
+                                            <button type="submit" class="btn btn-sm btn-outline-secondary" id="Replace-@destination.Id" text-translate="true">Read the address again</button>
+                                            <div class="form-text" text-translate="true">The main account's address is read again and waits for you to confirm it. This one stays as a record.</div>
+                                        </form>
+                                    }
+                                </td>
+                                <td class="text-nowrap">@(destination.LastArrivalAt is { } arrived ? arrived.ToBrowserDate() : "")</td>
+                            </tr>
+                        }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        }
+
+        <h3 class="mt-4 mb-3" text-translate="true">Runs</h3>
+        @if (Model.OpenRuns.Count == 0 && Model.History.Count == 0)
+        {
+            <p class="text-secondary" id="NoRuns" text-translate="true">No run yet.</p>
+        }
+        @if (Model.OpenRuns.Count > 0)
+        {
+            await RunsTable(Model.OpenRuns, "OpenRuns", true);
+        }
+        @if (Model.History.Count > 0)
+        {
+            <h4 class="mt-3 mb-2" text-translate="true">Ended</h4>
+            await RunsTable(Model.History, "History", Model.OpenRuns.Count == 0);
+        }
+
+        @if (Model.Payouts is { } payouts)
+        {
+            <h3 class="mt-4 mb-3" id="PayoutWithdrawals" text-translate="true">Payout withdrawals</h3>
+            <partial name="/Views/ExchangePay/_PayoutWithdrawalRows.cshtml" model="payouts" />
+        }
+    </div>
+</div>

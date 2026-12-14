@@ -1263,8 +1263,8 @@ public class BinanceTradingTests
     }
 
     [Fact]
-    public void The_key_hints_name_what_converting_needs()
+    public void The_key_hints_name_what_selling_needs()
     {
-        Assert.Contains(BinanceExchange.Descriptor.SettlementKeyHints, h => h.Contains("Converting") && h.Contains("Enable Spot & Margin Trading"));
+        Assert.Contains(BinanceExchange.Descriptor.SettlementKeyHints, h => h.Contains("Selling") && h.Contains("Enable Spot & Margin Trading"));
     }
 }

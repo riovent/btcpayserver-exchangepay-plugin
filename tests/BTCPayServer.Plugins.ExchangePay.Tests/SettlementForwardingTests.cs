@@ -1,0 +1,898 @@
+using BTCPayServer.Plugins.ExchangePay.Configuration;
+using BTCPayServer.Plugins.ExchangePay.Controllers;
+using BTCPayServer.Plugins.ExchangePay.Data;
+using BTCPayServer.Plugins.ExchangePay.Hosting;
+using BTCPayServer.Plugins.ExchangePay.Models;
+using BTCPayServer.Plugins.ExchangePay.Services;
+using BTCPayServer.Plugins.ExchangePay.Tests.Support;
+using ExchangePay.Core;
+using ExchangePay.Core.Matching;
+using Microsoft.EntityFrameworkCore;
+
+namespace BTCPayServer.Plugins.ExchangePay.Tests;
+
+/// <summary>
+/// Forwarding: a receiving account's pool of the target asset goes to the
+/// store's main account. Nothing goes to an address a person has not confirmed; a confirmed address first
+/// takes only the proof; the proof's arrival makes it proven; then ordinary transfers follow, one at a
+/// time. The pretend exchanges never reach a real one, and the ledger's two rules hold after every scenario.
+/// </summary>
+public sealed class SettlementForwardingTests(TestDatabase database) : IClassFixture<TestDatabase>
+{
+    private const string Store = "store-forward";
+    private const string User = "user-1";
+    private const string S = ExchangePayConstants.DatabaseSchema;
+
+    private sealed record Setup(TestHost Host, TestAccount Account, TestAccount Main)
+    {
+        public FakeMoneyDesk Money => Account.Exchange.Money;
+        public SettlementWorker Worker => Host.Get<SettlementWorker>();
+        public SettlementDecisions Decisions => Host.Get<SettlementDecisions>();
+    }
+
+    /// <summary>
+    /// A store whose receiving account may withdraw USDT over two networks, and a main account that takes
+    /// USDT over both. The settlement forwards; nothing is in the pools yet.
+    /// </summary>
+    private async Task<Setup> SetupAsync(Action<SettlementSettings>? change = null, string exchange = "okx",
+        Action<FakeExchange>? source = null, Action<FakeExchange>? main = null)
+    {
+        await database.ExecuteAsync($"TRUNCATE \"{S}\".\"SettlementDestinations\", \"{S}\".\"SettlementRuns\" CASCADE");
+        var host = await TestHost.CreateAsync(database);
+        await SyncAsync(host);
+        host.Stores.Put(new BTCPayServer.Data.StoreData { Id = Store });
+        var account = await host.AddAccountAsync(Store, exchange, configure: fake =>
+        {
+            fake.Offer("USDT", "tron", "TRX", withdrawFee: 1m, withdrawMin: 5m, withdrawPrecision: 2);
+            fake.Offer("USDT", "ethereum", "ETH", withdrawFee: 3m, withdrawMin: 10m, withdrawPrecision: 2);
+            fake.SupportsWithdrawal = true;
+            fake.Permissions = new() { CanRead = true, CanTrade = false, CanWithdraw = true, IpRestricted = true };
+            source?.Invoke(fake);
+        });
+        var mainAccount = await host.AddAccountAsync(Store, "binance", role: AccountRole.Main, configure: fake =>
+        {
+            fake.Offer("USDT", "tron", "TRX", minDeposit: 1m);
+            fake.Offer("USDT", "ethereum", "ETH", minDeposit: 1m);
+            fake.Permissions = new() { CanRead = true, CanTrade = false, CanWithdraw = false, IpRestricted = true };
+            main?.Invoke(fake);
+        });
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"Accounts\" SET \"MayWithdraw\" = true WHERE \"Id\" = '{account.Id}'");
+        account.Exchange.Money.Database = database;
+        var settings = new SettlementSettings { Enabled = true, Forward = true, MainAccountId = mainAccount.Id, TargetAsset = "USDT", ForwardMaxFeePercent = 50m };
+        change?.Invoke(settings);
+        Assert.Empty(await host.Get<SettlementLedger>().SaveSettingsAsync(Store, settings, User));
+        host.Advance(TimeSpan.FromSeconds(1));
+        return new Setup(host, account, mainAccount);
+    }
+
+    private static List<FakeMoneyRequest> Withdrawals(Setup setup) => setup.Money.Requests.Where(r => r.Kind == "withdraw").ToList();
+
+    private Task<DateTimeOffset> DbNowAsync() =>
+        database.ScalarAsync<DateTime>("SELECT now()").ContinueWith(t => new DateTimeOffset(DateTime.SpecifyKind(t.Result, DateTimeKind.Utc)));
+
+    private async Task SyncAsync(TestHost host) =>
+        host.Time.Now = new DateTimeOffset(DateTime.SpecifyKind(await database.ScalarAsync<DateTime>("SELECT now()"), DateTimeKind.Utc));
+
+    private static async Task PaidAsync(Setup setup, string id, decimal amount)
+    {
+        var host = setup.Host;
+        var invoiceId = "inv-" + id;
+        host.OpenInvoice(Store, invoiceId);
+        setup.Account.Exchange.Put(host.Deposit(id, amount));
+        await host.Reader.ReadAsync(new HistoryRead(setup.Account.AccountKey, host.Now.AddHours(-1), host.Now, ["USDT"]));
+        var row = await host.DepositAsync(id);
+        var result = await host.Deposits.AssignDepositAsync(Store, row.Id, invoiceId);
+        Assert.True(result.Ok, result.Error);
+        setup.Money.SetBalance("USDT", setup.Money.Balance("USDT") + amount);
+    }
+
+    private async Task PassAsync(Setup setup)
+    {
+        await SyncAsync(setup.Host);
+        // The arrivals are read at most every two minutes; a test does not wait for them.
+        setup.Host.Get<SettlementArrivals>().ReadAgain();
+        await setup.Worker.PassAsync();
+    }
+
+    private async Task DueAsync() =>
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"SettlementPools\" SET \"PlanAfter\" = now() - interval '1 second' WHERE \"Available\" > 0");
+
+    private async Task<SettlementPoolData> PoolAsync(Setup setup)
+    {
+        await using var db = database.CreateContext();
+        return await db.SettlementPools.AsNoTracking().SingleAsync(p => p.StoreId == Store && p.AccountKey == setup.Account.AccountKey && p.Asset == "USDT");
+    }
+
+    private async Task<List<SettlementRunData>> RunsAsync()
+    {
+        await using var db = database.CreateContext();
+        return await db.SettlementRuns.AsNoTracking().OrderBy(r => r.CreatedAt).ToListAsync();
+    }
+
+    private async Task<SettlementRunData> RunAsync(string id)
+    {
+        await using var db = database.CreateContext();
+        return await db.SettlementRuns.AsNoTracking().SingleAsync(r => r.Id == id);
+    }
+
+    private async Task<List<SettlementStepData>> StepsAsync(string runId)
+    {
+        await using var db = database.CreateContext();
+        return await db.SettlementSteps.AsNoTracking().Where(s => s.RunId == runId).OrderBy(s => s.Seq).ToListAsync();
+    }
+
+    /// <summary>The store's destinations over a network: every network a transfer may take is read, tron is the cheapest.</summary>
+    private async Task<List<SettlementDestinationData>> DestinationsAsync(string network = "tron")
+    {
+        await using var db = database.CreateContext();
+        return await db.SettlementDestinations.AsNoTracking().Where(d => d.StoreId == Store && d.NetworkId == network).OrderBy(d => d.ReadAt).ToListAsync();
+    }
+
+    private async Task<List<SettlementEntryData>> EntriesAsync(string poolId)
+    {
+        await using var db = database.CreateContext();
+        return await db.SettlementEntries.AsNoTracking().Where(e => e.PoolId == poolId).OrderBy(e => e.Id).ToListAsync();
+    }
+
+    private async Task<List<DecisionData>> DecisionsAsync(string action)
+    {
+        await using var db = database.CreateContext();
+        return await db.Decisions.AsNoTracking().Where(d => d.StoreId == Store && d.Action == action).ToListAsync();
+    }
+
+    /// <summary>The ledger's two rules, and no finished run that still holds a reservation.</summary>
+    private async Task AssertInvariantsAsync()
+    {
+        await using var db = database.CreateContext();
+        foreach (var pool in await db.SettlementPools.AsNoTracking().ToListAsync())
+        {
+            var sum = await db.SettlementEntries.Where(e => e.PoolId == pool.Id).SumAsync(e => e.Amount);
+            Assert.Equal(sum, pool.Available + pool.Reserved - pool.Shortfall);
+            Assert.True(pool.Available >= 0 && pool.Reserved >= 0 && pool.Shortfall >= 0);
+        }
+        Assert.Empty(await db.SettlementRuns.Where(r => r.FinishedAt != null && r.ReservedAmount != 0m).ToListAsync());
+    }
+
+    /// <summary>The withdrawal the exchange took is now done, with a transaction id and a fee.</summary>
+    private static void Done(Setup setup, SettlementStepData step, string txId, decimal fee) =>
+        setup.Money.Change(step.ClientId!, r =>
+        {
+            r.WithdrawalState = WithdrawalState.Completed;
+            r.TxId = txId;
+            r.Fee = fee;
+        });
+
+    private async Task FollowAsync(Setup setup, SettlementStepData step)
+    {
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"SettlementSteps\" SET \"NextLookupAt\" = now() - interval '1 second' WHERE \"Id\" = '{step.Id}'");
+        await PassAsync(setup);
+    }
+
+    private static DepositRecord Arrival(string id, decimal amount, DateTimeOffset at, string? txId = null, string? address = null,
+        DepositState state = DepositState.Settled) => new()
+    {
+        DepositId = id,
+        Asset = "USDT",
+        NetworkId = "tron",
+        Chain = "TRX",
+        Amount = amount,
+        State = state,
+        RawStatus = state.ToString(),
+        TxId = txId,
+        Address = address,
+        Timestamp = at
+    };
+
+    /// <summary>The first destination is read and confirmed, its proof sent, taken, done and arrived: the destination is proven.</summary>
+    private async Task<SettlementDestinationData> ProvenAsync(Setup setup)
+    {
+        await PaidAsync(setup, "dep-proof", 100m);
+        await PassAsync(setup);
+        var read = Assert.Single(await DestinationsAsync());
+        Assert.True((await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id)).Written);
+        await PassAsync(setup);
+        var proof = Assert.Single(await RunsAsync());
+        var step = Assert.Single(await StepsAsync(proof.Id));
+        Done(setup, step, "tx-proof", 1m);
+        await FollowAsync(setup, step);
+        setup.Main.Exchange.Put(Arrival("arr-proof", 5m, setup.Host.Now, txId: "tx-proof"));
+        await PassAsync(setup);
+        return (await DestinationsAsync()).Single(d => d.Id == read.Id);
+    }
+
+    // ---- Nothing to an unconfirmed address -----------------------------------------------------
+
+    [Fact]
+    public async Task Nothing_is_sent_to_an_address_that_was_only_read_and_the_pool_says_it_waits_for_confirmation()
+    {
+        var setup = await SetupAsync();
+        await PaidAsync(setup, "dep-1", 100m);
+
+        await PassAsync(setup);
+
+        Assert.Empty(await RunsAsync());
+        var destination = Assert.Single(await DestinationsAsync());
+        Assert.Equal((DestinationState.Read, "tron", setup.Main.AccountKey), (SettlementForwarding.StateOf(destination), destination.NetworkId, destination.MainAccountKey));
+        Assert.Equal("addr-" + setup.Main.Exchange.Uid!.ToLowerInvariant() + "-usdt-trx", destination.Address);
+        var pool = await PoolAsync(setup);
+        Assert.Equal(100m, pool.Available);
+        Assert.Contains("The main account's address of USDT on tron was read", pool.PlanNote);
+        Assert.Empty(Withdrawals(setup));
+
+        // Planned again, the address is still only read: still nothing.
+        await DueAsync();
+        await PassAsync(setup);
+        Assert.Empty(await RunsAsync());
+        Assert.Contains("The address on tron (fee 1) waits for you to confirm it.", (await PoolAsync(setup)).PlanNote);
+        Assert.Single(await DestinationsAsync());
+        await AssertInvariantsAsync();
+    }
+
+    // ---- The proof, then ordinary transfers ----------------------------------------------------
+
+    [Fact]
+    public async Task A_confirmed_address_takes_only_the_proof_and_its_arrival_makes_it_proven_then_the_rest_follows()
+    {
+        var setup = await SetupAsync();
+        await PaidAsync(setup, "dep-1", 100m);
+        await PassAsync(setup);
+        var read = Assert.Single(await DestinationsAsync());
+
+        var confirmed = await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id);
+        Assert.True(confirmed.Written, confirmed.Refusal);
+        var destination = Assert.Single(await DestinationsAsync());
+        // The default proof: the larger of the withdrawal minimum (5) and the main account's deposit minimum plus the fee (2).
+        Assert.Equal((DestinationState.Confirmed, 5m, User), (SettlementForwarding.StateOf(destination), destination.ProofAmount, destination.ConfirmedBy));
+        Assert.Single(await DecisionsAsync(SettlementDecisions.ConfirmDestinationAction));
+
+        await PassAsync(setup);
+        var proof = Assert.Single(await RunsAsync());
+        Assert.Equal((SettlementRunKind.Forward, true, 5m, read.Id), (proof.Kind, proof.IsProof, proof.Amount, proof.DestinationId));
+        var step = Assert.Single(await StepsAsync(proof.Id));
+        Assert.Equal((SettlementStepKind.Withdraw, read.Address, 5m, 1m), (step.Kind, step.Address, step.Amount, step.PlannedFee));
+        Assert.Equal(proof.Id, (await DestinationsAsync()).Single().ProofRunId);
+        var pool = await PoolAsync(setup);
+        Assert.Equal((94m, 6m), (pool.Available, pool.Reserved));
+        Assert.Equal(SettlementStepState.Accepted, step.State);
+        Assert.Equal(ArrivalState.Waiting, (await RunAsync(proof.Id)).ArrivalState);
+
+        // While the proof is on its way nothing else goes.
+        await DueAsync();
+        await PassAsync(setup);
+        Assert.Single(await RunsAsync());
+
+        Done(setup, step, "tx-proof", 1m);
+        await FollowAsync(setup, step);
+        var ended = await RunAsync(proof.Id);
+        Assert.Equal((SettlementRunState.Done, 0m, ArrivalState.Waiting), (ended.State, ended.ReservedAmount, ended.ArrivalState));
+        pool = await PoolAsync(setup);
+        Assert.Equal((94m, 0m), (pool.Available, pool.Reserved));
+
+        // Not arrived yet: still not proven, and nothing else is planned.
+        await DueAsync();
+        await PassAsync(setup);
+        Assert.Single(await RunsAsync());
+        Assert.Equal(DestinationState.Confirmed, SettlementForwarding.StateOf((await DestinationsAsync()).Single()));
+
+        // The deposit at the main account carries the withdrawal's transaction id.
+        setup.Main.Exchange.Put(Arrival("arr-1", 5m, setup.Host.Now, txId: "tx-proof"));
+        await PassAsync(setup);
+        var arrived = await RunAsync(proof.Id);
+        Assert.Equal((ArrivalState.Arrived, "arr-1", 5m), (arrived.ArrivalState, arrived.ArrivalDepositId, arrived.ArrivedAmount));
+        destination = (await DestinationsAsync()).Single();
+        Assert.Equal(DestinationState.Proven, SettlementForwarding.StateOf(destination));
+
+        // The pool was planned again on the arrival: the rest goes over the cheapest network.
+        await PassAsync(setup);
+        var runs = await RunsAsync();
+        Assert.Equal(2, runs.Count);
+        var rest = runs[1];
+        Assert.False(rest.IsProof);
+        Assert.Equal(93m, rest.Amount);
+        Assert.Equal(94m, rest.ReservedAmount);
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public async Task A_transfer_that_waits_for_a_person_over_its_pending_withdrawal_goes_on_when_the_exchange_reports_it_done()
+    {
+        var setup = await SetupAsync();
+        await PaidAsync(setup, "dep-1", 100m);
+        await PassAsync(setup);
+        Assert.True((await setup.Decisions.ConfirmDestinationAsync(Store, User, Assert.Single(await DestinationsAsync()).Id)).Written);
+        await PassAsync(setup);
+        var proof = Assert.Single(await RunsAsync());
+        var step = Assert.Single(await StepsAsync(proof.Id));
+        Assert.Equal(SettlementStepState.Accepted, step.State);
+
+        // A day later the exchange still lists the withdrawal as pending: the run asks for a person.
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"SettlementSteps\" SET \"RequestedAt\" = \"RequestedAt\" - interval '25 hours' WHERE \"Id\" = '{step.Id}'");
+        await FollowAsync(setup, step);
+        Assert.Equal((SettlementRunState.NeedsPerson, MoneyRequests.WithdrawalPendingText), ((await RunAsync(proof.Id)).State, (await RunAsync(proof.Id)).Reason));
+
+        // Then the exchange reports it done. Nobody has to decide anything: the run ends by itself.
+        Done(setup, step, "tx-proof", 1m);
+        await FollowAsync(setup, step);
+        await PassAsync(setup);
+        var ended = await RunAsync(proof.Id);
+        Assert.Equal((SettlementRunState.Done, 0m, ArrivalState.Waiting), (ended.State, ended.ReservedAmount, ended.ArrivalState));
+        Assert.Empty(await DecisionsAsync(SettlementDecisions.StepHappenedAction));
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public async Task A_proof_amount_given_by_the_person_is_kept_and_one_below_zero_is_refused()
+    {
+        var setup = await SetupAsync();
+        await PaidAsync(setup, "dep-1", 100m);
+        await PassAsync(setup);
+        var read = Assert.Single(await DestinationsAsync());
+
+        Assert.Equal(SettlementDecisions.ProofAmountText, (await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id, -1m)).Refusal);
+        Assert.True((await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id, 7m)).Written);
+        Assert.Equal(7m, (await DestinationsAsync()).Single().ProofAmount);
+        // Confirmed once: a second confirmation is refused.
+        Assert.Equal(SettlementDecisions.DestinationNotReadText, (await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id)).Refusal);
+
+        await PassAsync(setup);
+        var proof = Assert.Single(await RunsAsync());
+        Assert.Equal((true, 7m, 8m), (proof.IsProof, proof.Amount, proof.ReservedAmount));
+        await AssertInvariantsAsync();
+    }
+
+    // ---- Addresses that must not take money ----------------------------------------------------
+
+    [Fact]
+    public async Task An_address_a_receiving_account_was_given_cannot_be_confirmed_and_is_suspended()
+    {
+        string? shared = null;
+        var setup = await SetupAsync(main: fake => fake.AddressFor = (asset, chain) => new DepositAddress { Asset = asset, Address = shared ?? "main-own", Chain = chain, NetworkId = "tron" });
+        await PaidAsync(setup, "dep-1", 100m);
+        // The receiving account was given this address for payments.
+        shared = "shared-address";
+        await PassAsync(setup);
+        var read = Assert.Single(await DestinationsAsync());
+        await database.ExecuteAsync(
+            $"INSERT INTO \"{S}\".\"AddressCache\" (\"AccountId\", \"Asset\", \"Chain\", \"NetworkId\", \"Address\", \"Memo\", \"FetchedAt\") " +
+            $"VALUES ('{setup.Account.Id}', 'USDT', 'TRX', 'tron', 'shared-address', NULL, now())");
+
+        var refused = await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id);
+
+        Assert.Equal(SettlementForwarding.ReceiverAddressText, refused.Refusal);
+        var suspended = Assert.Single(await DestinationsAsync());
+        Assert.Equal((DestinationState.Suspended, SettlementForwarding.ReceiverAddressText), (SettlementForwarding.StateOf(suspended), suspended.SuspendedReason));
+        await PassAsync(setup);
+        Assert.Empty(await RunsAsync());
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public async Task An_address_the_exchange_changed_suspends_the_destination_and_a_person_replaces_it()
+    {
+        var address = "first-address";
+        var setup = await SetupAsync(main: fake => fake.AddressFor = (asset, chain) => new DepositAddress { Asset = asset, Address = address, Chain = chain, NetworkId = "tron" });
+        var proven = await ProvenAsync(setup);
+        Assert.Equal(DestinationState.Proven, SettlementForwarding.StateOf(proven));
+        // The address was read more than an hour ago; the exchange now gives another one.
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"SettlementDestinations\" SET \"ReadAt\" = now() - interval '2 hours'");
+        address = "second-address";
+        var before = (await RunsAsync()).Count;
+
+        await DueAsync();
+        await PassAsync(setup);
+
+        Assert.Equal(before, (await RunsAsync()).Count);
+        var suspended = (await DestinationsAsync()).Single(d => d.Id == proven.Id);
+        Assert.Equal((DestinationState.Suspended, SettlementForwarding.AddressChangedText), (SettlementForwarding.StateOf(suspended), suspended.SuspendedReason));
+
+        var replaced = await setup.Decisions.ReplaceDestinationAsync(Store, User, suspended.Id);
+        Assert.True(replaced.Written, replaced.Refusal);
+        var all = await DestinationsAsync();
+        Assert.Equal(DestinationState.Replaced, SettlementForwarding.StateOf(all.Single(d => d.Id == proven.Id)));
+        var fresh = all.Single(d => d.Id != proven.Id);
+        Assert.Equal((DestinationState.Read, "second-address"), (SettlementForwarding.StateOf(fresh), fresh.Address));
+        // A destination that is fine cannot be replaced.
+        Assert.Equal(SettlementDecisions.NotReplaceableText, (await setup.Decisions.ReplaceDestinationAsync(Store, User, fresh.Id)).Refusal);
+        await AssertInvariantsAsync();
+    }
+
+    // ---- Routes and limits ---------------------------------------------------------------------
+
+    [Fact]
+    public async Task The_networks_of_the_account_decide_the_route_in_their_order()
+    {
+        var setup = await SetupAsync();
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"Accounts\" SET \"ForwardNetworks\" = '[\"ethereum\"]' WHERE \"Id\" = '{setup.Account.Id}'");
+        await PaidAsync(setup, "dep-1", 100m);
+
+        await PassAsync(setup);
+
+        Assert.Empty(await DestinationsAsync());
+        var read = Assert.Single(await DestinationsAsync("ethereum"));
+        Assert.Equal("ethereum", read.NetworkId);
+    }
+
+    [Fact]
+    public async Task A_fee_that_rose_before_sending_ends_the_transfer_without_sending()
+    {
+        var setup = await SetupAsync();
+        await ProvenAsync(setup);
+        var withdrawals = Withdrawals(setup).Count;
+        // The catalogue the planner reads says 1; the exchange now asks 2 and the catalogue is read again.
+        setup.Account.Exchange.ClearNetworks()
+            .Offer("USDT", "tron", "TRX", withdrawFee: 2m, withdrawMin: 5m, withdrawPrecision: 2)
+            .Offer("USDT", "ethereum", "ETH", withdrawFee: 3m, withdrawMin: 10m, withdrawPrecision: 2);
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"Accounts\" SET \"CatalogueAt\" = now() - interval '1 hour' WHERE \"Id\" = '{setup.Account.Id}'");
+
+        await DueAsync();
+        await PassAsync(setup);
+        await PassAsync(setup);
+
+        Assert.Equal(withdrawals, Withdrawals(setup).Count);
+        var last = (await RunsAsync()).Last();
+        Assert.False(last.IsProof);
+        Assert.NotEqual(SettlementRunState.Done, last.State);
+        await AssertInvariantsAsync();
+    }
+
+    // ---- Approval ------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task With_manual_approval_a_transfer_waits_and_a_person_approves_or_declines_it()
+    {
+        var setup = await SetupAsync(s => s.ForwardApproval = ForwardApproval.Manual);
+        await PaidAsync(setup, "dep-1", 100m);
+        await PassAsync(setup);
+        var read = Assert.Single(await DestinationsAsync());
+        Assert.True((await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id)).Written);
+
+        await PassAsync(setup);
+        var waiting = Assert.Single(await RunsAsync());
+        Assert.Equal(SettlementRunState.AwaitingApproval, waiting.State);
+        Assert.Empty(Withdrawals(setup));
+
+        var declined = await setup.Decisions.DeclineForwardAsync(Store, User, waiting.Id, waiting.UpdatedAt);
+        Assert.True(declined.Written, declined.Refusal);
+        var cancelled = await RunAsync(waiting.Id);
+        Assert.Equal((SettlementRunState.Cancelled, SettlementDecisions.DeclinedText, 0m), (cancelled.State, cancelled.Reason, cancelled.ReservedAmount));
+        var pool = await PoolAsync(setup);
+        Assert.Equal((100m, 0m), (pool.Available, pool.Reserved));
+        Assert.Null((await DestinationsAsync()).Single().ProofRunId);
+        // A stale or second answer is refused.
+        Assert.False((await setup.Decisions.ApproveForwardAsync(Store, User, waiting.Id, waiting.UpdatedAt)).Written);
+
+        await DueAsync();
+        await PassAsync(setup);
+        var again = (await RunsAsync()).Single(r => r.FinishedAt == null);
+        Assert.Equal(SettlementRunState.AwaitingApproval, again.State);
+        var approved = await setup.Decisions.ApproveForwardAsync(Store, User, again.Id, again.UpdatedAt);
+        Assert.True(approved.Written, approved.Refusal);
+        Assert.Equal(User, (await RunAsync(again.Id)).ApprovedBy);
+        await PassAsync(setup);
+        Assert.Single(Withdrawals(setup));
+        await AssertInvariantsAsync();
+    }
+
+    // ---- Entries by fee mode -------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("okx", 0.5, 93, 0.5, -93, -0.5)]    // On top, the fee lower than planned: the rest of the planned fee returns.
+    [InlineData("okx", 1.5, 93, 0, -93, -1)]        // On top, the fee higher than planned and nothing left to take: what was planned is booked.
+    [InlineData("whitebit", 1, 94, 1, -94, 0)]      // From the amount: the fee was in the amount, the planned fee returns.
+    public async Task A_done_transfer_is_booked_by_how_its_exchange_takes_the_fee(string exchange, decimal fee, decimal amount, decimal credited,
+        decimal forwardOut, decimal feeEntry)
+    {
+        var setup = await SetupAsync(exchange: exchange);
+        await ProvenAsync(setup);
+        await PassAsync(setup);
+        var transfer = (await RunsAsync()).Single(r => !r.IsProof);
+        Assert.Equal(amount, transfer.Amount);
+        var step = Assert.Single(await StepsAsync(transfer.Id));
+
+        Done(setup, step, "tx-2", fee);
+        await FollowAsync(setup, step);
+
+        var pool = await PoolAsync(setup);
+        var entries = (await EntriesAsync(pool.Id)).Where(e => e.StepId == step.Id).ToList();
+        Assert.Equal(forwardOut, entries.Single(e => e.Kind == SettlementEntryKind.ForwardOut).Amount);
+        Assert.Equal(feeEntry, entries.Where(e => e.Kind == SettlementEntryKind.WithdrawFee).Sum(e => e.Amount));
+        Assert.Equal(credited, pool.Available);
+        Assert.Equal(SettlementRunState.Done, (await RunAsync(transfer.Id)).State);
+        await AssertInvariantsAsync();
+    }
+
+    // ---- Arrivals ------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Without_a_transaction_id_one_deposit_of_the_amount_matches_and_two_match_nothing()
+    {
+        var setup = await SetupAsync();
+        await PaidAsync(setup, "dep-1", 100m);
+        await PassAsync(setup);
+        Assert.True((await setup.Decisions.ConfirmDestinationAsync(Store, User, (await DestinationsAsync()).Single().Id)).Written);
+        await PassAsync(setup);
+        var proof = Assert.Single(await RunsAsync());
+        var step = Assert.Single(await StepsAsync(proof.Id));
+        Done(setup, step, "", 1m);
+        await FollowAsync(setup, step);
+
+        // Two deposits of the same amount: neither is taken.
+        setup.Main.Exchange.Put(Arrival("arr-a", 5m, setup.Host.Now));
+        setup.Main.Exchange.Put(Arrival("arr-b", 5m, setup.Host.Now));
+        await PassAsync(setup);
+        Assert.Equal(ArrivalState.Waiting, (await RunAsync(proof.Id)).ArrivalState);
+
+        // A person says it arrived.
+        var run = await RunAsync(proof.Id);
+        var confirmed = await setup.Decisions.ConfirmArrivalAsync(Store, User, proof.Id, run.UpdatedAt);
+        Assert.True(confirmed.Written, confirmed.Refusal);
+        run = await RunAsync(proof.Id);
+        Assert.Equal((ArrivalState.Arrived, (string?)null), (run.ArrivalState, run.ArrivalDepositId));
+        Assert.Equal(DestinationState.Proven, SettlementForwarding.StateOf((await DestinationsAsync()).Single()));
+        Assert.Equal(SettlementDecisions.RunChangedText, (await setup.Decisions.ConfirmArrivalAsync(Store, User, proof.Id, run.UpdatedAt.AddSeconds(-1))).Refusal);
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public void A_deposit_matches_by_its_transaction_id_or_alone_by_amount_and_time_and_never_twice()
+    {
+        var at = new DateTimeOffset(2026, 12, 14, 12, 0, 0, TimeSpan.Zero);
+        var run = new SettlementRunData { Id = "r", Amount = 10m, ExpectedArrival = 10m };
+        var step = new SettlementStepData { Id = "s", TxId = "tx-1", PlannedFee = 1m, RequestedAt = at };
+        var destination = new SettlementDestinationData { Id = "d", NetworkId = "tron", Address = "addr", Asset = "USDT" };
+
+        Assert.Equal("b", SettlementArrivals.Find(run, step, destination, [Arrival("a", 10m, at), Arrival("b", 9m, at, txId: "TX-1")], [])!.DepositId);
+        Assert.Null(SettlementArrivals.Find(run, step, destination, [Arrival("b", 10m, at, txId: "tx-1")], ["b"]));
+        var noTx = new SettlementStepData { Id = "s", PlannedFee = 1m, RequestedAt = at };
+        Assert.Equal("a", SettlementArrivals.Find(run, noTx, destination, [Arrival("a", 10m, at.AddMinutes(5)), Arrival("c", 10m, at.AddHours(-1))], [])!.DepositId);
+        Assert.Null(SettlementArrivals.Find(run, noTx, destination, [Arrival("a", 10m, at), Arrival("b", 10m, at)], []));
+        Assert.Null(SettlementArrivals.Find(run, noTx, destination, [Arrival("a", 10m, at, address: "elsewhere")], []));
+        Assert.Null(SettlementArrivals.Find(run, noTx, destination, [Arrival("a", 10m, at, state: DepositState.Failed)], []));
+        var unknownFee = new SettlementRunData { Id = "r", Amount = 10m };
+        Assert.Equal("a", SettlementArrivals.Find(unknownFee, noTx, destination, [Arrival("a", 9.5m, at)], [])!.DepositId);
+        Assert.Null(SettlementArrivals.Find(unknownFee, noTx, destination, [Arrival("a", 8m, at)], []));
+    }
+
+    [Fact]
+    public async Task A_transfer_not_arrived_after_a_day_is_overdue_and_its_destination_may_be_replaced()
+    {
+        var setup = await SetupAsync();
+        await PaidAsync(setup, "dep-1", 100m);
+        await PassAsync(setup);
+        var read = (await DestinationsAsync()).Single();
+        Assert.True((await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id)).Written);
+        await PassAsync(setup);
+        var proof = Assert.Single(await RunsAsync());
+        var step = Assert.Single(await StepsAsync(proof.Id));
+        Done(setup, step, "tx-late", 1m);
+        await FollowAsync(setup, step);
+        Assert.Equal(SettlementDecisions.NotReplaceableText, (await setup.Decisions.ReplaceDestinationAsync(Store, User, read.Id)).Refusal);
+
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"SettlementSteps\" SET \"RequestedAt\" = now() - interval '25 hours', \"AnsweredAt\" = now() - interval '25 hours'");
+        await PassAsync(setup);
+
+        Assert.Equal(ArrivalState.Overdue, (await RunAsync(proof.Id)).ArrivalState);
+        Assert.True((await setup.Decisions.ReplaceDestinationAsync(Store, User, read.Id)).Written);
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public void The_arrival_reads_back_off_slower_and_stops_after_two_weeks()
+    {
+        var requested = new DateTimeOffset(2026, 12, 14, 12, 0, 0, TimeSpan.Zero);
+        Assert.Equal(TimeSpan.FromMinutes(2), SettlementArrivals.ReadEvery(requested, requested, requested.AddMinutes(10)));
+        Assert.Equal(TimeSpan.FromMinutes(15), SettlementArrivals.ReadEvery(requested, requested, requested.AddHours(3)));
+        Assert.Equal(TimeSpan.FromHours(1), SettlementArrivals.ReadEvery(requested, requested, requested.AddDays(3)));
+        Assert.Null(SettlementArrivals.ReadEvery(requested, requested, requested.AddDays(15)));
+    }
+
+    // ---- The amount that left, given by a person ------------------------------------------------
+
+    [Fact]
+    public async Task A_person_gives_how_much_left_for_a_withdrawal_taken_a_day_ago_and_the_rest_returns()
+    {
+        var setup = await SetupAsync();
+        await ProvenAsync(setup);
+        await PassAsync(setup);
+        var transfer = (await RunsAsync()).Single(r => !r.IsProof);
+        var step = Assert.Single(await StepsAsync(transfer.Id));
+        Assert.Equal(SettlementStepState.Accepted, step.State);
+        Assert.False((await setup.Decisions.WithdrawalLeftAsync(Store, User, step.Id, step.UpdatedAt, 50m)).Written);
+
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"SettlementSteps\" SET \"RequestedAt\" = now() - interval '25 hours' WHERE \"Id\" = '{step.Id}'");
+        step = Assert.Single(await StepsAsync(transfer.Id));
+        Assert.Equal(string.Format(System.Globalization.CultureInfo.InvariantCulture, SettlementDecisions.LeftText, "94"),
+            (await setup.Decisions.WithdrawalLeftAsync(Store, User, step.Id, step.UpdatedAt, 95m)).Refusal);
+
+        var given = await setup.Decisions.WithdrawalLeftAsync(Store, User, step.Id, step.UpdatedAt, 50m);
+        Assert.True(given.Written, given.Refusal);
+        await PassAsync(setup);
+
+        var pool = await PoolAsync(setup);
+        var entries = (await EntriesAsync(pool.Id)).Where(e => e.StepId == step.Id).ToList();
+        Assert.Equal(-50m, entries.Single(e => e.Kind == SettlementEntryKind.ForwardOut).Amount);
+        Assert.Equal(44m, pool.Available);
+        Assert.Equal(SettlementRunState.Done, (await RunAsync(transfer.Id)).State);
+        // The run's page gives the figure that was booked, not the amount the run was planned with.
+        var sentence = (await RunPageAsync(setup, transfer.Id)).Model.Run.Sentence;
+        Assert.StartsWith("50 USDT left the account, the fee included.", sentence);
+        Assert.DoesNotContain("Sent", sentence);
+        await AssertInvariantsAsync();
+    }
+
+    // ---- Who may forward -----------------------------------------------------------------------
+
+    [Fact]
+    public async Task An_account_that_may_not_withdraw_keeps_its_pool_and_says_why()
+    {
+        var setup = await SetupAsync();
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"Accounts\" SET \"MayWithdraw\" = false WHERE \"Id\" = '{setup.Account.Id}'");
+        await PaidAsync(setup, "dep-1", 100m);
+
+        await PassAsync(setup);
+
+        Assert.Empty(await RunsAsync());
+        Assert.Empty(await DestinationsAsync());
+        Assert.Contains(SettlementForwarding.MayNotWithdrawText, (await PoolAsync(setup)).PlanNote);
+        await AssertInvariantsAsync();
+    }
+
+    // ---- The pages -----------------------------------------------------
+
+    private static UIExchangePaySettlementController Controller(Setup setup) =>
+        Pages.Arm(new UIExchangePaySettlementController(setup.Host.Get<SettlementOverview>(), setup.Decisions,
+            setup.Host.Get<SettlementLedger>(), new PlainLocalizer()), Store);
+
+    private static async Task<(SettlementPageViewModel Model, RenderedView Page)> PageAsync(Setup setup)
+    {
+        var controller = Controller(setup);
+        var result = await controller.Settlement();
+        return (Pages.Model<SettlementPageViewModel>(result),
+            await ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePaySettlementController.Settlement), result));
+    }
+
+    private static async Task<(SettlementRunViewModel Model, RenderedView Page)> RunPageAsync(Setup setup, string runId)
+    {
+        var controller = Controller(setup);
+        var result = await controller.Run(runId);
+        return (Pages.Model<SettlementRunViewModel>(result),
+            await ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePaySettlementController.Run), result));
+    }
+
+    [Fact]
+    public async Task The_page_shows_a_read_address_and_a_person_confirms_it_and_says_the_proof_arrived()
+    {
+        var setup = await SetupAsync();
+        var (before, empty) = await PageAsync(setup);
+        Assert.True(before.Forward);
+        Assert.Equal(setup.Main.View.Label, before.MainAccountLabel);
+        Assert.True(empty.Has("#ForwardOn"));
+        Assert.True(empty.Has("#NoDestinations"));
+
+        await PaidAsync(setup, "dep-1", 100m);
+        await PassAsync(setup);
+        var read = Assert.Single(await DestinationsAsync());
+
+        var (model, page) = await PageAsync(setup);
+        var row = Assert.Single(model.Destinations, d => d.Id == read.Id);
+        Assert.Equal(DestinationState.Read, row.State);
+        Assert.True(row.CanConfirm);
+        Assert.False(row.CanReplace);
+        Assert.NotNull(row.ProofAmount);
+        Assert.Contains(model.NeedsYou, n => n.Kind == NeedsYouKind.Destination && n.DestinationId == read.Id);
+        Assert.True(page.Has($"#Destination-{read.Id}"));
+        Assert.True(page.Has($"#Confirm-{read.Id}"));
+        Assert.False(string.IsNullOrEmpty(page.Attribute($"#Proof-{read.Id}", "value")));
+        Assert.Contains(read.Address, page.TextOf($"#Destination-{read.Id}"));
+        Assert.Empty(page.DeadEnds);
+
+        // An amount that cannot be read changes nothing.
+        var refused = Controller(setup);
+        Pages.Redirect(await refused.ConfirmDestination(read.Id, "a little", null), "Settlement");
+        Assert.Null((await DestinationsAsync()).Single().ConfirmedAt);
+
+        var controller = Controller(setup);
+        Pages.Redirect(await controller.ConfirmDestination(read.Id, null, "checked on the website"), "Settlement");
+        var confirmed = (await DestinationsAsync()).Single();
+        Assert.Equal(DestinationState.Confirmed, SettlementForwarding.StateOf(confirmed));
+        Assert.Equal(Pages.UserId, confirmed.ConfirmedBy);
+
+        await PassAsync(setup);
+        var proof = Assert.Single(await RunsAsync());
+        var step = Assert.Single(await StepsAsync(proof.Id));
+        Done(setup, step, "tx-proof", 1m);
+        await FollowAsync(setup, step);
+
+        var (run, runPage) = await RunPageAsync(setup, proof.Id);
+        Assert.True(run.IsProof);
+        Assert.Equal(setup.Main.View.Label, run.MainAccountLabel);
+        Assert.Equal(confirmed.Address, run.Address);
+        Assert.True(run.Run.CanConfirmArrival);
+        Assert.NotNull(run.Run.ArrivalSentence);
+        Assert.True(runPage.Has("#Arrived"));
+        Assert.True(runPage.Has("#ArrivalSentence"));
+        Assert.Empty(runPage.DeadEnds);
+
+        var answer = Controller(setup);
+        var current = await RunAsync(proof.Id);
+        Pages.Redirect(await answer.ConfirmArrival(proof.Id, current.UpdatedAt.UtcTicks, "run", null), "Run");
+        Assert.Equal(DestinationState.Proven, SettlementForwarding.StateOf((await DestinationsAsync()).Single()));
+        var (after, afterPage) = await PageAsync(setup);
+        Assert.False(Assert.Single(after.Destinations, d => d.Id == read.Id).CanConfirm);
+        Assert.DoesNotContain(after.NeedsYou, n => n.Kind == NeedsYouKind.Destination && n.DestinationId == read.Id);
+        Assert.False(afterPage.Has($"#Confirm-{read.Id}"));
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public async Task An_overdue_arrival_needs_you_however_many_runs_ended_since_and_no_longer_once_its_address_is_replaced()
+    {
+        var setup = await SetupAsync();
+        await PaidAsync(setup, "dep-1", 100m);
+        await PassAsync(setup);
+        var read = (await DestinationsAsync()).Single();
+        Assert.True((await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id)).Written);
+        await PassAsync(setup);
+        var proof = Assert.Single(await RunsAsync());
+        var step = Assert.Single(await StepsAsync(proof.Id));
+        Done(setup, step, "tx-late", 1m);
+        await FollowAsync(setup, step);
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"SettlementSteps\" SET \"RequestedAt\" = now() - interval '25 hours', \"AnsweredAt\" = now() - interval '25 hours'");
+        await PassAsync(setup);
+        proof = await RunAsync(proof.Id);
+        Assert.Equal(ArrivalState.Overdue, proof.ArrivalState);
+        Assert.NotNull(proof.FinishedAt);
+
+        bool Asked(SettlementPageViewModel page) => page.NeedsYou.Any(n => n.Kind == NeedsYouKind.Arrival && n.RunId == proof.Id);
+        Assert.True(Asked((await PageAsync(setup)).Model));
+
+        // More runs ended after it than the history shows: it is still asked about, from its own line.
+        const string made = "made for this test";
+        await using (var db = database.CreateContext())
+        {
+            for (var i = 1; i <= SettlementOverview.HistoryLength + 1; i++)
+            {
+                var at = proof.FinishedAt!.Value.AddMinutes(i);
+                db.SettlementRuns.Add(new SettlementRunData
+                {
+                    Id = Guid.NewGuid().ToString("N"), StoreId = proof.StoreId, AccountId = proof.AccountId, AccountKey = proof.AccountKey,
+                    HoldKey = proof.HoldKey, Kind = SettlementRunKind.Convert, Asset = proof.Asset, TargetAsset = "USDC", PoolId = proof.PoolId,
+                    Amount = 1m, State = SettlementRunState.Cancelled, Reason = made, CreatedAt = at, UpdatedAt = at, FinishedAt = at
+                });
+            }
+            await db.SaveChangesAsync();
+        }
+        var (crowded, crowdedPage) = await PageAsync(setup);
+        Assert.Equal(SettlementOverview.HistoryLength + 1, crowded.History.Count);
+        Assert.True(Assert.Single(crowded.History, r => r.Id == proof.Id).CanConfirmArrival);
+        Assert.True(Asked(crowded));
+        Assert.Empty(crowdedPage.DeadEnds);
+
+        // The address is replaced: the transfer no longer needs a person, and its page still says what was not seen.
+        Assert.True((await setup.Decisions.ReplaceDestinationAsync(Store, User, read.Id)).Written);
+        var (replaced, _) = await PageAsync(setup);
+        Assert.False(Asked(replaced));
+        Assert.DoesNotContain(replaced.History, r => r.Id == proof.Id);
+        await database.ExecuteAsync($"DELETE FROM \"{S}\".\"SettlementRuns\" WHERE \"Reason\" = '{made}'");
+        (replaced, _) = await PageAsync(setup);
+        Assert.False(Asked(replaced));
+        Assert.True(Assert.Single(replaced.History, r => r.Id == proof.Id).CanConfirmArrival);
+        var (run, runPage) = await RunPageAsync(setup, proof.Id);
+        Assert.True(run.Run.CanConfirmArrival);
+        Assert.NotNull(run.Run.ArrivalSentence);
+        Assert.True(runPage.Has("#Arrived"));
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public async Task With_manual_approval_the_page_asks_and_the_answer_is_taken_from_it()
+    {
+        var setup = await SetupAsync(s => s.ForwardApproval = ForwardApproval.Manual);
+        await PaidAsync(setup, "dep-1", 100m);
+        await PassAsync(setup);
+        var read = Assert.Single(await DestinationsAsync());
+        Assert.True((await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id)).Written);
+        await PassAsync(setup);
+        var waiting = Assert.Single(await RunsAsync());
+        Assert.Equal(SettlementRunState.AwaitingApproval, waiting.State);
+
+        var (model, page) = await PageAsync(setup);
+        var ask = Assert.Single(model.NeedsYou, n => n.Kind == NeedsYouKind.Approval);
+        Assert.Equal(waiting.Id, ask.RunId);
+        Assert.Contains("Waits for your approval", ask.Sentence);
+        Assert.Contains(setup.Main.View.Label, ask.Sentence);
+        Assert.True(page.Has($"#Approve-{waiting.Id}"));
+        Assert.True(page.Has($"#Decline-{waiting.Id}"));
+
+        var (run, runPage) = await RunPageAsync(setup, waiting.Id);
+        Assert.True(run.Run.CanApprove);
+        Assert.True(runPage.Has("#Approve"));
+        Assert.Contains(setup.Main.View.Label, runPage.Text);
+
+        // The answer of a page that is out of date is refused.
+        var stale = Controller(setup);
+        Pages.Redirect(await stale.ApproveForward(waiting.Id, ask.RunSeen - 1, null, null), "Settlement");
+        Assert.Null((await RunAsync(waiting.Id)).ApprovedBy);
+
+        var controller = Controller(setup);
+        Pages.Redirect(await controller.ApproveForward(waiting.Id, ask.RunSeen, "run", null), "Run");
+        Assert.Equal(Pages.UserId, (await RunAsync(waiting.Id)).ApprovedBy);
+        await PassAsync(setup);
+        Assert.Single(Withdrawals(setup));
+        Assert.DoesNotContain((await PageAsync(setup)).Model.NeedsYou, n => n.Kind == NeedsYouKind.Approval);
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public async Task A_check_before_sending_that_cannot_be_made_is_made_again_in_a_minute_and_not_at_every_pass()
+    {
+        var setup = await SetupAsync(s => s.ForwardApproval = ForwardApproval.Manual);
+        await PaidAsync(setup, "dep-1", 100m);
+        await PassAsync(setup);
+        var read = Assert.Single(await DestinationsAsync());
+        Assert.True((await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id)).Written);
+        await PassAsync(setup);
+        var waiting = Assert.Single(await RunsAsync());
+        Assert.Equal(SettlementRunState.AwaitingApproval, waiting.State);
+
+        // The approval comes hours later: the address is read again before sending, and the main
+        // account's exchange does not answer.
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"SettlementDestinations\" SET \"ReadAt\" = now() - interval '2 hours'");
+        setup.Main.Exchange.AddressError = new HttpRequestException("the exchange is down");
+        Assert.True((await setup.Decisions.ApproveForwardAsync(Store, User, waiting.Id, waiting.UpdatedAt)).Written);
+        for (var pass = 0; pass < 4; pass++)
+            await PassAsync(setup);
+
+        Assert.Empty(Withdrawals(setup));
+        var step = Assert.Single(await StepsAsync(waiting.Id));
+        Assert.Equal(SettlementStepState.Planned, step.State);
+        Assert.True(step.NextLookupAt > await DbNowAsync() + TimeSpan.FromSeconds(30), "the step waits for about a minute");
+        var balanceReads = setup.Money.BalanceCalls;
+        for (var pass = 0; pass < 3; pass++)
+            await PassAsync(setup);
+        Assert.Equal(balanceReads, setup.Money.BalanceCalls);
+        Assert.Equal(SettlementRunState.Running, (await RunAsync(waiting.Id)).State);
+
+        // A minute later the exchange answers, and the transfer leaves.
+        setup.Main.Exchange.AddressError = null;
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"SettlementSteps\" SET \"NextLookupAt\" = now() - interval '1 second' WHERE \"Id\" = '{step.Id}'");
+        await PassAsync(setup);
+        Assert.Single(Withdrawals(setup));
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public async Task A_withdrawal_taken_a_day_ago_offers_on_its_page_to_say_how_much_left()
+    {
+        var setup = await SetupAsync();
+        await ProvenAsync(setup);
+        await PassAsync(setup);
+        var transfer = (await RunsAsync()).Single(r => !r.IsProof);
+        var step = Assert.Single(await StepsAsync(transfer.Id));
+
+        var (fresh, freshPage) = await RunPageAsync(setup, transfer.Id);
+        Assert.False(Assert.Single(fresh.Steps).CanSayLeft);
+        Assert.False(freshPage.Has($"#Left-{step.Seq}"));
+
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"SettlementSteps\" SET \"RequestedAt\" = now() - interval '25 hours' WHERE \"Id\" = '{step.Id}'");
+        await SyncAsync(setup.Host);
+        var (late, latePage) = await RunPageAsync(setup, transfer.Id);
+        var row = Assert.Single(late.Steps);
+        Assert.True(row.CanSayLeft);
+        Assert.Equal(94m, row.LeftMost);
+        Assert.True(latePage.Has($"#Left-{step.Seq}"));
+        Assert.Empty(latePage.DeadEnds);
+
+        var unreadable = Controller(setup);
+        Pages.Redirect(await unreadable.WithdrawalLeft(transfer.Id, step.Id, row.Seen, "half", false, null), "Run");
+        Assert.Empty((await EntriesAsync((await PoolAsync(setup)).Id)).Where(e => e.StepId == step.Id && e.Kind == SettlementEntryKind.ForwardOut));
+
+        var controller = Controller(setup);
+        Pages.Redirect(await controller.WithdrawalLeft(transfer.Id, step.Id, row.Seen, "50", false, null), "Run");
+        await PassAsync(setup);
+        var entries = (await EntriesAsync((await PoolAsync(setup)).Id)).Where(e => e.StepId == step.Id).ToList();
+        Assert.Equal(-50m, entries.Single(e => e.Kind == SettlementEntryKind.ForwardOut).Amount);
+        Assert.Equal(SettlementRunState.Done, (await RunAsync(transfer.Id)).State);
+        await AssertInvariantsAsync();
+    }
+}

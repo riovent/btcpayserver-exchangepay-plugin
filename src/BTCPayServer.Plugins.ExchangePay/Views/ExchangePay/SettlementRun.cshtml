@@ -1,0 +1,361 @@
+@using BTCPayServer.Plugins.ExchangePay.Controllers
+@using BTCPayServer.Plugins.ExchangePay.Services
+@model SettlementRunViewModel
+@{
+    var run = Model.Run;
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId,
+        run.Kind == SettlementRunKind.Convert
+            ? StringLocalizer["Sale of {0} {1}", SettlementPlanner.Plain(run.Amount), run.Asset]
+            : StringLocalizer["Transfer of {0} {1}", SettlementPlanner.Plain(run.Amount), run.Asset]).SetCategory(WellKnownCategories.Store));
+    string Amount(decimal? value) => value is { } v ? SettlementPlanner.Plain(v) : "";
+    string StepState(SettlementStepState state) => state switch
+    {
+        SettlementStepState.Planned => StringLocalizer["Planned"].Value,
+        SettlementStepState.Sending => StringLocalizer["Being sent"].Value,
+        SettlementStepState.Accepted => StringLocalizer["Accepted by the exchange"].Value,
+        SettlementStepState.Unknown => StringLocalizer["No answer"].Value,
+        SettlementStepState.Done => StringLocalizer["Done"].Value,
+        SettlementStepState.Failed => StringLocalizer["Failed"].Value,
+        SettlementStepState.Refused => StringLocalizer["Refused by the exchange"].Value,
+        SettlementStepState.NotSent => StringLocalizer["Not sent"].Value,
+        _ => StringLocalizer["Cancelled"].Value
+    };
+    var followUp = Model.FollowUp;
+}
+
+<div class="sticky-header align-items-start">
+    <div class="d-flex flex-column gap-1 flex-grow-1">
+        <nav aria-label="breadcrumb">
+            <ol class="breadcrumb mb-0">
+                <li class="breadcrumb-item">
+                    <a asp-action="Settlement" asp-route-storeId="@Model.StoreId" text-translate="true">Settlement</a>
+                </li>
+                <li class="breadcrumb-item active" aria-current="page">@run.CreatedAt.ToBrowserDate()</li>
+            </ol>
+        </nav>
+        <h2 class="mb-0"><span data-sensitive>@ViewData["Title"]</span></h2>
+    </div>
+</div>
+<partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Settlement")" />
+<partial name="_StatusMessage" />
+<div asp-validation-summary="ModelOnly" class="text-danger" id="RunErrors"></div>
+
+<div class="row">
+    <div class="col-xxl-constrain">
+        <p id="RunSentence"><span data-sensitive>@StringLocalizer[run.Sentence]</span></p>
+        @if (run.ArrivalSentence is { } arrival)
+        {
+            <p id="ArrivalSentence"><span data-sensitive>@StringLocalizer[arrival]</span></p>
+        }
+        @if (run.CanApprove || run.CanConfirmArrival)
+        {
+            <div class="d-flex gap-2 mb-4" id="TransferDecisions">
+                @if (run.CanApprove)
+                {
+                    <form method="post" asp-action="ApproveForward" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id">
+                        <input type="hidden" name="seen" value="@run.Seen" />
+                        <input type="hidden" name="from" value="run" />
+                        <button type="submit" class="btn btn-primary" id="Approve" text-translate="true">Approve</button>
+                    </form>
+                    <form method="post" asp-action="DeclineForward" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id">
+                        <input type="hidden" name="seen" value="@run.Seen" />
+                        <input type="hidden" name="from" value="run" />
+                        <button type="submit" class="btn btn-outline-secondary" id="Decline" text-translate="true">Decline</button>
+                    </form>
+                }
+                @if (run.CanConfirmArrival)
+                {
+                    <form method="post" asp-action="ConfirmArrival" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id">
+                        <input type="hidden" name="seen" value="@run.Seen" />
+                        <input type="hidden" name="from" value="run" />
+                        <button type="submit" class="btn btn-primary" id="Arrived" text-translate="true">It arrived at the main account</button>
+                    </form>
+                }
+            </div>
+        }
+        <table class="table table-borderless table-sm mb-4" id="RunFacts">
+            <tbody>
+            <tr>
+                <th class="fw-semibold w-25" text-translate="true">Account</th>
+                <td>@run.AccountLabel (@Model.ExchangeName)</td>
+            </tr>
+            <tr>
+                <th class="fw-semibold" text-translate="true">Reserved from the pool</th>
+                <td><span data-sensitive>@Amount(Model.ReservedAmount) @run.Asset</span></td>
+            </tr>
+            @if (Model.MainAccountLabel is { } mainLabel)
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Sent to</th>
+                    <td>
+                        @mainLabel, @Model.Network
+                        @if (Model.IsProof)
+                        {
+                            <span class="badge bg-secondary" text-translate="true">Proof transfer</span>
+                        }
+                        <div class="font-monospace text-break" data-sensitive>@Model.Address</div>
+                        @if (Model.Memo is { Length: > 0 } memo)
+                        {
+                            <div><span text-translate="true">Memo:</span> <span class="font-monospace" data-sensitive>@memo</span></div>
+                        }
+                    </td>
+                </tr>
+            }
+            @if (run.TargetAsset is { } target)
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Sold for</th>
+                    <td>@target</td>
+                </tr>
+            }
+            @if (Model.PlannedPrice is { } planned)
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Planned with the price</th>
+                    <td>@Amount(planned)</td>
+                </tr>
+            }
+            @if (Model.Reason.Length > 0)
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Reason</th>
+                    <td><span data-sensitive>@StringLocalizer[Model.Reason]</span></td>
+                </tr>
+            }
+            <tr>
+                <th class="fw-semibold" text-translate="true">Started</th>
+                <td>@run.CreatedAt.ToBrowserDate()</td>
+            </tr>
+            @if (run.FinishedAt is { } finished)
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Ended</th>
+                    <td>@finished.ToBrowserDate()</td>
+                </tr>
+            }
+            </tbody>
+        </table>
+
+        @if (Model.TransferBackOpen)
+        {
+            <div class="alert alert-warning" id="TransferBack">
+                <div text-translate="true">Try the transfer from the trading wallet again, or say that you moved the funds back by hand at the exchange.</div>
+                <div class="d-flex gap-2 mt-2">
+                    <form method="post" asp-action="RetryTransferBack" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id">
+                        <input type="hidden" name="seen" value="@Model.Seen" />
+                        <button type="submit" class="btn btn-sm btn-primary" id="RetryTransferBack" text-translate="true">Try again</button>
+                    </form>
+                    <form method="post" asp-action="MovedByHand" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id">
+                        <input type="hidden" name="seen" value="@Model.Seen" />
+                        <button type="submit" class="btn btn-sm btn-outline-secondary" id="MovedByHand" text-translate="true">I moved it back by hand</button>
+                    </form>
+                </div>
+            </div>
+        }
+
+        @if (followUp is { NeedsWord: true })
+        {
+            <div class="card mb-4" id="ByWord">
+                <div class="card-body">
+                    <form method="post" asp-action="StepHappenedByWord" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id" asp-route-stepId="@followUp.StepId">
+                        <input type="hidden" name="seen" value="@followUp.Seen" />
+                        <input type="hidden" name="externalId" value="@followUp.ExternalId" />
+                        @if (followUp.IsSale)
+                        {
+                            <div class="form-group">
+                                <label class="form-label" for="Sold" text-translate="true">Sold</label>
+                                <input type="text" class="form-control" name="sold" id="Sold" inputmode="decimal" />
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="Received" text-translate="true">It brought</label>
+                                <input type="text" class="form-control" name="received" id="Received" inputmode="decimal" />
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="Fee" text-translate="true">Fee</label>
+                                <input type="text" class="form-control" name="fee" id="Fee" inputmode="decimal" />
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="FeeAsset" text-translate="true">Fee paid in</label>
+                                <input type="text" class="form-control" name="feeAsset" id="FeeAsset" />
+                            </div>
+                        }
+                        else
+                        {
+                            <p text-translate="true">The request is booked as done for its amount, with the fee it was planned with.</p>
+                        }
+                        <button type="submit" class="btn btn-primary" id="SubmitByWord" text-translate="true">It happened as the exchange's website shows</button>
+                    </form>
+                </div>
+            </div>
+        }
+
+        @if (followUp is { NeedsBalanceBox: true })
+        {
+            <div class="card mb-4" id="BalanceBox">
+                <div class="card-body">
+                    <p>
+                        @StringLocalizer["Before the request:"] <span data-sensitive>@(followUp.BalanceBefore is { } before ? SettlementPlanner.Plain(before) : StringLocalizer["not read"].Value)</span>.
+                        @StringLocalizer["Now:"] <span data-sensitive>@Amount(followUp.BalanceNow)</span>.
+                    </p>
+                    <form method="post" asp-action="@(followUp.FailedAtExchange ? "StepFailedAtExchange" : "StepDidNotHappen")" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id" asp-route-stepId="@followUp.StepId">
+                        <input type="hidden" name="seen" value="@followUp.Seen" />
+                        <div class="form-check mb-2">
+                            <input type="checkbox" class="form-check-input" name="balanceLowerSeen" value="true" id="BalanceLowerSeen" />
+                            <label class="form-check-label" for="BalanceLowerSeen" text-translate="true">I looked at the exchange, and the request is not there.</label>
+                        </div>
+                        <button type="submit" class="btn btn-primary" id="SubmitBalanceBox" text-translate="true">Decide</button>
+                    </form>
+                </div>
+            </div>
+        }
+
+        <h3 class="mt-4 mb-3" text-translate="true">Requests</h3>
+        @foreach (var step in Model.Steps)
+        {
+            <div class="card mb-3" id="Step-@step.Seq">
+                <div class="card-body">
+                    <h5 class="card-title">@step.Seq. @StringLocalizer[step.KindText]: <span data-sensitive>@Amount(step.Amount) @step.Asset</span></h5>
+                    <table class="table table-borderless table-sm mb-2">
+                        <tbody>
+                        <tr><th class="fw-semibold w-25" text-translate="true">State</th><td>@StepState(step.State)</td></tr>
+                        <tr><th class="fw-semibold" text-translate="true">This server's id</th><td class="font-monospace text-break">@step.ClientId</td></tr>
+                        @if (step.ExternalId is { } externalId)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">The exchange's id</th><td class="font-monospace text-break">@externalId</td></tr>
+                        }
+                        @if (step.Market is { } market)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">Market</th><td>@market</td></tr>
+                        }
+                        @if (step.RequestedAt is { } requested)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">Sent</th><td>@requested.ToBrowserDate()</td></tr>
+                        }
+                        @if (step.AnsweredAt is { } answered)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">Answered</th><td>@answered.ToBrowserDate()</td></tr>
+                        }
+                        @if (step.Sold is { } sold)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">Sold</th><td><span data-sensitive>@Amount(sold) @step.Asset</span></td></tr>
+                        }
+                        @if (step.Received is { } received)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">Received</th><td><span data-sensitive>@Amount(received)</span></td></tr>
+                        }
+                        @if (step.Fee is { } fee)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">Fee</th><td><span data-sensitive>@Amount(fee) @step.FeeAsset</span></td></tr>
+                        }
+                        else if (step.PlannedFee is { } plannedFee)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">Planned fee</th><td><span data-sensitive>@Amount(plannedFee)</span></td></tr>
+                        }
+                        @if (step.PriceBeforeSend is { } priceBefore)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">Price just before sending</th><td>@Amount(priceBefore)</td></tr>
+                        }
+                        @if (step.PriceGot is { } priceGot)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">Price it got</th><td>@Amount(priceGot)</td></tr>
+                        }
+                        @if (step.BalanceBefore is { } balanceBefore)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">Balance before</th><td><span data-sensitive>@Amount(balanceBefore)</span></td></tr>
+                        }
+                        @if (step.TxId is { } txId)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">Transaction</th><td class="font-monospace text-break"><span data-sensitive>@txId</span></td></tr>
+                        }
+                        <tr>
+                            <th class="fw-semibold" text-translate="true">Lookups</th>
+                            <td>
+                                @step.LookupCount
+                                @if (step.LastLookupAt is { } lookedUp)
+                                {
+                                    <span class="text-secondary">@StringLocalizer["last"] @lookedUp.ToBrowserDate()</span>
+                                }
+                            </td>
+                        </tr>
+                        @if (step.RawStatus is { } raw)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">The exchange's word</th><td>@raw</td></tr>
+                        }
+                        @if (step.Error is { } error)
+                        {
+                            <tr><th class="fw-semibold" text-translate="true">Error</th><td>@error</td></tr>
+                        }
+                        </tbody>
+                    </table>
+
+                    @if (step.HasDecision)
+                    {
+                        <div class="d-flex flex-wrap gap-3 align-items-end" id="Decide-@step.Seq">
+                            @if (step.CanSayHappened)
+                            {
+                                <form method="post" asp-action="StepHappened" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id" asp-route-stepId="@step.Id" class="d-flex gap-2 align-items-end">
+                                    <input type="hidden" name="seen" value="@step.Seen" />
+                                    <div>
+                                        <label class="form-label" for="ExternalId-@step.Seq" text-translate="true">The exchange's id of the request</label>
+                                        <input type="text" class="form-control form-control-sm" name="externalId" id="ExternalId-@step.Seq" />
+                                    </div>
+                                    <button type="submit" class="btn btn-sm btn-primary" text-translate="true">It happened</button>
+                                </form>
+                            }
+                            @if (step.CanCloseSale)
+                            {
+                                <form method="post" asp-action="CloseSale" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id" asp-route-stepId="@step.Id">
+                                    <input type="hidden" name="seen" value="@step.Seen" />
+                                    <button type="submit" class="btn btn-sm btn-outline-secondary" text-translate="true">It has ended there</button>
+                                </form>
+                            }
+                            @if (step.CanSayLeft)
+                            {
+                                <form method="post" asp-action="WithdrawalLeft" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id" asp-route-stepId="@step.Id" class="d-flex gap-2 align-items-end">
+                                    <input type="hidden" name="seen" value="@step.Seen" />
+                                    <div>
+                                        <label class="form-label" for="Left-@step.Seq" text-translate="true">How much left the account, the fee included</label>
+                                        <input type="text" class="form-control form-control-sm" name="left" id="Left-@step.Seq" inputmode="decimal" />
+                                        <div class="form-text">@StringLocalizer["0 up to {0} {1}. 0 means it failed at the exchange.", Amount(step.LeftMost), step.Asset]</div>
+                                    </div>
+                                    <button type="submit" class="btn btn-sm btn-primary" text-translate="true">Settle it</button>
+                                </form>
+                            }
+                            @if (step.CanSayNotHappened)
+                            {
+                                <form method="post" asp-action="StepDidNotHappen" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id" asp-route-stepId="@step.Id">
+                                    <input type="hidden" name="seen" value="@step.Seen" />
+                                    <button type="submit" class="btn btn-sm btn-outline-secondary" text-translate="true">It did not happen</button>
+                                </form>
+                            }
+                            @if (step.CanSayFailedAtExchange)
+                            {
+                                <form method="post" asp-action="StepFailedAtExchange" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id" asp-route-stepId="@step.Id">
+                                    <input type="hidden" name="seen" value="@step.Seen" />
+                                    <button type="submit" class="btn btn-sm btn-outline-secondary" text-translate="true">It failed at the exchange</button>
+                                </form>
+                            }
+                        </div>
+                    }
+                </div>
+            </div>
+        }
+
+        @if (Model.Decisions.Count > 0)
+        {
+            <h3 class="mt-4 mb-3" text-translate="true">Decisions</h3>
+            <ul class="list-group" id="Decisions">
+                @foreach (var decision in Model.Decisions)
+                {
+                    <li class="list-group-item">
+                        @decision.At.ToBrowserDate(): @StringLocalizer[decision.Action], @decision.Who
+                        @if (decision.Note.Length > 0)
+                        {
+                            <div class="text-secondary">@decision.Note</div>
+                        }
+                    </li>
+                }
+            </ul>
+        }
+    </div>
+</div>

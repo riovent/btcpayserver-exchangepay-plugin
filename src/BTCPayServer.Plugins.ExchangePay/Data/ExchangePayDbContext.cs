@@ -24,6 +24,26 @@ public class ExchangePayDbContext : BasePluginDbContext<ExchangePayDbContext>
     public const string PaymentOwedIndex = "IX_Deposits_PaymentOwed";
     /// <summary>The index that holds only the deposits nobody owns and no person set aside.</summary>
     public const string UndecidedIndex = "IX_Deposits_Undecided";
+    /// <summary>The index of the ledger's sweep that holds the settled, paid deposits the ledger has not counted.</summary>
+    public const string UncountedIndex = "IX_Deposits_Uncounted";
+    /// <summary>The index of the ledger's sweep that holds the counted deposits that no longer count as they are counted.</summary>
+    public const string MiscountedIndex = "IX_Deposits_Miscounted";
+    /// <summary>
+    /// The condition of <see cref="UncountedIndex"/>: what <c>SettlementLedger.Counts</c> asks of a deposit
+    /// apart from its store's ledger start, for a deposit that is not counted. The sweep's query repeats it
+    /// word for word, because PostgreSQL uses the index only for a query whose own condition includes it.
+    /// </summary>
+    public const string UncountedCondition =
+        "\"SettlementCounted\" IS NULL AND \"InvoiceId\" IS NOT NULL AND \"PaymentId\" IS NOT NULL AND \"State\" = 'Settled' " +
+        "AND \"PaymentStatus\" = 'Settled' AND \"Amount\" > 0";
+    /// <summary>
+    /// The condition of <see cref="MiscountedIndex"/>: a counted deposit that no longer counts, or not with
+    /// the amount it was counted with. The ledger start is not in it, because starting a ledger clears the
+    /// marks of the store's deposits.
+    /// </summary>
+    public const string MiscountedCondition =
+        "\"SettlementCounted\" IS NOT NULL AND (\"InvoiceId\" IS NULL OR \"PaymentId\" IS NULL OR \"State\" <> 'Settled' " +
+        "OR \"PaymentStatus\" IS NULL OR \"PaymentStatus\" <> 'Settled' OR \"SettlementCounted\" <> \"Amount\")";
 
     // What the database itself refuses for settlement and payouts, whatever the code does. Each name is
     // the one PostgreSQL reports when it refuses a row.
@@ -158,6 +178,11 @@ public class ExchangePayDbContext : BasePluginDbContext<ExchangePayDbContext>
                 .HasFilter("\"InvoiceId\" IS NULL AND \"SetAsideAt\" IS NULL");
             // Every list of deposits is shown newest first, a page at a time.
             e.HasIndex(d => d.FirstSeen);
+            // The ledger's sweep (SettlementLedger.SweepAsync) asks every five minutes which deposits the
+            // ledger counts wrongly. Nearly none do; these two indexes hold those and no others, the first
+            // by store and time, so that the deposits from before a store's ledger started are not read.
+            e.HasIndex(d => new { d.StoreId, d.FirstSeen }, UncountedIndex).HasFilter(UncountedCondition);
+            e.HasIndex(d => d.Id, MiscountedIndex).HasFilter(MiscountedCondition);
         });
 
         modelBuilder.Entity<AddressCacheData>(e =>

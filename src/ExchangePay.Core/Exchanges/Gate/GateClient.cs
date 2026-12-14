@@ -57,7 +57,7 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
     /// </summary>
     internal static readonly TimeSpan RequestLifetime = TimeSpan.FromSeconds(60);
     /// <summary>Raw status of an order or a withdrawal Gate gave an id to and does not show under it.</summary>
-    internal const string NotListed = "not listed";
+    internal const string NotListed = ExchangeLookup.NotListed;
     private const string ExpiresHeader = "x-gate-exptime";
     private const string ClassicMode = "1";
     // Gate takes a label of 28 characters after its "t-" prefix.

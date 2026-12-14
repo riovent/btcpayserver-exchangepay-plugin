@@ -21,7 +21,7 @@ public sealed class CryptoComClient(HttpClient http, ExchangeConnectionOptions o
     // guards against a cursor that never ends.
     internal const int MaxInstrumentPages = 20;
     /// <summary>The raw status of an order or withdrawal that Crypto.com's own id does not find (yet).</summary>
-    internal const string NotListed = "not listed";
+    internal const string NotListed = ExchangeLookup.NotListed;
 
     /// <summary>
     /// How long Crypto.com takes a signed request: its nonce may differ from the exchange's clock by 60

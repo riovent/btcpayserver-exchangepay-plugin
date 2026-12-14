@@ -402,7 +402,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         account.Exchange.Put(host.Deposit("dep-1", 40m, state: DepositState.Failed, timestamp: deposit.Timestamp));
         var held = new Pause();
         var recording = new SteppedRecorder(host.Payments) { BeforeAdd = _ => held.HoldAsync() };
-        var deposits = new DepositService(database.Factory, recording, host.Invoices, host.Assets, host.Time, host.Logs.For<DepositService>());
+        var deposits = new DepositService(database.Factory, recording, host.Invoices, host.Assets, host.Time, host.Logs.For<DepositService>(), host.Get<SettlementLedger>());
         var records = account.Exchange.Read(new DepositQuery { From = host.Now.AddHours(-1), To = host.Now, Assets = ["USDT"] });
 
         var read = Task.Run(async () => await deposits.ProcessAsync(await host.AccountRowAsync(account.Id), ["USDT"], records, host.Now));
@@ -491,7 +491,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
                     .SetProperty(d => d.StoreId, (string?)null)));
             }
         };
-        var deposits = new DepositService(database.Factory, recording, host.Invoices, host.Assets, host.Time, host.Logs.For<DepositService>());
+        var deposits = new DepositService(database.Factory, recording, host.Invoices, host.Assets, host.Time, host.Logs.For<DepositService>(), host.Get<SettlementLedger>());
 
         var result = await deposits.WritePaymentAsync(Store, deposit.Id);
 
@@ -527,7 +527,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
                     .SetProperty(d => d.PaymentStatus, "Unaccounted"));
             }
         };
-        var deposits = new DepositService(database.Factory, recording, host.Invoices, host.Assets, host.Time, host.Logs.For<DepositService>());
+        var deposits = new DepositService(database.Factory, recording, host.Invoices, host.Assets, host.Time, host.Logs.For<DepositService>(), host.Get<SettlementLedger>());
 
         var result = await deposits.WritePaymentAsync(Store, deposit.Id);
 
@@ -800,6 +800,9 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         {
             held.Release.TrySetResult();
             await restarted.Watcher.StopAsync(CancellationToken.None);
+            // The payment is there before its pass has noted it on the deposit and counted it in the
+            // settlement ledger. The next test empties the tables; the pass must not be at work then.
+            await restarted.Watcher.StartedWorkAsync();
         }
     }
 

@@ -1009,7 +1009,8 @@ public class BybitTradingTests
         Assert.Equal("131629076", status.WithdrawalId);
         Assert.Equal(WithdrawalState.Unknown, status.State);
         Assert.Null(status.TxId);
-        Assert.Null(status.RawStatus);
+        // Named as every exchange names it, so that a caller can tell it from a listed state nobody can read.
+        Assert.Equal(Exchanges.ExchangeLookup.NotListed, status.RawStatus);
     }
 
     [Fact]

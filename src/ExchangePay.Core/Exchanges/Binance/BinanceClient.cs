@@ -293,7 +293,7 @@ public sealed class BinanceClient(HttpClient http, ExchangeConnectionOptions opt
             throw UnknownOutcome("Binance answered a withdrawal lookup with other withdrawals only, so it cannot be told whether the withdrawal exists.");
         // An empty list. Asked by Binance's own id that is no proof of anything: the withdrawal exists.
         if (byId)
-            return new WithdrawalStatus { WithdrawalId = id!, State = WithdrawalState.Unknown, RawStatus = "not listed" };
+            return new WithdrawalStatus { WithdrawalId = id!, State = WithdrawalState.Unknown, RawStatus = ExchangeLookup.NotListed };
         // "Not known" lets the caller send the withdrawal again, so it is only said here: asked for exactly
         // this client id, Binance listed nothing.
         return null;
@@ -526,7 +526,7 @@ public sealed class BinanceClient(HttpClient http, ExchangeConnectionOptions opt
         }
         catch (ExchangeApiException ex) when (ex.Code == NoSuchOrder)
         {
-            return byId ? new SpotOrderResult { OrderId = id!, State = SpotOrderState.Pending, RawStatus = "not listed" } : null;
+            return byId ? new SpotOrderResult { OrderId = id!, State = SpotOrderState.Pending, RawStatus = ExchangeLookup.NotListed } : null;
         }
 
         // The answer has to be about the order that was asked for: under its order id when that was the

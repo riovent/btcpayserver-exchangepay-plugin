@@ -56,7 +56,7 @@ public sealed class ViewRenderingTests(TestDatabase database) : IClassFixture<Te
         Assert.Equal("ExchangePay overview", page.Title);
         Assert.Equal("ExchangePay overview", page.TextOf("h2"));
         // The plugin's own partial, with links made from the routes of the plugin's controllers.
-        Assert.Equal(["Overview", "Accounts", "Assets", "Deposits", "Settings"], page.TextsOf("#SectionNav a"));
+        Assert.Equal(["Overview", "Accounts", "Assets", "Deposits", "Settlement", "Settings"], page.TextsOf("#SectionNav a"));
         Assert.Equal($"/plugins/{Store}/exchangepay", page.Attribute("#SectionNav a.active", "href"));
         Assert.Equal($"/plugins/{Store}/exchangepay/accounts", page.Part("#SectionNav").Parts("a")[1].Attribute("href"));
         Assert.Empty(page.DeadEnds);
@@ -120,7 +120,7 @@ public sealed class ViewRenderingTests(TestDatabase database) : IClassFixture<Te
         var nav = await renderer.RenderAsync(Overview(host), nameof(UIExchangePayOverviewController.Overview), "/Views/ExchangePay/_Nav.cshtml", "Assets", partial: true);
 
         // Every text of the partial went through the localizer BTCPay Server's tag helper asks for.
-        Assert.Equal(["[Overview]", "[Accounts]", "[Assets]", "[Deposits]", "[Settings]"], nav.TextsOf("a"));
+        Assert.Equal(["[Overview]", "[Accounts]", "[Assets]", "[Deposits]", "[Settlement]", "[Settings]"], nav.TextsOf("a"));
     }
 
     [Fact]

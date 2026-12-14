@@ -103,6 +103,18 @@
                         <div class="form-text" text-translate="true">Optional. The two-letter country code, for example DE, FR or US. This exchange asks for it with some requests.</div>
                     </div>
                 }
+                <fieldset class="form-group" id="RoleChoice">
+                    <legend class="form-label h6" text-translate="true">Role</legend>
+                    <div class="form-check">
+                        <input class="form-check-input" type="radio" name="Role" id="RoleReceive" value="Receive" checked="@(Model.Role == AccountRole.Receive)" />
+                        <label class="form-check-label" for="RoleReceive" text-translate="true">Receives payments</label>
+                    </div>
+                    <div class="form-check">
+                        <input class="form-check-input" type="radio" name="Role" id="RoleMain" value="Main" checked="@(Model.Role == AccountRole.Main)" />
+                        <label class="form-check-label" for="RoleMain" text-translate="true">Main account (receives nothing from customers; settled funds are sent here)</label>
+                    </div>
+                    <div class="form-text" text-translate="true">An exchange account is either one or the other on this server: a main account never receives payments, so a transfer that arrives there can't be taken for a payment.</div>
+                </fieldset>
                 <div class="form-group mb-0">
                     <label class="d-flex align-items-center mb-0">
                         <input id="Enabled" name="Enabled" type="checkbox" value="true" class="btcpay-toggle me-3" checked="@Model.Enabled" />
@@ -113,6 +125,157 @@
                     </label>
                 </div>
             </div>
+
+            @if (Model.Selling is { } selling)
+            {
+                <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Selling</h3>
+                <div class="settings-section" id="Selling">
+                    @if (!selling.CanSell)
+                    {
+                        <p class="mb-0" id="SellingWhyNot">@selling.WhyNot</p>
+                    }
+                    else
+                    {
+                        <input type="hidden" name="SellingShown" value="true" />
+                        <div class="alert alert-warning" role="alert" id="SellingExperimental" text-translate="true">New: tested against simulated exchanges only. Start with small limits and look at the first runs.</div>
+                        @if (selling.Hints.Count > 0)
+                        {
+                            <ul class="text-secondary" id="SellingHints">
+                                @foreach (var hint in selling.Hints)
+                                {
+                                    <li>@StringLocalizer[hint]</li>
+                                }
+                            </ul>
+                        }
+                        @if (selling.KeyErrors.Count > 0)
+                        {
+                            <div class="alert alert-danger" role="alert" id="SellingKeyErrors">
+                                <span text-translate="true">This account does not sell while its key fails the check for selling:</span>
+                                <ul class="mb-0 mt-2">
+                                    @foreach (var error in selling.KeyErrors)
+                                    {
+                                        <li>@error</li>
+                                    }
+                                </ul>
+                            </div>
+                        }
+                        <div class="form-group">
+                            <label class="d-flex align-items-center mb-0">
+                                <input id="MayTrade" name="MayTrade" type="checkbox" value="true" class="btcpay-toggle me-3" checked="@selling.MayTrade" />
+                                <span>
+                                    <span text-translate="true">This account may sell</span>
+                                    <span class="form-text d-block" text-translate="true">When the store settles automatically, what this account received is sold here with a market order, within the limits of the store's settings. Switching this on asks the exchange again what the key may do: a key that may not trade, or that may withdraw without being restricted to this server's IP address, is refused, and nothing is saved.</span>
+                                </span>
+                            </label>
+                        </div>
+                        <div class="form-group mb-0">
+                            <label for="SettlementTarget" class="form-label" text-translate="true">Sell for</label>
+                            <select id="SettlementTarget" name="SettlementTarget" class="form-select w-auto">
+                                <option value="" selected="@(selling.SettlementTarget.Length == 0)">@StringLocalizer["The store's choice ({0})", selling.StoreTarget]</option>
+                                @foreach (var code in selling.Targets)
+                                {
+                                    <option value="@code" selected="@string.Equals(code, selling.SettlementTarget, StringComparison.OrdinalIgnoreCase)">@code</option>
+                                }
+                            </select>
+                            <div class="form-text" text-translate="true">Choose another asset when this exchange does not trade the store's choice for you. Some exchanges do not offer USDT to customers in the EEA; USDC is the usual choice there.</div>
+                            @if (selling.SecondFactorMayBeAsked)
+                            {
+                                <div class="form-text" id="SecondFactorNote" text-translate="true">Where Coinbase asks for a second factor for a sale, every sale needs you to look.</div>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+
+            @if (Model.Forwarding is { } forwarding)
+            {
+                <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Sending to the main account</h3>
+                <div class="settings-section" id="Forwarding">
+                    @if (!forwarding.CanWithdraw)
+                    {
+                        <p class="mb-0" id="ForwardingWhyNot">@forwarding.WhyNot</p>
+                    }
+                    else
+                    {
+                        <input type="hidden" name="ForwardingShown" value="true" />
+                        <div class="alert alert-warning" role="alert" id="ForwardingExperimental" text-translate="true">New: tested against simulated exchanges only. Start with a small smallest transfer and look at the first transfers.</div>
+                        @if (forwarding.Hints.Count > 0)
+                        {
+                            <ul class="text-secondary" id="ForwardingHints">
+                                @foreach (var hint in forwarding.Hints)
+                                {
+                                    <li>@StringLocalizer[hint]</li>
+                                }
+                            </ul>
+                        }
+                        @if (forwarding.KeyErrors.Count > 0)
+                        {
+                            <div class="alert alert-danger" role="alert" id="ForwardingKeyErrors">
+                                <span text-translate="true">This account sends nothing while its key fails the check for withdrawing:</span>
+                                <ul class="mb-0 mt-2">
+                                    @foreach (var error in forwarding.KeyErrors)
+                                    {
+                                        <li>@error</li>
+                                    }
+                                </ul>
+                            </div>
+                        }
+                        <div class="form-group">
+                            <label class="d-flex align-items-center mb-0">
+                                <input id="MayWithdraw" name="MayWithdraw" type="checkbox" value="true" class="btcpay-toggle me-3" checked="@forwarding.MayWithdraw" />
+                                <span>
+                                    <span text-translate="true">This account may withdraw</span>
+                                    <span class="form-text d-block" text-translate="true">When the store sends settled funds to its main account, they leave this account by withdrawal, only to an address you confirmed on the settlement page. Switching this on asks the exchange again what the key may do: a key that may not withdraw, or that is not restricted to this server's IP address, is refused, and nothing is saved.</span>
+                                </span>
+                            </label>
+                        </div>
+                        @if (forwarding.Slots > 0)
+                        {
+                            <fieldset class="form-group mb-0" id="ForwardNetworks">
+                                <legend class="form-label h6" text-translate="true">Networks for transfers</legend>
+                                @for (var i = 0; i < forwarding.Slots; i++)
+                                {
+                                    var chosen = i < forwarding.Chosen.Count ? forwarding.Chosen[i] : "";
+                                    <select id="ForwardNetwork@(i)" name="ForwardNetworks" class="form-select w-auto mb-2" aria-label="@StringLocalizer["Choice {0}", i + 1]">
+                                        <option value="" selected="@(chosen.Length == 0)">@(i == 0 ? StringLocalizer["Any network both accounts have"] : StringLocalizer["No further choice"])</option>
+                                        @foreach (var network in forwarding.Networks)
+                                        {
+                                            <option value="@network.Id" selected="@string.Equals(network.Id, chosen, StringComparison.OrdinalIgnoreCase)">@network.Name</option>
+                                        }
+                                    </select>
+                                }
+                                <div class="form-text" text-translate="true">First choice first. A transfer only uses a network chosen here: the first one both accounts have whose address can be used. Choose none to allow any network both accounts have, the lowest fee first.</div>
+                            </fieldset>
+                        }
+                    }
+                </div>
+            }
+
+            @if (Model.Paying is { } paying)
+            {
+                <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Paying payouts</h3>
+                <div class="settings-section" id="Paying">
+                    @if (!paying.CanPay)
+                    {
+                        <p class="mb-0" id="PayingWhyNot">@paying.WhyNot</p>
+                    }
+                    else
+                    {
+                        <input type="hidden" name="PayingShown" value="true" />
+                        <div class="alert alert-warning" role="alert" id="PayingExperimental" text-translate="true">New: tested against simulated exchanges only. Start with small payouts and look at the first ones.</div>
+                        <div class="form-group mb-0">
+                            <label class="d-flex align-items-center mb-0">
+                                <input id="PayPayouts" name="PayPayouts" type="checkbox" value="true" class="btcpay-toggle me-3" checked="@paying.PayPayouts" />
+                                <span>
+                                    <span text-translate="true">This account may pay payouts</span>
+                                    <span class="form-text d-block" text-translate="true">The store's payouts with an ExchangePay payout method can then be paid from this account, by a withdrawal to the recipient's address. A payout is only paid when a person who may manage payouts presses "Send" for it and confirms what the page shows; nothing is paid automatically. The recipient receives exactly the payout's amount. The exchange's withdrawal fee is the store's and leaves this account with it.</span>
+                                    <span class="form-text d-block" text-translate="true">This needs "This account may withdraw" above. Switching this on asks the exchange again what the key may do: a key that may not withdraw, or that is not restricted to this server's IP address, is refused, and nothing is saved.</span>
+                                </span>
+                            </label>
+                        </div>
+                    }
+                </div>
+            }
 
             <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">API key</h3>
             <div class="settings-section">

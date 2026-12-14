@@ -1,9 +1,11 @@
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Abstractions.Models;
+using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Models;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using ExchangePay.Core;
+using ExchangePay.Core.Catalog;
 using ExchangePay.Core.Exchanges;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Localization;
@@ -11,7 +13,11 @@ using Microsoft.Extensions.Localization;
 namespace BTCPayServer.Plugins.ExchangePay.Controllers;
 
 /// <summary>The exchange accounts of a store: list, order, connect, change, remove, test, refresh.</summary>
-public sealed class UIExchangePayAccountsController(AccountService accounts, IStringLocalizer stringLocalizer)
+public sealed class UIExchangePayAccountsController(
+    AccountService accounts,
+    StoreSettingsService storeSettings,
+    ExchangePayAssets assets,
+    IStringLocalizer stringLocalizer)
     : ExchangePayStoreController(stringLocalizer)
 {
     [HttpGet("accounts")]
@@ -83,6 +89,7 @@ public sealed class UIExchangePayAccountsController(AccountService accounts, ISt
                 Region = input.Region,
                 Country = ExchangeFormRules.WantsCountry(descriptor) ? input.Country : null,
                 Label = input.Label,
+                Role = input.Role ?? AccountRole.Receive,
                 Enabled = input.Enabled,
                 ApiKey = input.ApiKey ?? "",
                 ApiSecret = input.ApiSecret ?? "",
@@ -121,7 +128,7 @@ public sealed class UIExchangePayAccountsController(AccountService accounts, ISt
         if (await accounts.GetAsync(StoreId, accountId, HttpContext.RequestAborted) is not { } account ||
             ExchangeRegistry.Find(account.Exchange) is not { } descriptor)
             return NotFound();
-        return Page("EditAccount", Form(descriptor, account, null));
+        return Page("EditAccount", await FormAsync(descriptor, account, null));
     }
 
     [HttpPost("accounts/{accountId}")]
@@ -136,6 +143,9 @@ public sealed class UIExchangePayAccountsController(AccountService accounts, ISt
         var currentRegion = account.Region ?? descriptor.Regions.FirstOrDefault()?.Id;
         var regionChanged = !string.IsNullOrWhiteSpace(input.Region) &&
                             !string.Equals(input.Region.Trim(), currentRegion, StringComparison.OrdinalIgnoreCase);
+        // An account that becomes a main account is only read, so what the form said about selling and
+        // withdrawing is not tested against its key: the role change ends both.
+        var becomesMain = input.Role == AccountRole.Main && account.Role != AccountRole.Main;
         AccountResult result;
         try
         {
@@ -144,6 +154,7 @@ public sealed class UIExchangePayAccountsController(AccountService accounts, ISt
             {
                 Label = input.Label ?? "",
                 Enabled = input.Enabled,
+                Role = input.Role,
                 Region = regionChanged ? input.Region : null,
                 Country = ExchangeFormRules.WantsCountry(descriptor) ? input.Country ?? "" : null,
                 // Empty fields keep what is saved.
@@ -151,21 +162,31 @@ public sealed class UIExchangePayAccountsController(AccountService accounts, ISt
                 ApiSecret = NullIfBlank(input.ApiSecret),
                 Passphrase = NullIfBlank(input.Passphrase),
                 WebhookSecret = descriptor.Webhook is null ? null : NullIfBlank(input.WebhookSecret),
-                ClearWebhookSecret = descriptor.Webhook is not null && input.RemoveWebhookSecret
+                ClearWebhookSecret = descriptor.Webhook is not null && input.RemoveWebhookSecret,
+                // Only a form that showed the selling fields says anything about selling.
+                MayTrade = input.SellingShown && !becomesMain ? input.MayTrade : null,
+                SettlementTarget = input.SellingShown ? input.SettlementTarget?.Trim() ?? "" : null,
+                // The same for sending funds out.
+                MayWithdraw = input.ForwardingShown && !becomesMain ? input.MayWithdraw : null,
+                ForwardNetworks = input.ForwardingShown
+                    ? input.ForwardNetworks.Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => n!.Trim()).ToList()
+                    : null,
+                // And for paying payouts.
+                PayPayouts = input.PayingShown && !becomesMain ? input.PayPayouts : null
             }, deadline.Token);
         }
         catch (OperationCanceledException ex) when (TimedOut(ex))
         {
             // Only the key test can run out of time, and it comes before anything is saved.
             ModelState.AddModelError(string.Empty, StringLocalizer["The exchange did not answer in time, so the key could not be checked. Nothing was saved. Try again."].Value);
-            return Page("EditAccount", Form(descriptor, account, input));
+            return Page("EditAccount", await FormAsync(descriptor, account, input));
         }
 
         if (!result.Ok)
         {
             foreach (var error in result.Errors)
                 ModelState.AddModelError(string.Empty, error);
-            return Page("EditAccount", Form(descriptor, account, input));
+            return Page("EditAccount", await FormAsync(descriptor, account, input));
         }
 
         var saved = StringLocalizer["The account was saved."].Value;
@@ -212,7 +233,10 @@ public sealed class UIExchangePayAccountsController(AccountService accounts, ISt
         Response.Headers.CacheControl = "no-store";
         if (Request.Headers.XRequestedWith == "XMLHttpRequest")
             return PartialView(ExchangePayConstants.PageViews + "_KeyTest.cshtml", test);
-        var form = Form(descriptor, account, input);
+        // The test stores what the saved key may do, so the part about selling is read again.
+        if (savedKey)
+            account = await accounts.GetAsync(StoreId, account!.Id, HttpContext.RequestAborted) ?? account;
+        var form = account is null ? Form(descriptor, null, input) : await FormAsync(descriptor, account, input);
         form.KeyTest = test;
         return Page("EditAccount", form);
     }
@@ -258,7 +282,7 @@ public sealed class UIExchangePayAccountsController(AccountService accounts, ISt
         if (await accounts.RegenerateWebhookTokenAsync(StoreId, accountId, HttpContext.RequestAborted) is not { } token)
             return NotFound();
 
-        var form = Form(descriptor, account, null);
+        var form = await FormAsync(descriptor, account, null);
         form.NewWebhookAddress = new WebhookAddressViewModel(WebhookAddress(accountId, token));
         Response.Headers.CacheControl = "no-store";
         return Page("EditAccount", form);
@@ -306,6 +330,7 @@ public sealed class UIExchangePayAccountsController(AccountService accounts, ISt
             Regions = descriptor.Regions.Select(r => new ExchangeOption(r.Id, r.DisplayName)).ToList(),
             Region = NullIfBlank(typed?.Region) ?? account?.Region ?? descriptor.Regions.FirstOrDefault()?.Id,
             Label = typed is not null ? typed.Label : account?.Label,
+            Role = typed?.Role ?? account?.Role ?? AccountRole.Receive,
             Enabled = typed?.Enabled ?? account?.Enabled ?? true,
             Country = wantsCountry ? (typed is not null ? typed.Country : account?.Country) : null,
             NeedsPassphrase = descriptor.RequiresPassphrase,
@@ -325,6 +350,93 @@ public sealed class UIExchangePayAccountsController(AccountService accounts, ISt
             AssetCount = account is null ? 0 : AccountRowViewModel.From(account).AssetCount,
             WebhookAddressWithoutToken = account is not null && descriptor.Webhook is not null ? WebhookAddress(account.Id, "") : null
         };
+    }
+
+    /// <summary>The form of a saved account, with what it says about selling.</summary>
+    private async Task<AccountFormViewModel> FormAsync(ExchangeDescriptor descriptor, AccountView account, AccountFormInput? typed)
+    {
+        var form = Form(descriptor, account, typed);
+        var storeTarget = (await storeSettings.GetAsync(StoreId, HttpContext.RequestAborted)).Settlement.TargetAsset;
+        string? whyNot = null;
+        if (account.Role == AccountRole.Main)
+            whyNot = StringLocalizer["A main account only receives transfers. It does not sell."].Value;
+        else if (account.Capabilities is null)
+            whyNot = StringLocalizer["What this account may do has not been read from the exchange yet. Test the key or save the account to read it."].Value;
+        else if (!account.Capabilities.SupportsTrading)
+            whyNot = StringLocalizer["{0} does not let this account sell through its API, so it can't sell here.", descriptor.DisplayName].Value;
+        var typedSelling = typed is { SellingShown: true };
+        form.Selling = new SellingViewModel
+        {
+            CanSell = whyNot is null,
+            WhyNot = whyNot,
+            MayTrade = typedSelling ? typed!.MayTrade : account.MayTrade,
+            SettlementTarget = (typedSelling ? typed!.SettlementTarget?.Trim().ToUpperInvariant() : account.SettlementTarget) ?? "",
+            StoreTarget = storeTarget,
+            Targets = assets.All.Select(a => a.Code).Order(StringComparer.Ordinal).ToList(),
+            SecondFactorMayBeAsked = string.Equals(descriptor.Id, "coinbase", StringComparison.OrdinalIgnoreCase),
+            Hints = whyNot is null ? descriptor.SellingKeyHints : [],
+            KeyErrors = account.MayTrade ? account.KeyCheck.Errors : []
+        };
+
+        string? withdrawWhyNot = null;
+        if (account.Role == AccountRole.Main)
+            withdrawWhyNot = StringLocalizer["A main account only receives transfers. It does not withdraw."].Value;
+        else if (account.Capabilities is null)
+            withdrawWhyNot = StringLocalizer["What this account may do has not been read from the exchange yet. Test the key or save the account to read it."].Value;
+        else if (!account.Capabilities.SupportsWithdrawal)
+            withdrawWhyNot = StringLocalizer["{0} does not let this account withdraw through its API, so it can't send funds to the main account.", descriptor.DisplayName].Value;
+        var typedForwarding = typed is { ForwardingShown: true };
+        // A network that is chosen stays among the choices while the exchange has its withdrawals off, or
+        // does not list it: a form without it would post the choice without it, and a choice that lost
+        // its last network means any network.
+        var listed = account.Catalogue
+            .GroupBy(n => n.NetworkId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+        var networks = listed
+            .Where(g => g.Value.Any(n => n.WithdrawEnabled) || account.ForwardNetworks.Contains(g.Key, StringComparer.OrdinalIgnoreCase))
+            .Select(g =>
+            {
+                var name = NetworkCatalog.DisplayName(g.Key, g.Value[0].ChainName);
+                return new ExchangeOption(g.Key, g.Value.Any(n => n.WithdrawEnabled)
+                    ? name
+                    : StringLocalizer["{0} (its withdrawals are off at the exchange now)", name].Value);
+            })
+            .Concat(account.ForwardNetworks
+                .Where(id => !listed.ContainsKey(id))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Select(id => new ExchangeOption(id, StringLocalizer["{0} (the exchange does not list it now)", NetworkCatalog.DisplayName(id)].Value)))
+            .OrderBy(n => n.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        form.Forwarding = new ForwardingViewModel
+        {
+            CanWithdraw = withdrawWhyNot is null,
+            WhyNot = withdrawWhyNot,
+            MayWithdraw = typedForwarding ? typed!.MayWithdraw : account.MayWithdraw,
+            Networks = networks,
+            Chosen = typedForwarding
+                ? typed!.ForwardNetworks.Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => n!.Trim()).ToList()
+                : account.ForwardNetworks,
+            Hints = withdrawWhyNot is null ? descriptor.SettlementKeyHints : [],
+            KeyErrors = account.MayWithdraw ? account.KeyCheck.Errors : []
+        };
+
+        string? payWhyNot = null;
+        if (account.Role == AccountRole.Main)
+            payWhyNot = StringLocalizer[AccountService.MainDoesNotPayText].Value;
+        else if (account.Capabilities is null)
+            payWhyNot = StringLocalizer["What this account may do has not been read from the exchange yet. Test the key or save the account to read it."].Value;
+        else if (!account.Capabilities.SupportsWithdrawal)
+            payWhyNot = StringLocalizer["{0} does not let this account withdraw through its API, so it can't pay payouts.", descriptor.DisplayName].Value;
+        else if (PayoutPlanner.FeeModeOf(descriptor.Id) is null)
+            payWhyNot = StringLocalizer[PayoutPlanner.FeeModeUnknownText, descriptor.DisplayName].Value;
+        form.Paying = new PayingViewModel
+        {
+            CanPay = payWhyNot is null,
+            WhyNot = payWhyNot,
+            // What the key check says against withdrawing stands in the section on sending, which this switch needs.
+            PayPayouts = typed is { PayingShown: true } ? typed.PayPayouts : account.PayPayouts
+        };
+        return form;
     }
 
     private string WebhookAddress(string accountId, string token) =>

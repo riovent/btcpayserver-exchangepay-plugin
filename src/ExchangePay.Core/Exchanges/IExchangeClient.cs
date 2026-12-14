@@ -53,6 +53,9 @@ public interface IExchangeClient
     /// <see cref="ExchangeLookup.ClientIdWindow"/> ago was read to the end and does not hold it. When the adapter
     /// cannot tell (a page limit was hit, the history can't be searched by client id...) it throws an
     /// <see cref="ExchangeApiException"/> with <see cref="ExchangeApiException.OutcomeUnknown"/> set.
+    /// A withdrawal that was asked for by the exchange's id and that its list does not show comes back as
+    /// <see cref="WithdrawalState.Unknown"/> with the raw status <see cref="ExchangeLookup.NotListed"/>, not as
+    /// null: the id says that the exchange took it.
     /// Throws <see cref="NotSupportedException"/> when the exchange offers no lookup.
     /// </summary>
     /// <param name="asset">Canonical asset code of the withdrawal.</param>
@@ -120,4 +123,13 @@ public static class ExchangeLookup
     /// this long after the request. Before that the null may be true now and wrong a moment later.
     /// </summary>
     public static readonly TimeSpan AbsenceWait = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// The raw status of an answer to a lookup by the exchange's own id that the exchange's list does not
+    /// show. The exchange gave the id out itself, so such an answer is never null ("no such request"): a
+    /// withdrawal comes back as <see cref="WithdrawalState.Unknown"/> and an order as
+    /// <see cref="SpotOrderState.Pending"/>, each with this raw status. A caller that follows a withdrawal the
+    /// exchange had taken reads it as "not listed now", which is not "listed in a state nobody can read".
+    /// </summary>
+    public const string NotListed = "not listed";
 }

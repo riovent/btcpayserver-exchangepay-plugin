@@ -18,7 +18,7 @@ public sealed class AccountPagesTests(TestDatabase database) : IClassFixture<Tes
     private const string Passphrase = "P4SS-phrase-value";
 
     private static UIExchangePayAccountsController Controller(TestHost host, string store = Store) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, new PlainLocalizer()), store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, new PlainLocalizer()), store);
 
     private static string NewKey(TestHost host, Action<FakeExchange>? configure = null)
     {
@@ -123,8 +123,8 @@ public sealed class AccountPagesTests(TestDatabase database) : IClassFixture<Tes
         Assert.NotEmpty(okx.KeyHints);
 
         var kraken = Pages.Model<AccountFormViewModel>(Controller(host).NewAccount("kraken"));
-        // The country only matters for selling, which no account can do yet: no form asks for it.
-        Assert.False(kraken.WantsCountry);
+        // Kraken uses the country to tell which markets an account may sell on, so its form asks for it.
+        Assert.True(kraken.WantsCountry);
         Assert.False(kraken.NeedsPassphrase);
 
         var whitebit = Pages.Model<AccountFormViewModel>(Controller(host).NewAccount("whitebit"));
@@ -177,18 +177,18 @@ public sealed class AccountPagesTests(TestDatabase database) : IClassFixture<Tes
     }
 
     [Fact]
-    public async Task No_form_asks_for_a_country_so_one_that_is_sent_is_not_stored_and_reaches_no_exchange()
+    public async Task Only_the_Kraken_form_asks_for_a_country_and_a_country_sent_to_another_exchange_is_dropped()
     {
-        // Kraken uses the country only for the markets an account may trade on. Until an account can
-        // sell, no form asks for it, and a country that is sent all the same is dropped, whatever it is.
+        // Kraken uses the country for the markets an account may trade on, and an account can now sell,
+        // so its form asks for it. Every other exchange drops a country that is sent all the same.
         await using var host = await TestHost.CreateAsync(database);
 
         Pages.Redirect(await Controller(host).NewAccount(Input("kraken", NewKey(host), i => i.Country = "de")), "Accounts");
         Assert.NotEmpty(host.Exchanges.Created);
-        Assert.All(host.Exchanges.Created, options => Assert.Null(options.Country));
+        Assert.All(host.Exchanges.Created, options => Assert.Equal("DE", options.Country));
         var kraken = Assert.Single(await host.Accounts.ListAsync(Store));
-        Assert.Null(kraken.Country);
-        Assert.Null(Pages.Model<AccountFormViewModel>(await Controller(host).EditAccount(kraken.Id)).Country);
+        Assert.Equal("DE", kraken.Country);
+        Assert.Equal("DE", Pages.Model<AccountFormViewModel>(await Controller(host).EditAccount(kraken.Id)).Country);
 
         host.Exchanges.Created.Clear();
         Pages.Redirect(await Controller(host).NewAccount(Input("binance", NewKey(host), i => i.Country = "Germany")), "Accounts");

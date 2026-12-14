@@ -163,6 +163,13 @@
                     </td>
                 </tr>
             }
+            @if (deposit.SettlementCounted is { } counted)
+            {
+                <tr id="DepositSettlementCounted">
+                    <th class="fw-semibold" text-translate="true">Settlement</th>
+                    <td><span data-sensitive>@StringLocalizer["Counted for settlement: {0}", DepositText.Amount(counted) + " " + deposit.Asset]</span></td>
+                </tr>
+            }
             @if (!string.IsNullOrEmpty(deposit.Sender))
             {
                 <tr>

@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Abstractions.Models;
 using BTCPayServer.Data;
@@ -16,14 +17,17 @@ namespace BTCPayServer.Plugins.ExchangePay.Tests.Support;
 internal static class Pages
 {
     public const string Root = "https://pay.example";
+    /// <summary>The signed-in person of every armed page.</summary>
+    public const string UserId = "user-pages";
 
-    public static T Arm<T>(T controller, string storeId, StoreData? store = null) where T : ExchangePayStoreController
+    public static T Arm<T>(T controller, string storeId, StoreData? store = null) where T : ExchangePayPageController
     {
         var http = new DefaultHttpContext();
         http.Request.Scheme = "https";
         http.Request.Host = new HostString("pay.example");
         http.Request.RouteValues["storeId"] = storeId;
         http.SetStoreData(store ?? new StoreData { Id = storeId, StoreName = "Test store" });
+        http.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, UserId)], "Test"));
         controller.ControllerContext = new ControllerContext
         {
             HttpContext = http,

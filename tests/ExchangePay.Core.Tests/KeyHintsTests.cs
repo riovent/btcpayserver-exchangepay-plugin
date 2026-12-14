@@ -27,6 +27,21 @@ public class KeyHintsTests
     }
 
     [Fact]
+    public void The_hints_for_selling_speak_of_nothing_that_only_sending_funds_on_needs()
+    {
+        // The account form shows SellingKeyHints where an account may sell; sending funds on is a later
+        // use with its own page, so its words stay out.
+        string[] wordsOfSending = ["sweep", "withdraw", "whitelist", "address book"];
+        Assert.All(ExchangeRegistry.All.Where(d => d.Kind != ExchangeKind.Bitstamp), d =>
+        {
+            Assert.NotEmpty(d.SellingKeyHints);
+            Assert.All(d.SellingKeyHints, hint =>
+                Assert.DoesNotContain(wordsOfSending, word => hint.Contains(word, StringComparison.OrdinalIgnoreCase)));
+        });
+        Assert.Empty(ExchangeRegistry.Get(ExchangeKind.Bitstamp).SellingKeyHints);
+    }
+
+    [Fact]
     public void Bitstamp_says_on_the_account_page_that_it_is_experimental()
     {
         // The README and the plugin's description say it, so the page a merchant adds the account on

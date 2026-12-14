@@ -42,6 +42,12 @@ public sealed class ExchangePayStoreSettings
     /// <summary>Seconds between two reads of the deposit history while an invoice waits.</summary>
     public int PollSeconds { get; set; } = 15;
 
+    /// <summary>
+    /// Selling and forwarding what the store received. Not part of <see cref="Validate"/>: no page shows it
+    /// yet, and the store's settings page keeps it as it is stored (<c>StoreSettingsService.SaveAsync</c>).
+    /// </summary>
+    public SettlementSettings Settlement { get; set; } = new();
+
     /// <summary>Settings written by a newer version are kept when an older one saves.</summary>
     [JsonExtensionData]
     public IDictionary<string, JToken>? AdditionalData { get; set; }
@@ -88,6 +94,7 @@ public sealed class ExchangePayStoreSettings
         MaxReservationsPerInvoice = Math.Clamp(MaxReservationsPerInvoice, 1, MaxReservationsLimit);
         MaxAmountSlots = Math.Clamp(MaxAmountSlots, 1, MaxSlotLimit);
         PollSeconds = Math.Clamp(PollSeconds, MinPollSeconds, MaxPollSeconds);
+        Settlement = (Settlement ?? new SettlementSettings()).Normalize();
         return this;
     }
 

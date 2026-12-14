@@ -25,8 +25,12 @@ public static class BinanceExchange
         ],
         SettlementKeyHints =
         [
-            "Sweeping to a main account needs \"Enable Withdrawals\", which Binance only allows on a key restricted to your server's IP address.",
-            "Converting to a settlement asset before sweeping also needs \"Enable Spot & Margin Trading\" on that key."
+            "Sending funds to a main account needs \"Enable Withdrawals\", which Binance only allows on a key restricted to your server's IP address.",
+            "Selling received funds before they are sent on also needs \"Enable Spot & Margin Trading\" on that key."
+        ],
+        SellingKeyHints =
+        [
+            "Selling needs \"Enable Spot & Margin Trading\" on the key."
         ],
         Chains = BinanceChains.Map,
         CreateClient = (http, options, time) => new BinanceClient(http, options, time),

@@ -40,11 +40,13 @@ plain sentences without lists, and its first two sentences say what the plugin i
 own plugin pages show the directory's pages, so the text looks the same there.
 
 ```
-Accept crypto payments in BTCPay Server straight into your own exchange accounts. At checkout the payer picks an asset and a network and pays to a deposit address of your exchange account. BTCPay records the payment when the exchange reports the deposit, and the payment is settled when the exchange calls the deposit final. No extra wallet and no node are needed for these assets. Your funds stay in your exchange account: the plugin never moves them.
+Accept crypto payments in BTCPay Server straight into your own exchange accounts. At checkout the payer picks an asset and a network and pays to a deposit address of your exchange account. BTCPay records the payment when the exchange reports the deposit, and the payment is settled when the exchange calls the deposit final. No extra wallet and no node are needed for these assets. Your funds stay in the exchange account they arrived in unless you switch more on.
 
 Supported exchanges: Binance, OKX, Bybit, Gate, KuCoin, Kraken, Coinbase, Crypto.com, WhiteBIT, Bitstamp (experimental) and Bitget. You connect an account with an API key. The page that adds an account says which rights each exchange needs for receiving payments, and it tests the key. Keys are stored encrypted on your server.
 
 A store can connect several accounts, also several at the same exchange, and chooses which assets and networks it accepts. Payments are told apart in one of two ways. One invoice per account is the default: an invoice holds an account for its asset until the invoice ends, so partial payments and overpayments work. With many invoices per account, each invoice is asked for a slightly different amount, and the payer has to send the amount shown. Deposits that matched no invoice wait on a page of their own, where you can credit one to an invoice by hand.
+
+New in 2.1.0 and off by default: a store can sell what it received for one asset such as USDT with market orders, send it on to one main exchange account of its own, and pay BTCPay payouts and refunds by a withdrawal from an OKX or WhiteBIT account when a person presses Send. Each of these works only from accounts you allowed it for, with a key that may trade or withdraw, within limits you set. They were tested against simulated exchanges only: start with small amounts.
 
 Rates come from BTCPay, and the exchanges' public tickers are used only for assets BTCPay has no rate for. The plugin follows your store's invoice expiry, payment tolerance and monitoring time. It learns about deposits by push where the exchange offers it, and it reads the deposit history at intervals in any case.
 
@@ -58,6 +60,13 @@ with the description above; replace it with this text.
 
 ```
 ExchangePay lets BTCPay Server stores take crypto payments straight into their own exchange accounts. The payer picks an asset and a network. 11 exchanges, no extra wallet or node needed.
+```
+
+A later version needs no new request. The release workflow writes the same two sentences into
+every draft release on GitHub; add what is new to the draft before publishing it. For 2.1.0:
+
+```
+New, off by default: sell received assets for one asset, send them to a main exchange account, and pay BTCPay payouts and refunds from an OKX or WhiteBIT account. Tested against simulated exchanges only.
 ```
 
 ## What the listing request asks for

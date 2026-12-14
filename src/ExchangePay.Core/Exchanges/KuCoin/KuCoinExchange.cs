@@ -37,9 +37,14 @@ public static class KuCoinExchange
         ],
         SettlementKeyHints =
         [
-            "Sweeping to a main account needs the withdrawal permission, which KuCoin only allows on a key restricted to your server's IP address.",
+            "Sending funds to a main account needs the withdrawal permission, which KuCoin only allows on a key restricted to your server's IP address.",
             "If the withdrawal address whitelist is switched on, add the main account's address to it first.",
-            "Selling before a sweep also needs the \"Spot\" permission and the permission for transfers between your own accounts (\"FlexTransfers\"), which KuCoin again only allows on a key restricted to your server's IP address.",
+            "Selling received funds before they are sent on also needs the \"Spot\" permission and the permission for transfers between your own accounts (\"FlexTransfers\"), which KuCoin again only allows on a key restricted to your server's IP address.",
+            "Selling works with a classic KuCoin account. A unified trading account uses another API that is not supported here."
+        ],
+        SellingKeyHints =
+        [
+            "Selling needs the \"Spot\" permission and the permission for transfers between your own accounts (\"FlexTransfers\"), which KuCoin only allows on a key restricted to your server's IP address.",
             "Selling works with a classic KuCoin account. A unified trading account uses another API that is not supported here."
         ],
         Chains = KuCoinChains.Map,

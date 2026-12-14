@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -153,6 +154,51 @@ public sealed class AccountService(
     }
 
     internal const string KeyNotReadText = "What this key may do has not been read from the exchange yet. Test the key.";
+    internal const string MainDoesNotSellText = "A main account only receives transfers. It does not sell.";
+
+    internal const string MainDoesNotWithdrawText = "A main account only receives transfers. It does not withdraw.";
+    internal const string MainDoesNotPayText = "A main account only receives transfers. It pays no payouts.";
+    internal const string StoppedPayingText = "This account pays no payouts any more, because it may no longer withdraw.";
+    internal const string PayingNeedsWithdrawingText = "An account pays payouts by withdrawing. Switch \"This account may withdraw\" on as well.";
+
+    internal static string NoWithdrawalText(string exchangeName) =>
+        $"{exchangeName} does not let this account withdraw through its API, so it can't send funds to the main account.";
+
+    internal static string UnknownNetworkText(string network) =>
+        $"{network} is not a network of this account. Read the account's assets and networks again if it is new.";
+
+    /// <summary>The stored list of transfer networks; an unreadable one reads as "any", as the planner reads it.</summary>
+    internal static IReadOnlyList<string> ParseNetworks(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return [];
+        try
+        {
+            return Newtonsoft.Json.JsonConvert.DeserializeObject<List<string>>(json) ?? [];
+        }
+        catch (Newtonsoft.Json.JsonException)
+        {
+            return [];
+        }
+    }
+
+    internal static string NoTradingText(string exchangeName) =>
+        $"{exchangeName} does not let this account sell through its API, so it can't sell here.";
+
+    internal static string UnknownTargetText(string asset) => $"{asset} is not an asset this server knows.";
+
+    /// <summary>The asset an account sells for: empty means the store's choice; anything else must be in the catalog.</summary>
+    private bool TryNormalizeTarget(string text, out string? target)
+    {
+        target = null;
+        var code = text.Trim().ToUpperInvariant();
+        if (code.Length == 0)
+            return true;
+        if (assets.Catalog.Find(code) is null)
+            return false;
+        target = code;
+        return true;
+    }
 
     /// <summary>
     /// What an account's key is used for. It follows from what the merchant allowed the account to do; a
@@ -240,6 +286,13 @@ public sealed class AccountService(
         // Whatever the policy says about the key, what the exchange reported is what is true now.
         if (capabilities is not null)
             await StoreCapabilitiesAsync(row, capabilities, CancellationToken.None);
+        if (result.Ok && row.MoneyKeyRefusedAt is not null)
+        {
+            // A key that passes its test may move money again.
+            await using var db = await dbFactory.CreateDbContextAsync(CancellationToken.None);
+            await db.Accounts.Where(a => a.Id == row.Id && a.Credentials == row.Credentials)
+                .ExecuteUpdateAsync(s => s.SetProperty(a => a.MoneyKeyRefusedAt, (DateTimeOffset?)null), CancellationToken.None);
+        }
         return result;
     }
 
@@ -367,6 +420,43 @@ public sealed class AccountService(
         if (update.Label is not null && (label = NormalizeLabel(update.Label, descriptor.DisplayName)) is null)
             return AccountResult.Failed($"The label can have at most {MaxLabelLength} characters.");
 
+        var turnTradeOn = update.MayTrade == true && !account.MayTrade;
+        if (turnTradeOn && account.Role == AccountRole.Main)
+            return AccountResult.Failed(MainDoesNotSellText);
+        string? target = null;
+        if (update.SettlementTarget is not null && !TryNormalizeTarget(update.SettlementTarget, out target))
+            return AccountResult.Failed(UnknownTargetText(update.SettlementTarget.Trim().ToUpperInvariant()));
+        var turnWithdrawOn = update.MayWithdraw == true && !account.MayWithdraw;
+        if (turnWithdrawOn && account.Role == AccountRole.Main)
+            return AccountResult.Failed(MainDoesNotWithdrawText);
+        // Paying payouts is a use of withdrawing: it is switched on only for
+        // an account that may withdraw, at an exchange whose way of taking the fee is known.
+        var turnPayoutsOn = update.PayPayouts == true && !account.PayPayouts;
+        if (turnPayoutsOn && account.Role == AccountRole.Main)
+            return AccountResult.Failed(MainDoesNotPayText);
+        if (turnPayoutsOn && !(update.MayWithdraw ?? account.MayWithdraw))
+            return AccountResult.Failed(PayingNeedsWithdrawingText);
+        if (turnPayoutsOn && PayoutPlanner.FeeModeOf(account.Exchange) is null)
+            return AccountResult.Failed(string.Format(CultureInfo.InvariantCulture, PayoutPlanner.FeeModeUnknownText, descriptor.DisplayName));
+        string? networks = null;
+        if (update.ForwardNetworks is not null)
+        {
+            // A network that is chosen already may stay chosen after the exchange stopped listing it.
+            var known = ParseCatalogue(account.Catalogue).Select(n => n.NetworkId)
+                .Concat(ParseNetworks(account.ForwardNetworks))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var chosen = new List<string>();
+            foreach (var network in update.ForwardNetworks.Select(n => n?.Trim() ?? "").Where(n => n.Length > 0))
+            {
+                var id = known.FirstOrDefault(k => string.Equals(k, network, StringComparison.OrdinalIgnoreCase));
+                if (id is null)
+                    return AccountResult.Failed(UnknownNetworkText(network));
+                if (!chosen.Contains(id, StringComparer.OrdinalIgnoreCase))
+                    chosen.Add(id);
+            }
+            networks = chosen.Count == 0 ? "" : Newtonsoft.Json.JsonConvert.SerializeObject(chosen);
+        }
+
         var region = update.Region is null ? account.Region : NormalizeRegion(update.Region);
         var country = account.Country;
         if (update.Country is not null && !TryNormalizeCountry(update.Country, out country))
@@ -376,9 +466,10 @@ public sealed class AccountService(
         var warnings = new List<string>();
         string? protectedCredentials = null;
         var keyChanged = false;
+        var stoppedPaying = false;
         AccountCapabilities? readCapabilities = null;
 
-        if (newKey || regionChanged)
+        if (newKey || regionChanged || turnTradeOn || turnWithdrawOn || turnPayoutsOn)
         {
             ExchangeCredentials? credentials;
             if (newKey)
@@ -392,6 +483,33 @@ public sealed class AccountService(
                 return new AccountResult(null, test.Errors, test.Warnings);
             warnings.AddRange(test.Warnings);
             readCapabilities = capabilities;
+            // The key was tested for receiving; an account that sells needs it for selling too.
+            // Switching the use on with a key that fails saves nothing. A new key for an account
+            // that already sells is saved, because receiving must not stop, and the page says what is wrong.
+            // The same holds for withdrawing: switching it on with a key that fails saves nothing.
+            var mayTrade = update.MayTrade ?? account.MayTrade;
+            var mayWithdraw = update.MayWithdraw ?? account.MayWithdraw;
+            if ((mayTrade || mayWithdraw) && capabilities is not null)
+            {
+                var use = (mayTrade ? KeyUse.Trade : KeyUse.Receive) | (mayWithdraw ? KeyUse.Withdraw : KeyUse.Receive);
+                var moneyCheck = KeyPolicy.Check(capabilities.KeyReport, use);
+                var cannotSell = mayTrade && !capabilities.SupportsTrading ? NoTradingText(descriptor.DisplayName) : null;
+                var cannotWithdraw = mayWithdraw && !capabilities.SupportsWithdrawal ? NoWithdrawalText(descriptor.DisplayName) : null;
+                if (turnTradeOn && cannotSell is not null)
+                    return new AccountResult(null, [cannotSell], moneyCheck.Warnings);
+                // Paying payouts needs "may withdraw", so the key is checked for withdrawing here as well.
+                if ((turnWithdrawOn || turnPayoutsOn) && cannotWithdraw is not null)
+                    return new AccountResult(null, [cannotWithdraw], moneyCheck.Warnings);
+                if ((turnTradeOn || turnWithdrawOn || turnPayoutsOn) && !moneyCheck.Ok)
+                    return new AccountResult(null, moneyCheck.Errors, moneyCheck.Warnings);
+                if (cannotSell is not null)
+                    warnings.Add(cannotSell);
+                if (cannotWithdraw is not null)
+                    warnings.Add(cannotWithdraw);
+                warnings.AddRange(moneyCheck.Errors.Concat(moneyCheck.Warnings).Where(w => !warnings.Contains(w)));
+            }
+            else if (turnTradeOn || turnWithdrawOn || turnPayoutsOn)
+                return AccountResult.Failed(KeyNotReadText);
             // Reservations and deposits are filed under the account key: a key of another exchange
             // account must not silently take them over.
             if (test.AccountUid is not null && account.AccountUid is not null &&
@@ -417,6 +535,9 @@ public sealed class AccountService(
             {
                 db.ChangeTracker.Clear();
                 await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, CancellationToken.None);
+                // Held until the change is saved: a store's settings that name the account as the one to send
+                // to are saved while holding it as well, so a role change and such a save never cross.
+                await db.Database.ExecuteSqlRawAsync(LockAccountRow, [accountId], CancellationToken.None);
                 var row = await db.Accounts.FirstOrDefaultAsync(a => a.StoreId == storeId && a.Id == accountId, CancellationToken.None);
                 if (row is null)
                     return "The account was not found.";
@@ -429,11 +550,33 @@ public sealed class AccountService(
                     if (await WhyNotThisRoleAsync(db, row, newRole, descriptor.DisplayName, CancellationToken.None) is { } notThisRole)
                         return notThisRole;
                     row.Role = newRole;
+                    // A main account is only read: what it was allowed to do as a receiving account ends.
+                    if (newRole == AccountRole.Main)
+                    {
+                        row.MayTrade = false;
+                        row.MayWithdraw = false;
+                        row.PayPayouts = false;
+                    }
                 }
                 row.Region = region;
                 row.Country = country;
                 if (protectedCredentials is not null)
                     row.Credentials = protectedCredentials;
+                if (update.MayTrade is { } allowSelling)
+                    row.MayTrade = allowSelling && row.Role != AccountRole.Main;
+                if (update.SettlementTarget is not null)
+                    row.SettlementTarget = target;
+                if (update.MayWithdraw is { } allowWithdrawing)
+                    row.MayWithdraw = allowWithdrawing && row.Role != AccountRole.Main;
+                if (update.PayPayouts is { } allowPaying)
+                    row.PayPayouts = allowPaying;
+                // Never on without what it needs: an account that may not withdraw pays no payouts, and saying
+                // so here keeps the switch from coming back on by itself when withdrawing is allowed again.
+                stoppedPaying = row.PayPayouts && (row.Role == AccountRole.Main || !row.MayWithdraw);
+                if (stoppedPaying)
+                    row.PayPayouts = false;
+                if (networks is not null)
+                    row.ForwardNetworks = networks.Length == 0 ? null : networks;
                 if (update.ClearWebhookSecret)
                     row.WebhookSecret = null;
                 else if (!string.IsNullOrWhiteSpace(update.WebhookSecret))
@@ -442,6 +585,8 @@ public sealed class AccountService(
                     row.WebhookToken = secrets.Protect(SecretProtector.NewToken());
                 // Saving is the merchant's way of saying "try again": polling resumes.
                 row.AuthFailedAt = null;
+                // The key the exchange refused for a sale, a withdrawal or a transfer may be right now.
+                row.MoneyKeyRefusedAt = null;
                 row.LastError = null;
                 row.LastErrorAt = null;
                 if (readCapabilities is not null)
@@ -458,6 +603,8 @@ public sealed class AccountService(
                     await PauseForChangedKeyAsync(db, row.AccountKey, CancellationToken.None);
                 }
                 await db.SaveChangesAsync(CancellationToken.None);
+                // A pool that was not planned because of what this account may do is looked at again.
+                await SettlementLedger.PlanStoreNowAsync(db, storeId, CancellationToken.None);
                 await transaction.CommitAsync(CancellationToken.None);
                 return (string?)null;
             });
@@ -465,6 +612,8 @@ public sealed class AccountService(
                 return AccountResult.Failed(refused);
         }
         logger.LogInformation("Store {StoreId}: updated account {AccountId}", storeId, accountId);
+        if (stoppedPaying)
+            warnings.Add(StoppedPayingText);
 
         if (newKey || regionChanged)
         {
@@ -493,7 +642,7 @@ public sealed class AccountService(
     /// server. Where the exchange named no account id for one of the two, they cannot be told apart, and
     /// being at the same exchange is enough to refuse.
     /// </summary>
-    private static async Task<string?> RoleConflictAsync(ExchangePayDbContext db, string exchange, string? accountUid, string accountKey,
+    internal static async Task<string?> RoleConflictAsync(ExchangePayDbContext db, string exchange, string? accountUid, string accountKey,
         AccountRole role, string? exceptAccountId, string exchangeName, CancellationToken cancellationToken)
     {
         var otherRole = role == AccountRole.Main ? AccountRole.Receive : AccountRole.Main;
@@ -516,6 +665,8 @@ public sealed class AccountService(
         if (await RoleConflictAsync(db, row.Exchange, row.AccountUid, row.AccountKey, role, row.Id, exchangeName, cancellationToken) is { } conflict)
             return conflict;
         var accountId = row.Id;
+        if (role != AccountRole.Main && await NamedInSettingsAsync(db, accountId, cancellationToken))
+            return NamedInSettingsText;
         if (role == AccountRole.Main)
             // Nothing a main account receives is stored, so the payment an invoice still waits for here would be lost.
             return await db.Reservations.AnyAsync(r => r.AccountId == accountId && r.Active, cancellationToken)
@@ -542,7 +693,7 @@ public sealed class AccountService(
         var atStake =
             await db.SettlementPools.AnyAsync(p => p.AccountKey == accountKey && (p.Available != 0 || p.Reserved != 0 || p.Shortfall != 0), cancellationToken) ||
             await db.SettlementRuns.AnyAsync(r => r.AccountKey == accountKey && r.FinishedAt == null, cancellationToken) ||
-            await db.PayoutWithdrawals.AnyAsync(w => w.AccountKey == accountKey && w.FinishedAt == null, cancellationToken);
+            await db.PayoutWithdrawals.Where(PayoutWithdrawals.OnItsWay).AnyAsync(w => w.AccountKey == accountKey, cancellationToken);
         if (!atStake)
             return;
         // A pause that already stands is left as it is: there is one per account and reason.
@@ -607,6 +758,11 @@ public sealed class AccountService(
                 return AccountResult.Failed("An invoice still holds this account. Disable the account and delete it once no invoice holds it.");
             if (await WhyStillNeededAsync(db, accountId, cancellationToken) is { } needed)
                 return AccountResult.Failed(needed);
+            // The store's pools of this exchange account are closed with the last row of the store that
+            // reads it: nothing could sell or send what they hold any more.
+            var accountKey = row.AccountKey;
+            if (!await db.Accounts.AnyAsync(a => a.StoreId == storeId && a.AccountKey == accountKey && a.Id != accountId, cancellationToken))
+                await SettlementLedger.ClosePoolsAsync(db, storeId, accountKey, cancellationToken);
             var view = ToView(row);
             db.AddressCache.RemoveRange(await db.AddressCache.Where(a => a.AccountId == accountId).ToListAsync(cancellationToken));
             db.Accounts.Remove(row);
@@ -628,8 +784,10 @@ public sealed class AccountService(
     /// </summary>
     private static async Task<string?> WhyStillNeededAsync(ExchangePayDbContext db, string accountId, CancellationToken cancellationToken)
     {
+        if (await NamedInSettingsAsync(db, accountId, cancellationToken))
+            return NamedInSettingsText;
         if (await db.SettlementRuns.AnyAsync(r => r.AccountId == accountId && r.FinishedAt == null, cancellationToken) ||
-            await db.PayoutWithdrawals.AnyAsync(w => w.AccountId == accountId && w.FinishedAt == null, cancellationToken))
+            await db.PayoutWithdrawals.Where(PayoutWithdrawals.OnItsWay).AnyAsync(w => w.AccountId == accountId, cancellationToken))
             return RequestNotEndedText;
         if (await TransferOnItsWayAsync(db, accountId, cancellationToken))
             return TransferNotArrivedText;
@@ -637,11 +795,25 @@ public sealed class AccountService(
         var now = await db.NowAsync(cancellationToken);
         if (await db.SettlementSteps.AnyAsync(s => s.State == SettlementStepState.NotSent && s.LookupUntil > now &&
                 db.SettlementRuns.Any(r => r.Id == s.RunId && r.AccountId == accountId), cancellationToken) ||
-            await db.PayoutWithdrawals.AnyAsync(w => w.AccountId == accountId && w.State == PayoutWithdrawalState.NotSent &&
-                w.LookupUntil > now, cancellationToken))
+            await db.PayoutWithdrawals.AnyAsync(w => w.AccountId == accountId && w.LookupUntil > now &&
+                (w.State == PayoutWithdrawalState.NotSent || w.State == PayoutWithdrawalState.Failed), cancellationToken))
             return RequestStillLookedForText;
         return null;
     }
+
+    internal const string NamedInSettingsText =
+        "A store's settlement settings name this account as its main account. Choose another one there, or none, first.";
+
+    private const string NamedInSettings =
+        $"SELECT EXISTS (SELECT 1 FROM \"{ExchangePayConstants.DatabaseSchema}\".\"StoreSettings\" " +
+        "WHERE \"Settings\" -> 'Settlement' ->> 'MainAccountId' = {0}) AS \"Value\"";
+
+    /// <summary>
+    /// True while a store's settlement settings name this account as the main account to send to.
+    /// Such settings are saved while holding the account's row, which the caller holds.
+    /// </summary>
+    private static Task<bool> NamedInSettingsAsync(ExchangePayDbContext db, string accountId, CancellationToken cancellationToken) =>
+        db.Database.SqlQueryRaw<bool>(NamedInSettings, accountId).SingleAsync(cancellationToken);
 
     /// <summary>
     /// True while a transfer towards this account as a main account is open, or was sent and is still
@@ -960,7 +1132,15 @@ public sealed class AccountService(
             LastError = row.LastError,
             LastErrorAt = row.LastErrorAt,
             AuthFailedAt = row.AuthFailedAt,
-            CreatedAt = row.CreatedAt
+            CreatedAt = row.CreatedAt,
+            MayTrade = row.MayTrade,
+            SettlementTarget = row.SettlementTarget,
+            MayWithdraw = row.MayWithdraw,
+            PayPayouts = row.PayPayouts,
+            ForwardNetworks = ParseNetworks(row.ForwardNetworks),
+            Capabilities = AccountCapabilities.Parse(row.Capabilities),
+            CapabilitiesAt = row.CapabilitiesAt,
+            KeyCheck = CheckStoredKey(row)
         };
     }
 

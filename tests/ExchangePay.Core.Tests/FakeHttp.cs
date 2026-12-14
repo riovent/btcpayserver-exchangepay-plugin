@@ -57,4 +57,9 @@ public sealed class FixedTime(DateTimeOffset now) : TimeProvider
 {
     public DateTimeOffset Now { get; set; } = now;
     public override DateTimeOffset GetUtcNow() => Now;
+
+    /// <summary>Moves the monotonic clock ahead of the real one, so a test can let time pass on it without waiting.</summary>
+    public TimeSpan MonotonicAhead { get; set; }
+
+    public override long GetTimestamp() => base.GetTimestamp() + (long)(MonotonicAhead.TotalSeconds * TimestampFrequency);
 }

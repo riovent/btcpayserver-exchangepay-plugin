@@ -34,7 +34,7 @@ public sealed class WhiteBitClient(HttpClient http, ExchangeConnectionOptions op
     // The most deals one request returns.
     internal const int DealPageSize = 500;
     // The raw status of an order or a withdrawal that WhiteBIT took and none of its lists shows.
-    internal const string NotListed = "not listed";
+    internal const string NotListed = ExchangeLookup.NotListed;
 
     /// <summary>
     /// How long WhiteBIT takes a signed request: its nonce is the time it was signed at and "must be within

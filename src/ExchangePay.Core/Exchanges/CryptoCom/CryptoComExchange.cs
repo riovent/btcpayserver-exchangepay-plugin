@@ -26,8 +26,12 @@ public static class CryptoComExchange
         ],
         SettlementKeyHints =
         [
-            "Sweeping to a main account needs \"Enable Withdrawal\" too, and the destination address on the account's withdrawal whitelist.",
-            "Converting to another asset before a sweep needs \"Enable Trading\", which Crypto.com also only allows on a key restricted to your server's IP address."
+            "Sending funds to a main account needs \"Enable Withdrawal\" too, and the destination address on the account's withdrawal whitelist.",
+            "Selling received funds before they are sent on needs \"Enable Trading\", which Crypto.com also only allows on a key restricted to your server's IP address."
+        ],
+        SellingKeyHints =
+        [
+            "Selling needs \"Enable Trading\", which Crypto.com only allows on a key restricted to your server's IP address."
         ],
         Chains = CryptoComChains.Map,
         CreateClient = (http, options, time) => new CryptoComClient(http, options, time),

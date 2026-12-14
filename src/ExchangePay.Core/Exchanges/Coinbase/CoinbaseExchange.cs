@@ -31,9 +31,14 @@ public static class CoinbaseExchange
         ],
         SettlementKeyHints =
         [
-            "Converting received funds on Coinbase needs \"Trade\" as well. Without converting, leave it switched off.",
+            "Selling received funds on Coinbase needs \"Trade\" as well. Without selling, leave it switched off.",
             "Create the key for the default portfolio. A key sees and sells only the balances of its own portfolio, so a key of another portfolio would trade there and not where payments arrive.",
-            "Leave \"Transfer\" switched off: sweeping to a main account is not available for Coinbase."
+            "Leave \"Transfer\" switched off: sending funds to a main account is not available for Coinbase."
+        ],
+        SellingKeyHints =
+        [
+            "Selling needs \"Trade\" as well.",
+            "Create the key for the default portfolio. A key sees and sells only the balances of its own portfolio, so a key of another portfolio would trade there and not where payments arrive."
         ],
         Chains = CoinbaseChains.Map,
         CreateClient = (http, options, time) => new CoinbaseClient(http, options, time),

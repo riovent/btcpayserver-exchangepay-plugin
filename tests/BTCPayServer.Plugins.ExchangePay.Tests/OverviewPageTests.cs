@@ -1543,7 +1543,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
             await db.SaveChangesAsync();
         });
         var deposits = new DepositService(interrupted, host.Get<IPaymentRecorder>(), host.Get<IInvoiceLookup>(), host.Assets, host.Time,
-            host.Get<ILogger<DepositService>>());
+            host.Get<ILogger<DepositService>>(), host.Get<SettlementLedger>());
         var overview = new OverviewService(interrupted, deposits, host.PushHub, host.PushState);
 
         var result = await overview.DepositsAsync(Store, await host.Accounts.ListAsync(Store));

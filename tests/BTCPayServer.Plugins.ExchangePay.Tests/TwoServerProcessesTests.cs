@@ -185,7 +185,7 @@ public sealed class TwoServerProcessesTests(TestDatabase database) : IClassFixtu
                 await other.Reader.ReadAsync(ReadOf(other, account, stray)).WaitAsync(TimeSpan.FromSeconds(30));
             }
         };
-        var deposits = new DepositService(database.Factory, host.Get<IPaymentRecorder>(), invoices, host.Assets, host.Time, host.Logs.For<DepositService>());
+        var deposits = new DepositService(database.Factory, host.Get<IPaymentRecorder>(), invoices, host.Assets, host.Time, host.Logs.For<DepositService>(), host.Get<SettlementLedger>());
 
         var result = await deposits.AssignDepositAsync(Store, stray.Id, "inv-1");
 

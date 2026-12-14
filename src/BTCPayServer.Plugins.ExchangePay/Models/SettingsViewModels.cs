@@ -90,6 +90,7 @@ public sealed class StoreSettingsViewModel
     public int ReceivingAccounts { get; init; }
     /// <summary>Invoices that hold an account at this moment.</summary>
     public int WaitingInvoices { get; init; }
+    public required SettlementSectionViewModel Settlement { get; init; }
 
     public int MaxGraceMinutes => ExchangePayStoreSettings.MaxGraceMinutes;
     public int MaxCooldownMinutes => ExchangePayStoreSettings.MaxCooldownMinutes;
@@ -98,3 +99,151 @@ public sealed class StoreSettingsViewModel
     public int MinPollSeconds => ExchangePayStoreSettings.MinPollSeconds;
     public int MaxPollSeconds => ExchangePayStoreSettings.MaxPollSeconds;
 }
+
+/// <summary>
+/// What the section "Settlement" of the settings page posts. The forwarding settings are not on the form
+/// yet; a save keeps them as they are stored. Numbers arrive as text, as on the rest of the page.
+/// </summary>
+public sealed class SettlementSettingsInput
+{
+    public bool Enabled { get; set; }
+    public bool Convert { get; set; }
+    public string? TargetAsset { get; set; }
+    public string? Trigger { get; set; }
+    public string? IntervalMinutes { get; set; }
+    public string? MinSaleValue { get; set; }
+    public string? MaxSaleValue { get; set; }
+    public string? MaxSaleValuePerDay { get; set; }
+    public string? MaxPriceGapPercent { get; set; }
+    /// <summary>The person answered "Start settling from now?" with yes.</summary>
+    public bool StartConfirmed { get; set; }
+    /// <summary>Set by the form when it showed the fields for sending to the main account; without it they stay as stored.</summary>
+    public bool ForwardingShown { get; set; }
+    public bool Forward { get; set; }
+    public string? MainAccountId { get; set; }
+    public string? ForwardMinAmount { get; set; }
+    public string? ForwardMaxFeePercent { get; set; }
+    /// <summary>"Ask me before each transfer".</summary>
+    public bool ForwardApproval { get; set; }
+    public bool ForwardUnconverted { get; set; }
+
+    public static SettlementSettingsInput From(SettlementSettings settings) => new()
+    {
+        Enabled = settings.Enabled,
+        Convert = settings.Convert,
+        TargetAsset = settings.TargetAsset,
+        Trigger = settings.Trigger.ToString(),
+        IntervalMinutes = settings.IntervalMinutes.ToString(CultureInfo.InvariantCulture),
+        MinSaleValue = Plain(settings.MinSaleValue),
+        MaxSaleValue = Plain(settings.MaxSaleValue),
+        MaxSaleValuePerDay = Plain(settings.MaxSaleValuePerDay),
+        MaxPriceGapPercent = Plain(settings.MaxPriceGapPercent),
+        ForwardingShown = true,
+        Forward = settings.Forward,
+        MainAccountId = settings.MainAccountId,
+        ForwardMinAmount = Plain(settings.ForwardMinAmount),
+        ForwardMaxFeePercent = Plain(settings.ForwardMaxFeePercent),
+        ForwardApproval = settings.ForwardApproval == global::BTCPayServer.Plugins.ExchangePay.Configuration.ForwardApproval.Manual,
+        ForwardUnconverted = settings.ForwardUnconverted
+    };
+
+    /// <summary>
+    /// Writes the posted values into <paramref name="settings"/>; what the form does not show stays as it is.
+    /// </summary>
+    /// <returns>What could not be read, with the field it belongs to.</returns>
+    public IReadOnlyList<(string Field, string Error)> ApplyTo(SettlementSettings settings)
+    {
+        var errors = new List<(string, string)>();
+        settings.Enabled = Enabled;
+        settings.Convert = Convert;
+        settings.TargetAsset = TargetAsset?.Trim().ToUpperInvariant() ?? "";
+        if (!string.IsNullOrWhiteSpace(Trigger) && !char.IsAsciiDigit(Trigger.Trim()[0]) &&
+            Enum.TryParse<SettlementTrigger>(Trigger.Trim(), false, out var trigger) && Enum.IsDefined(trigger))
+            settings.Trigger = trigger;
+        else
+            errors.Add((nameof(Trigger), "Choose when settlement starts."));
+        if (int.TryParse(IntervalMinutes?.Trim(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var interval))
+            settings.IntervalMinutes = interval;
+        else
+            errors.Add((nameof(IntervalMinutes), "Enter a whole number of minutes for the interval."));
+        settings.MinSaleValue = Amount(MinSaleValue, nameof(MinSaleValue), "the smallest sale", errors) ?? settings.MinSaleValue;
+        settings.MaxSaleValue = Amount(MaxSaleValue, nameof(MaxSaleValue), "the largest sale", errors) ?? settings.MaxSaleValue;
+        settings.MaxSaleValuePerDay = Amount(MaxSaleValuePerDay, nameof(MaxSaleValuePerDay), "the largest total in 24 hours", errors) ?? settings.MaxSaleValuePerDay;
+        settings.MaxPriceGapPercent = Amount(MaxPriceGapPercent, nameof(MaxPriceGapPercent), "the largest price gap", errors) ?? settings.MaxPriceGapPercent;
+        if (ForwardingShown)
+        {
+            settings.Forward = Forward;
+            settings.MainAccountId = string.IsNullOrWhiteSpace(MainAccountId) ? null : MainAccountId.Trim();
+            settings.ForwardMinAmount = Amount(ForwardMinAmount, nameof(ForwardMinAmount), "the smallest transfer", errors) ?? settings.ForwardMinAmount;
+            settings.ForwardMaxFeePercent = Amount(ForwardMaxFeePercent, nameof(ForwardMaxFeePercent), "the largest fee share", errors) ?? settings.ForwardMaxFeePercent;
+            settings.ForwardApproval = ForwardApproval
+                ? global::BTCPayServer.Plugins.ExchangePay.Configuration.ForwardApproval.Manual
+                : global::BTCPayServer.Plugins.ExchangePay.Configuration.ForwardApproval.Automatic;
+            settings.ForwardUnconverted = ForwardUnconverted;
+        }
+        return errors;
+    }
+
+    /// <summary>The field a sentence of <see cref="SettlementSettings.Validate"/> or of the save speaks about.</summary>
+    public static string FieldOf(string error)
+    {
+        bool Has(string words) => error.Contains(words, StringComparison.OrdinalIgnoreCase);
+        if (Has("smallest transfer"))
+            return nameof(ForwardMinAmount);
+        if (Has("fee"))
+            return nameof(ForwardMaxFeePercent);
+        if (Has("approving transfers"))
+            return nameof(ForwardApproval);
+        if (Has("main account"))
+            return nameof(MainAccountId);
+        if (Has("interval"))
+            return nameof(IntervalMinutes);
+        if (Has("smallest sale"))
+            return nameof(MinSaleValue);
+        if (Has("a day"))
+            return nameof(MaxSaleValuePerDay);
+        if (Has("largest sale"))
+            return nameof(MaxSaleValue);
+        if (Has("price gap"))
+            return nameof(MaxPriceGapPercent);
+        if (Has("asset"))
+            return nameof(TargetAsset);
+        if (Has("starting settlement"))
+            return nameof(Trigger);
+        return nameof(Enabled);
+    }
+
+    private static string Plain(decimal value) => value.ToString("0.############################", CultureInfo.InvariantCulture);
+
+    private static decimal? Amount(string? text, string field, string what, List<(string, string)> errors)
+    {
+        if (decimal.TryParse(text?.Trim(), NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var value))
+            return value;
+        errors.Add((field, $"Enter a number for {what}, with a point for decimals."));
+        return null;
+    }
+}
+
+/// <summary>The section "Settlement" of the settings page.</summary>
+public sealed class SettlementSectionViewModel
+{
+    public required SettlementSettingsInput Input { get; init; }
+    /// <summary>Where the ledger started; null while settlement was never switched on.</summary>
+    public DateTimeOffset? LedgerStartAt { get; init; }
+    public IReadOnlyList<string> Targets { get; init; } = [];
+    /// <summary>The person switched settlement on and has not answered the question yet.</summary>
+    public bool AskToStart { get; init; }
+    /// <summary>What is wrong, by field.</summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> Errors { get; init; } = new Dictionary<string, IReadOnlyList<string>>();
+
+    public IReadOnlyList<string> ErrorsOf(string field) => Errors.TryGetValue(field, out var list) ? list : [];
+
+    /// <summary>The store's main accounts, to send to; filled where the page is built.</summary>
+    public IReadOnlyList<MainAccountOption> MainAccounts { get; set; } = [];
+
+    public int MinIntervalMinutes => SettlementSettings.MinIntervalMinutes;
+    public int MaxIntervalMinutes => SettlementSettings.MaxIntervalMinutes;
+}
+
+/// <summary>A main account of the store, as the list "Send to" shows it.</summary>
+public sealed record MainAccountOption(string Id, string Label, string ExchangeName, bool Enabled);

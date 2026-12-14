@@ -32,8 +32,12 @@ public static class GateExchange
         ],
         SettlementKeyHints =
         [
-            "Sweeping to a main account needs the \"Withdraw\" permission, and Gate only sends to an address you have already withdrawn to by hand at least 24 hours earlier.",
-            "Converting to a settlement asset before sweeping also needs read-write \"Spot\", on a key in classic mode. With a key in unified account mode nothing is converted."
+            "Sending funds to a main account needs the \"Withdraw\" permission, and Gate only sends to an address you have already withdrawn to by hand at least 24 hours earlier.",
+            "Selling received funds before they are sent on also needs read-write \"Spot\", on a key in classic mode. With a key in unified account mode nothing is sold."
+        ],
+        SellingKeyHints =
+        [
+            "Selling needs read-write \"Spot\", on a key in classic mode. With a key in unified account mode nothing is sold."
         ],
         Chains = GateChains.Map,
         CreateClient = (http, options, time) => new GateClient(http, options, time),

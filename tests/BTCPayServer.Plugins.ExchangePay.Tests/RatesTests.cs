@@ -429,7 +429,7 @@ public sealed class RatesTests
     public async Task The_plugin_s_rule_wins_over_the_recommended_exchange_of_the_invoice_currency()
     {
         // "X_EUR = kraken(X_EUR)" fits ETH_EUR just as well as "ETH_X = ..." does, and Kraken's ETH/EUR
-        // market is not what the design prices with.
+        // market is not what the plugin prices with.
         var rules = ServerRules(PluginAssets()).Consolidated;
 
         var rule = rules.GetRuleFor(CurrencyPair.Parse("ETH_EUR"));

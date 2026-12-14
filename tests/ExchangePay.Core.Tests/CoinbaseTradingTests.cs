@@ -1184,9 +1184,9 @@ public class CoinbaseTradingTests
     }
 
     [Fact]
-    public void The_key_hints_name_what_converting_needs()
+    public void The_key_hints_name_what_selling_needs()
     {
-        Assert.Contains(CoinbaseExchange.Descriptor.SettlementKeyHints, h => h.Contains("\"Trade\"") && h.Contains("Converting"));
+        Assert.Contains(CoinbaseExchange.Descriptor.SettlementKeyHints, h => h.Contains("\"Trade\"") && h.Contains("Selling"));
         // A key trades in its own portfolio, which need not be the one payments arrive in.
         Assert.Contains(CoinbaseExchange.Descriptor.SettlementKeyHints, h => h.Contains("default portfolio") && h.Contains("own portfolio"));
         Assert.Contains(CoinbaseExchange.Descriptor.SettlementKeyHints, h => h.Contains("\"Transfer\"") && h.Contains("switched off"));

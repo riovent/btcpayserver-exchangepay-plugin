@@ -53,7 +53,7 @@ public sealed class CoinbaseClient(HttpClient http, ExchangeConnectionOptions op
     internal static readonly TimeSpan OrderRequestLifetime = TimeSpan.FromSeconds(CoinbaseSigner.LifetimeSeconds);
 
     /// <summary>The raw status of an order Coinbase gave an id to and does not show.</summary>
-    internal const string NotListed = "not listed";
+    internal const string NotListed = ExchangeLookup.NotListed;
 
     // Coinbase's filler for "no reason given". With "success": true its FAQ says to ignore it; with a
     // failure it leaves open why, and with that whether, the order was not taken.

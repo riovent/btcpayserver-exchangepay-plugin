@@ -71,6 +71,12 @@ public sealed record ExchangeDescriptor
     /// </summary>
     public IReadOnlyList<string> SettlementKeyHints { get; init; } = [];
     /// <summary>
+    /// What the key and the account need for selling what was received, and nothing about sending funds
+    /// out: shown where an account is allowed to sell. Empty for an exchange that does not sell through
+    /// its API.
+    /// </summary>
+    public IReadOnlyList<string> SellingKeyHints { get; init; } = [];
+    /// <summary>
     /// Set when the exchange describes deposit networks only one asset per call, so that a catalogue cannot
     /// cover every asset: the canonical codes a catalogue covers when the caller names none in
     /// <see cref="ExchangeConnectionOptions.Assets"/>. A caller that names assets gets exactly those, so it

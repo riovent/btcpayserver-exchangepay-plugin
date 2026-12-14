@@ -9,16 +9,14 @@ namespace BTCPayServer.Plugins.ExchangePay.Models;
 public static class ExchangeFormRules
 {
     /// <summary>
-    /// Exchanges whose form asks for the country of the account holder. None does today. Kraken uses the
-    /// country only to tell which markets an account may trade on, and no account can sell yet, so the
-    /// field would change nothing a merchant can see. The account service stores a country and passes it
-    /// to the exchange as before; Kraken's form asks for it again together with the first page that lets
-    /// an account sell.
+    /// Exchanges whose form asks for the country of the account holder: Kraken, which uses it only to tell
+    /// which markets an account may trade on. Without a country a Kraken account sells only on the markets
+    /// every account may trade, so the field stays optional.
     /// </summary>
     public static bool WantsCountry(ExchangeDescriptor descriptor)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
-        return false;
+        return string.Equals(descriptor.Id, "kraken", StringComparison.OrdinalIgnoreCase);
     }
 }
 
@@ -85,6 +83,21 @@ public sealed class AccountFormInput
     public string? Passphrase { get; set; }
     public string? WebhookSecret { get; set; }
     public bool RemoveWebhookSecret { get; set; }
+    /// <summary>Set by the form when it showed the selling fields, so that a form without them changes nothing about selling.</summary>
+    public bool SellingShown { get; set; }
+    public bool MayTrade { get; set; }
+    /// <summary>Empty: the store's choice.</summary>
+    public string? SettlementTarget { get; set; }
+    /// <summary>Null when the form did not show the role choice: the role stays as it is.</summary>
+    public AccountRole? Role { get; set; }
+    /// <summary>Set by the form when it showed the fields for sending funds, so that a form without them changes nothing about them.</summary>
+    public bool ForwardingShown { get; set; }
+    public bool MayWithdraw { get; set; }
+    /// <summary>Set by the form when it showed the switch for paying payouts, so that a form without it changes nothing about it.</summary>
+    public bool PayingShown { get; set; }
+    public bool PayPayouts { get; set; }
+    /// <summary>The networks for transfers, first choice first; empty entries are skipped.</summary>
+    public List<string?> ForwardNetworks { get; set; } = [];
 
     public static readonly string[] SecretFields = [nameof(ApiKey), nameof(ApiSecret), nameof(Passphrase), nameof(WebhookSecret)];
 
@@ -127,10 +140,71 @@ public sealed class AccountFormViewModel
     public DateTimeOffset? CatalogueAt { get; init; }
     public int AssetCount { get; init; }
 
+    public AccountRole Role { get; init; } = AccountRole.Receive;
+
+    /// <summary>What the form says about selling; null for a new account, which has not been read yet.</summary>
+    public SellingViewModel? Selling { get; set; }
+    /// <summary>What the form says about sending funds to the main account; null for a new account.</summary>
+    public ForwardingViewModel? Forwarding { get; set; }
+    /// <summary>Null on the form of a new account: an account pays payouts only after it was saved and allowed to.</summary>
+    public PayingViewModel? Paying { get; set; }
+
     public KeyTestViewModel? KeyTest { get; set; }
     /// <summary>The webhook address with its last part left out, to show where the exchange has to call.</summary>
     public string? WebhookAddressWithoutToken { get; init; }
     public WebhookAddressViewModel? NewWebhookAddress { get; set; }
+}
+
+/// <summary>The part of the account form about selling.</summary>
+public sealed class SellingViewModel
+{
+    /// <summary>The account may sell at its exchange, so the switch is shown.</summary>
+    public bool CanSell { get; init; }
+    /// <summary>Why the switch is not shown, when it is not.</summary>
+    public string? WhyNot { get; init; }
+    public bool MayTrade { get; init; }
+    /// <summary>Empty: the store's choice.</summary>
+    public string SettlementTarget { get; init; } = "";
+    /// <summary>The asset the store sells for, shown with the first choice of the list.</summary>
+    public required string StoreTarget { get; init; }
+    public IReadOnlyList<string> Targets { get; init; } = [];
+    /// <summary>Coinbase may ask for a second factor for a sale.</summary>
+    public bool SecondFactorMayBeAsked { get; init; }
+    /// <summary>What the exchange's key and account need for selling (the descriptor's <c>SellingKeyHints</c>).</summary>
+    public IReadOnlyList<string> Hints { get; init; } = [];
+    /// <summary>What the stored key report says against selling with this key, while the switch is on.</summary>
+    public IReadOnlyList<string> KeyErrors { get; init; } = [];
+}
+
+/// <summary>The part of the account form about sending funds to the main account.</summary>
+public sealed class ForwardingViewModel
+{
+    /// <summary>The account may withdraw at its exchange, so the switch is shown.</summary>
+    public bool CanWithdraw { get; init; }
+    /// <summary>Why the switch is not shown, when it is not.</summary>
+    public string? WhyNot { get; init; }
+    public bool MayWithdraw { get; init; }
+    /// <summary>The networks this account can withdraw on, to choose from.</summary>
+    public IReadOnlyList<ExchangeOption> Networks { get; init; } = [];
+    /// <summary>The networks chosen for transfers, first choice first; empty means any.</summary>
+    public IReadOnlyList<string> Chosen { get; init; } = [];
+    /// <summary>What the exchange's key and account need for sending funds out (the descriptor's <c>SettlementKeyHints</c>).</summary>
+    public IReadOnlyList<string> Hints { get; init; } = [];
+    /// <summary>What the stored key report says against withdrawing with this key, while the switch is on.</summary>
+    public IReadOnlyList<string> KeyErrors { get; init; } = [];
+
+    /// <summary>How many choices the form offers: one per network, at most six.</summary>
+    public int Slots => Math.Min(Networks.Count, 6);
+}
+
+/// <summary>The part of the account form about paying BTCPay payouts from the account.</summary>
+public sealed class PayingViewModel
+{
+    /// <summary>The account can pay payouts at its exchange, so the switch is shown.</summary>
+    public bool CanPay { get; init; }
+    /// <summary>Why the switch is not shown, when it is not.</summary>
+    public string? WhyNot { get; init; }
+    public bool PayPayouts { get; init; }
 }
 
 /// <summary>A webhook address that was made a moment ago. It is shown once and not kept by the page.</summary>

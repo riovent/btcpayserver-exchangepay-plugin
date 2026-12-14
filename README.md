@@ -7,18 +7,28 @@
 ExchangePay is a plugin for BTCPay Server. A store that uses it takes crypto payments straight into
 the merchant's own accounts at centralized exchanges.
 
-The merchant connects an exchange account with an API key. The plugin uses the key to read the
-account, its deposit addresses and its deposits, and for nothing else. At the checkout the payer
-picks an asset (for example USDT) and a network, and pays to a deposit address of one of the
-connected accounts. The plugin finds the payment among the deposits of that account and records it
-on the invoice. For these assets the server needs no wallet and no node.
+The merchant connects an exchange account with an API key. At the checkout the payer picks an asset
+(for example USDT) and a network, and pays to a deposit address of one of the connected accounts.
+The plugin finds the payment among the deposits of that account and records it on the invoice. For
+these assets the server needs no wallet and no node.
 
-The plugin only reads. It never trades, transfers or withdraws. It does not convert what was
-received, it does not move funds from one account to another, and it does not pay refunds or
-payouts through an exchange. The funds stay in the exchange account they arrived in.
+Receiving is all the plugin does until a store switches more on. For receiving, the plugin uses
+the key to read the account, its deposit addresses and its deposits, and the funds stay in the
+exchange account they arrived in. Three more things are there for a store that wants them. Each is
+off by default, and each only works from the accounts the merchant allowed it for:
+
+- **Selling.** What the payments brought is sold for one asset, for example USDT, with a market
+  order on the exchange that received them.
+- **Sending to a main account.** What was received or sold leaves each account by withdrawal to
+  one exchange account the merchant chose, and only to an address the merchant confirmed.
+- **Payouts.** A payout or a refund of BTCPay Server in one of these assets is paid by a
+  withdrawal from an exchange account, when a person presses "Send" for it.
+
+[Settlement](#settlement) describes the first two, [Payouts](#payouts) the third.
 
 **The plugin is experimental.** Nothing in it has been run against a real exchange account yet.
-Read [Status and limits](#status-and-limits) before you use it, and test with small amounts.
+Selling, sending and payouts move money, and they are newer than the rest. Read
+[Status and limits](#status-and-limits) before you use it, and test with small amounts.
 
 Contents: [Supported exchanges](#supported-exchanges) ·
 [Requirements](#requirements) ·
@@ -26,6 +36,8 @@ Contents: [Supported exchanges](#supported-exchanges) ·
 [Setting up a store](#setting-up-a-store) ·
 [The two modes](#the-two-modes) ·
 [How a payment is found](#how-a-payment-is-found) ·
+[Settlement](#settlement) ·
+[Payouts](#payouts) ·
 [Rates](#rates) ·
 [Security](#security) ·
 [Status and limits](#status-and-limits) ·
@@ -64,9 +76,10 @@ The server has to be restarted after either way.
 ## Setting up a store
 
 After the installation the navigation of a store has an entry "ExchangePay", for the people who may
-change the store's settings. It leads to five pages: Overview, Accounts, Assets, Deposits and
-Settings. The Overview says what still keeps the store from being paid and links to the page that
-mends it.
+change the store's settings. It leads to six pages: Overview, Accounts, Assets, Deposits,
+Settlement and Settings. The Overview says what still keeps the store from being paid and links to
+the page that mends it. The three steps below are all a store needs to be paid; the Settlement page
+stays empty until [settlement](#settlement) is switched on.
 
 ### 1. Connect an exchange account
 
@@ -77,6 +90,10 @@ Open Accounts, press "Add account" and choose the exchange. The form asks for:
 - **API key** and **API secret**, and the **Passphrase** of the key at OKX, KuCoin and Bitget.
 - **Enabled**: a disabled account gets no new invoices. Payments for invoices it already has are
   still found.
+
+The form of a saved account has more: the account's role and what the account may do with what it
+received. [Settlement](#settlement) and [Payouts](#payouts) describe them. All of it is off for a
+new account.
 
 "Test key" asks the exchange what the key may do and saves nothing. It answers four questions with
 yes, no or "the exchange does not say": whether the key can read the account and its deposits,
@@ -91,11 +108,15 @@ dragging a row or with the arrows.
 
 #### What the key needs
 
-Give the key what the table names and nothing else. Leave trading and withdrawal switched off. The
-key test refuses a key that can withdraw and is not restricted to an IP address, and it warns about
-a key that can trade or withdraw. It can only do that where the exchange reports what a key may
-do, and not every exchange does. Restrict the key to your server's IP address wherever the
-exchange lets you.
+Give the key what the table names and nothing else. For an account that only receives, leave
+trading and withdrawal switched off. The key test refuses a key that can withdraw and is not
+restricted to an IP address, and it warns about a key that can trade or withdraw. It can only do
+that where the exchange reports what a key may do, and not every exchange does. Restrict the key to
+your server's IP address wherever the exchange lets you.
+
+An account that sells or withdraws needs a key that can do so.
+[What the key needs for selling and withdrawing](#what-the-key-needs-for-selling-and-withdrawing)
+has that table.
 
 | Exchange | What the key needs for receiving payments | Push |
 | --- | --- | --- |
@@ -115,7 +136,8 @@ The account form shows these hints for the exchange you chose. They were written
 exchanges' documentation, and an exchange may have changed a name since.
 
 Crypto.com is the one exchange where, by these hints, receiving needs a key that can withdraw. The
-plugin does not withdraw, but such a key could. Decide for yourself whether you accept that.
+plugin withdraws only from an account whose form says "This account may withdraw", but such a key
+could do more. Decide for yourself whether you accept that.
 
 ### 2. Accept assets and networks
 
@@ -257,6 +279,153 @@ on the Deposits page does that for one account, one asset and the last 24 hours,
 The page has four more lists: "Set aside", "With an invoice", "Waiting for their payment" and
 "Waiting for the exchange".
 
+## Settlement
+
+Settlement is what the plugin can do with payments after they arrived: sell them for one asset,
+send them to one exchange account of yours, or both. All of it is off until you switch it on.
+
+**Settlement is new and moves money.** It has been tested against simulated exchanges only. Start
+with small limits and look at the first runs.
+
+### What an account may do
+
+Nothing is sold or sent from an account until the account's own form allows it (Accounts, then the
+account).
+
+- **Role.** An account either "Receives payments" or is the "Main account". A main account
+  receives nothing from customers: settled funds are sent there. It is never given to an invoice,
+  it does not sell and it does not withdraw. Making an account the main account switches its
+  selling and withdrawing off.
+- **"This account may sell"**, in the section "Selling". What the account received is sold there
+  with a market order, within the limits of the store's settings. "Sell for" names the asset this
+  account sells for when that is not the store's choice. Coinbase can sell; Bitstamp cannot, and so
+  cannot KuCoin TR, Bybit EU, Gate TR and WhiteBIT's EU and TR sites.
+- **"This account may withdraw"**, in the section "Sending to the main account". What was settled
+  leaves the account by withdrawal, only to an address of the main account that you confirmed.
+  "Networks for transfers" lists up to six networks in your order of choice; a transfer uses the
+  first one both accounts have. With no choice it uses any network both accounts have, the lowest
+  fee first. Coinbase and Bitstamp accounts cannot withdraw through the plugin, and neither can
+  accounts on OKX Europe, KuCoin TR and WhiteBIT's EU and TR sites.
+
+Switching one of the two on asks the exchange again what the key may do. For selling, a key that
+cannot trade is refused, and so is a key that can withdraw without being restricted to your
+server's IP address. For withdrawing, a key that cannot withdraw or is not restricted to your
+server's IP address is refused. Nothing is saved then. A section that cannot be used says why in
+one line and shows no switch.
+
+#### What the key needs for selling and withdrawing
+
+The account form shows these hints in the two sections. Like the hints for receiving, they were
+written from the exchanges' documentation.
+
+| Exchange | Selling | Withdrawing |
+| --- | --- | --- |
+| Binance | "Enable Spot & Margin Trading" on the key. | "Enable Withdrawals", which Binance only allows on a key restricted to your server's IP address. |
+| OKX | The "Trade" permission. The coin is moved to the trading account, sold there and moved back. The account must be in Spot mode, or in Futures mode with borrowing switched off. | The "Withdraw" permission, and the destination on the account's verified address list: OKX sends API withdrawals nowhere else. Bind the key to your server's IP address. Not on OKX Europe. |
+| Bybit | Spot > Trade and Wallet > Account Transfer. The coin is moved to the Unified Trading Account, sold there and moved back. Keep the deposit wallet on Funding. Not on Bybit EU. | A read-write key with Wallet > Withdraw, and the destination saved in Bybit's withdrawal address book. |
+| Gate | Read-write "Spot", on a key in classic mode. A key in unified account mode sells nothing. | The "Withdraw" permission. Gate only sends to an address you have withdrawn to by hand at least 24 hours earlier. |
+| KuCoin | The "Spot" permission and the permission for transfers between your own accounts ("FlexTransfers"), on a key restricted to your server's IP address. A classic account; a unified trading account uses another API. | The withdrawal permission, which KuCoin only allows on a key restricted to your server's IP address. With the withdrawal address whitelist on, add the destination first. |
+| Kraken | "Create & Modify Orders", "Query Open Orders & Trades" and "Query Closed Orders & Trades". Enter the country the account is registered in: Kraken does not let accounts of the European Economic Area trade USDT and some other stablecoins. | "Withdraw Funds", and the destination saved in Kraken as a withdrawal address. Kraken only sends to saved addresses. |
+| Coinbase | "Trade", on a key of the default portfolio. Coinbase may ask for a second factor. | Not available. Leave "Transfer" switched off. |
+| Crypto.com Exchange | "Enable Trading", which Crypto.com only allows on a key restricted to your server's IP address. | "Enable Withdrawal", and the destination on the account's withdrawal whitelist. |
+| WhiteBIT | The endpoints the form lists for transfers, balances, market orders and their history. Not on whitebit.eu and whitebit.tr. | `/api/v4/main-account/balance` and `/api/v4/main-account/withdraw`, and two-factor authentication switched on for the WhiteBIT account. Not on whitebit.eu and whitebit.tr. |
+| Bitstamp | Not available. | Not available. |
+| Bitget | The spot Trade permission. | The Withdraw permission, which Bitget only accepts on a key bound to your server's IP address, and the destination saved in Bitget's withdrawal address book. |
+
+### The store's settings
+
+The Settings page has a section "Settlement" with a form of its own.
+
+| Setting | What it does | Default |
+| --- | --- | --- |
+| Settle automatically | The switch for all of it. Off: the plugin only receives payments. | Off |
+| Sell received assets for | Sells what was received for the asset chosen here, on the exchange that received it. Only accounts that may sell do it. | Off; USDT |
+| When | "As soon as a payment is credited", "Every ... minutes" (5 to 1440), or "Only when I press Settle now on the Settlement page". | As soon as a payment is credited |
+| Smallest sale | In the asset you sell for. Less than this waits until more has come in. 0: only the exchange's own minimum applies. | 0 |
+| Largest sale | More than this is sold in several sales. | 1000 |
+| Largest total in 24 hours | Over all accounts of the store. Once it is reached, sales wait. | 10000 |
+| Largest price gap | Percent, 0.1 to 20. A sale is not sent when the exchange's price is further than this from the expected price. | 2 |
+| Send to my main account | Sends what was settled to the main account chosen here, only from accounts that may withdraw. | Off |
+| Smallest transfer | Less than this waits until more has come in. 0: only the exchanges' own minimums apply. | 0 |
+| Largest fee share | Percent. A transfer waits while the withdrawal fee is more than this share of its amount. | 1 |
+| Ask me before each transfer | Each transfer waits on the Settlement page until you approve it. | Off |
+| Also send assets that could not be sold | Without it, only the asset you sell for is sent. | Off |
+
+Switching "Settle automatically" on asks "Start settling from now?". Only payments that are
+credited after your yes are settled. What an account held before that moment, and what you move
+into it yourself, is never touched: the plugin keeps a ledger of what the store's payments brought
+into each account, per asset, and sells and sends from that alone. The exchange's trading fee and
+withdrawal fee apply and are the store's.
+
+### The Settlement page
+
+- **"Settle now"** starts the work at once, whatever the setting "When" says. **"Pause"** stops new
+  sales and transfers for the store until "Resume".
+- **Needs you** lists what waits for a person: a transfer to approve or decline, an address to
+  confirm, a transfer that was sent and not seen at the main account, and a request whose result
+  the exchange did not tell. The plugin never sends a request a second time by itself. Where it
+  cannot learn what became of one, it stops and asks, and the run's page says what to look for at
+  the exchange.
+- **Pauses** lists what the plugin stopped by itself and why, for example an account whose balance
+  is lower than the ledger says or whose key was changed. A pause is lifted on this page.
+- **Pools** shows, per account and asset, what the ledger holds: available, reserved for a run,
+  and missing.
+- **Destinations** lists the main account's deposit addresses. The plugin reads an address from
+  the main account's own API and from nowhere else. Compare it with the address the exchange's
+  website shows, then press "Confirm the address". The first transfer to a confirmed address is a
+  small "Proof transfer" of the amount the page names. Ordinary transfers follow once it has been
+  seen among the main account's deposits. When the exchange shows another address later, nothing
+  more is sent to the old one.
+- **Runs** lists the sales and transfers that are open and the last 50 that ended. Each run has a
+  page with its steps, its figures and what was asked of the exchange.
+
+Only the people who may change the store's settings see these pages and decide there.
+
+## Payouts
+
+BTCPay Server pays pull payments and refunds as payouts. With the plugin, a payout in one of the
+store's assets can be paid from an exchange account, by a withdrawal to the recipient's address.
+
+**Payouts are new, and a withdrawal to somebody else cannot be called back.** They have been
+tested against simulated exchanges only. Start with small payouts, and send the first payout from
+each exchange to an address of your own, to compare what arrives with what was sent.
+
+**Which accounts can pay.** Today payouts are paid from accounts at OKX (not OKX Europe) and at
+WhiteBIT (not whitebit.eu and whitebit.tr). For the other exchanges it is not yet known how they
+take their withdrawal fee, and the plugin does not guess with a recipient's money. The account
+form's section "Paying payouts" has the switch "This account may pay payouts" where an account can
+pay, and one line that says why where it cannot. The switch needs "This account may withdraw" and
+a key that passes the check for withdrawing. At OKX the recipient's address has to be on the
+account's verified address list before OKX sends to it.
+
+**The payout method.** Once an account of the store may pay payouts, BTCPay Server offers the
+payout method `<ASSET>-EXCHANGEPAY`, for example `USDT-EXCHANGEPAY`, for the assets that account
+can withdraw, in pull payments and in the refund dialog. The recipient gives the destination as
+`network:address`, for example `tron:T...` or `TRC20:T...`, and adds `?memo=...` where the
+receiving side needs a memo or tag.
+
+**Paying.** A payout is paid only when a person who may manage the store's payouts selects it on
+BTCPay Server's payouts page and presses "Send". Nothing is paid automatically, and there is no
+payout processor for these methods. "Send" opens the plugin's page "Send from an exchange
+account", for up to 20 payouts at a time. For each payout it shows the amount, the address in
+full, and the accounts that can pay it with the fee and what leaves the account, the lowest fee
+first. Compare every address with the one you mean to pay, then confirm. The recipient receives
+exactly the payout's amount. The exchange's withdrawal fee is the store's and leaves the account
+with it.
+
+**Following a payout.** Each withdrawal has a page of its own, linked from the payout in BTCPay
+Server, and "Payout withdrawals" lists them all. The payout is in progress while the withdrawal is
+on its way, and completed, with the transaction id, when the exchange reports the withdrawal as
+done. When the exchange refuses the withdrawal, the payout is back among those awaiting payment,
+and the withdrawal's page has the exchange's sentence. When the exchange
+does not tell what became of a withdrawal, the plugin does not send it again and does not call it
+failed: the page asks a person to look at the exchange's withdrawal history and say what
+happened.
+
+A payout leaves the paying account in the payout's own asset. The plugin sells or buys nothing
+to pay one: an account that sold what it received for USDT can pay a refund in USDT, and not in the
+asset the customer paid with.
+
 ## Rates
 
 BTCPay Server prices an invoice with the store's rate rules, and it fixes the rate of each asset
@@ -289,9 +458,20 @@ the way a new invoice does.
 
 - API key, secret and passphrase are stored encrypted with the server's data protection keys. A
   saved key is never shown again. To replace it, type the new key completely.
-- Give a key read permissions only, as the table above says. A key that can only read cannot move
-  your money if it leaks.
-- Limit the key to your server's IP address where the exchange can do that.
+- Give a key what its account needs and nothing else. An account that only receives needs a key
+  that can read, as the first table says. A key that can only read cannot move your money if it
+  leaks.
+- A key that can trade or withdraw can do so for anybody who holds it. Use one only for an account
+  that sells or withdraws, and restrict it to your server's IP address. The plugin refuses a key
+  that can withdraw and is not restricted to an IP address, where the exchange reports that.
+- The plugin withdraws to two kinds of address only: a deposit address of the store's main account
+  that it read from that account's own API and that a person confirmed, and the destination of a
+  payout that a person sent. Where the exchange has a withdrawal whitelist or address book, keep it
+  switched on: it holds even when a key leaks.
+- Who may change the store's settings can switch selling and sending on and change their limits.
+  Who may manage the store's payouts can pay them from an exchange account. Give these rights in
+  BTCPay Server only to people you would let do that.
+- Limit every key to your server's IP address where the exchange can do that.
 - **The webhook address is a secret.** Its last part is a random token. The plugin writes the
   address into no log. But a reverse proxy in front of the server usually writes every address
   that is called into its access log, and so do the web framework's log lines at the Information
@@ -310,8 +490,24 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
   connect before you rely on it, and expect that an adapter can be wrong.
 - **Bitstamp is experimental in a further sense.** Bitstamp's own API reference could not be read
   when its adapter was written, so the adapter rests on other descriptions of that API.
-- **The plugin receives and nothing else.** There is no conversion, no transfer between accounts,
-  no withdrawal, and no refund or payout through an exchange.
+- **Selling, sending to a main account and payouts are new.** They have been tested against
+  simulated exchanges only, and a mistake there costs money. They are off by default. Switch them
+  on with small limits, look at the first runs, and send the first payout from each exchange to
+  an address of your own.
+- **Sales are market orders.** The price is the market's at that moment, within the "Largest price
+  gap" of the settings, and the exchange's trading fee applies. Nothing is bought back, no order
+  is cancelled, and amounts below the exchange's minimum stay where they are.
+- **A request is never sent twice.** When an exchange does not answer a sale or a withdrawal and
+  cannot be asked about it afterwards, the plugin stops and waits for a person.
+- **Payouts only from OKX and WhiteBIT accounts**, and not on OKX Europe, whitebit.eu and
+  whitebit.tr. There is no automatic payout processor, a withdrawal cannot be cancelled, and
+  recipients that need travel-rule details cannot be paid.
+- **No selling at Bitstamp, no withdrawing at Coinbase and Bitstamp**, and neither on some
+  regional sites (see [What an account may do](#what-an-account-may-do)).
+- **Binance accounts under a local travel rule cannot send funds on.** Binance's documentation
+  names a separate withdrawal request for accounts of some of its local entities, and the plugin
+  does not use it. Binance refuses a transfer to the main account from such an account, and the
+  run ends as failed.
 - **One invoice per account and asset** in the default mode. The number of invoices that can wait
   for an asset at the same time is the number of accounts that offer it. A payer who comes while
   all are held gets no address (see [The two modes](#the-two-modes)).

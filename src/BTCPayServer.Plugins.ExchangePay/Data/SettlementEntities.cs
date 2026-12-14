@@ -249,6 +249,11 @@ public class SettlementStepData
     public string? TxId { get; set; }
     /// <summary>The balance of the wallet the step takes from, read just before sending.</summary>
     public decimal? BalanceBefore { get; set; }
+    /// <summary>
+    /// For a sale: the best bid of the exchange's public ticker read just before it was sent (the second
+    /// check of the price guard). The third check compares the price the sale got with it.
+    /// </summary>
+    public decimal? PriceBeforeSend { get; set; }
     public DateTimeOffset? RequestedAt { get; set; }
     public DateTimeOffset? AnsweredAt { get; set; }
     /// <summary>Until when a request with an unknown outcome is looked up before a person is asked.</summary>
@@ -317,6 +322,8 @@ public class SettlementPauseData
 {
     /// <summary>The scope of a pause that stops one exchange account, in every store that connected it.</summary>
     public static string AccountScope(string accountKey) => $"account:{accountKey}";
+    /// <summary>The scope of a pause that stops one store.</summary>
+    public static string StoreScope(string storeId) => $"store:{storeId}";
 
     public string Id { get; set; } = null!;
     /// <summary>"store:{storeId}" or "account:{accountKey}".</summary>

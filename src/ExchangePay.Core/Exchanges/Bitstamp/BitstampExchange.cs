@@ -27,7 +27,7 @@ public static class BitstampExchange
         ],
         SettlementKeyHints =
         [
-            "Sweeping to a main account is not available for Bitstamp."
+            "Sending funds to a main account is not available for Bitstamp."
         ],
         Chains = BitstampChains.Map,
         CreateClient = (http, options, time) => new BitstampClient(http, options, time),

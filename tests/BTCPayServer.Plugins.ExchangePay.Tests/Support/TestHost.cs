@@ -1,6 +1,7 @@
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Hosting;
+using BTCPayServer.Plugins.ExchangePay.Payouts;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using ExchangePay.Core;
 using ExchangePay.Core.Reservations;
@@ -34,9 +35,10 @@ public sealed class TestHost : IAsyncDisposable
 
     private TestHost(TestDatabase database, FixedTime time, FakeExchangeClientFactory exchanges, FakePaymentRecorder payments,
         FakeInvoiceLookup invoices, FakePushClientFactory push, IDataProtectionProvider dataProtection, ExchangePayAssets assets,
-        CapturedLogs logs, FakeStores stores, FakeStoreRates rates, Action<IServiceCollection>? configure)
+        CapturedLogs logs, FakeStores stores, FakeStoreRates rates, FakePayoutGateway payouts, Action<IServiceCollection>? configure)
     {
         _configure = configure;
+        Payouts = payouts;
         Stores = stores;
         Rates = rates;
         Database = database;
@@ -60,6 +62,7 @@ public sealed class TestHost : IAsyncDisposable
         services.AddSingleton<IInvoiceLookup>(invoices);
         services.AddSingleton<IStoreGateway>(stores);
         services.AddSingleton<IStoreRates>(rates);
+        services.AddSingleton<IPayoutGateway>(payouts);
         ExchangePayPlugin.AddServices(services, assets);
         configure?.Invoke(services);
         Services = services.BuildServiceProvider(new ServiceProviderOptions { ValidateOnBuild = true, ValidateScopes = true });
@@ -73,7 +76,7 @@ public sealed class TestHost : IAsyncDisposable
         await database.ResetAsync();
         return new TestHost(database, new FixedTime(Start), new FakeExchangeClientFactory(), new FakePaymentRecorder(),
             new FakeInvoiceLookup(), new FakePushClientFactory(), new EphemeralDataProtectionProvider(),
-            ExchangePayAssets.FromConfiguration(extraAssets), new CapturedLogs(), new FakeStores(), new FakeStoreRates(), configure);
+            ExchangePayAssets.FromConfiguration(extraAssets), new CapturedLogs(), new FakeStores(), new FakeStoreRates(), new FakePayoutGateway(), configure);
     }
 
     /// <summary>
@@ -82,7 +85,7 @@ public sealed class TestHost : IAsyncDisposable
     /// </summary>
     public TestHost Fork()
     {
-        var fork = new TestHost(Database, Time, Exchanges, Payments, Invoices, Push, _dataProtection, Assets, Logs, Stores, Rates, _configure);
+        var fork = new TestHost(Database, Time, Exchanges, Payments, Invoices, Push, _dataProtection, Assets, Logs, Stores, Rates, Payouts, _configure);
         _forks.Add(fork);
         return fork;
     }
@@ -98,6 +101,8 @@ public sealed class TestHost : IAsyncDisposable
     /// <summary>BTCPay Server's rates as the plugin's pages see them. Every asset has a rate unless a test says otherwise.</summary>
     public FakeStoreRates Rates { get; }
     public FakePushClientFactory Push { get; }
+    /// <summary>BTCPay Server's payouts as the plugin sees and marks them.</summary>
+    public FakePayoutGateway Payouts { get; }
     public ExchangePayAssets Assets { get; }
     /// <summary>Everything the services of this host and its forks wrote to the log.</summary>
     public CapturedLogs Logs { get; }

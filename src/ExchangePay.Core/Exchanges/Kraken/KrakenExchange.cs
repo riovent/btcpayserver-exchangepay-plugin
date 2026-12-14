@@ -33,9 +33,14 @@ public static class KrakenExchange
         ],
         SettlementKeyHints =
         [
-            "Sweeping to a main account needs \"Withdraw Funds\", and the main account's address must be saved in Kraken as a withdrawal address first. Kraken only sends to saved addresses.",
-            "Converting received funds on Kraken before they are sent on needs \"Create & Modify Orders\", \"Query Open Orders & Trades\" and \"Query Closed Orders & Trades\" as well.",
-            "Enter the country the Kraken account is registered in. Kraken does not let accounts of the European Economic Area trade USDT and some other stablecoins, so without a country nothing is converted to or from them; USDC is not affected."
+            "Sending funds to a main account needs \"Withdraw Funds\", and the main account's address must be saved in Kraken as a withdrawal address first. Kraken only sends to saved addresses.",
+            "Selling received funds on Kraken before they are sent on needs \"Create & Modify Orders\", \"Query Open Orders & Trades\" and \"Query Closed Orders & Trades\" as well.",
+            "Enter the country the Kraken account is registered in. Kraken does not let accounts of the European Economic Area trade USDT and some other stablecoins, so without a country nothing is sold for them and they are not sold; USDC is not affected."
+        ],
+        SellingKeyHints =
+        [
+            "Selling needs \"Create & Modify Orders\", \"Query Open Orders & Trades\" and \"Query Closed Orders & Trades\" as well.",
+            "Enter the country the Kraken account is registered in. Kraken does not let accounts of the European Economic Area trade USDT and some other stablecoins, so without a country nothing is sold for or from them; USDC is not affected."
         ],
         // Deposit methods come one asset per call: the catalogue covers the assets it is asked about.
         CatalogueAssets = KrakenClient.DefaultCatalogueAssets,

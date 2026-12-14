@@ -36,9 +36,13 @@ public static class OkxExchange
         ],
         SettlementKeyHints =
         [
-            "Sweeping to a main account needs the \"Withdraw\" permission, and OKX only sends API withdrawals to addresses on the account's verified address list. OKX Europe does not allow sweeping by API.",
-            "Converting to a settlement asset before sweeping also needs the \"Trade\" permission: the coin is moved to the trading account, sold there and moved back. The account must be in Spot mode or Futures mode with borrowing switched off; in the two margin modes nothing is converted.",
+            "Sending funds to a main account and paying payouts need the \"Withdraw\" permission, and OKX only sends API withdrawals to addresses on the account's verified address list: add the main account's address, and the address of everyone you pay, to that list first. OKX Europe does not allow withdrawals by API.",
+            "Selling received funds before they are sent on also needs the \"Trade\" permission: the coin is moved to the trading account, sold there and moved back. The account must be in Spot mode or Futures mode with borrowing switched off; in the two margin modes nothing is sold.",
             "Bind a key that can withdraw to your server's IP address; OKX disables such a key after 14 days without use when no IP address is bound."
+        ],
+        SellingKeyHints =
+        [
+            "Selling needs the \"Trade\" permission: the coin is moved to the trading account, sold there and moved back. The account must be in Spot mode or Futures mode with borrowing switched off; in the two margin modes nothing is sold."
         ],
         Chains = OkxChains.Map,
         CreateClient = (http, options, time) => new OkxClient(http, options, time),
