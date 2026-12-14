@@ -35,6 +35,9 @@ public sealed class SettlementSettingsTests(TestDatabase database) : IClassFixtu
         Assert.Equal(0m, settings.ForwardMinAmount);
         Assert.Equal(1m, settings.ForwardMaxFeePercent);
         Assert.Equal(ForwardApproval.Automatic, settings.ForwardApproval);
+        // The main account's addresses are used as they were read unless the store asks to confirm them.
+        Assert.Equal(AddressConfirmation.Automatic, settings.ForwardAddressConfirmation);
+        Assert.False(settings.ConfirmsAddresses);
         Assert.Empty(settings.Validate());
     }
 
@@ -59,7 +62,8 @@ public sealed class SettlementSettingsTests(TestDatabase database) : IClassFixtu
                 Enabled = true, Convert = true, TargetAsset = "USDC", Forward = true, MainAccountId = "main-1",
                 Trigger = SettlementTrigger.Interval, IntervalMinutes = 30, MinSaleValue = 5m, MaxSaleValue = 250.5m,
                 MaxSaleValuePerDay = 2000m, MaxPriceGapPercent = 0.5m, ForwardMinAmount = 50m, ForwardMaxFeePercent = 0.25m,
-                ForwardApproval = ForwardApproval.Manual, ForwardUnconverted = true, LedgerStartAt = start
+                ForwardApproval = ForwardApproval.Manual, ForwardAddressConfirmation = AddressConfirmation.Manual,
+                ForwardUnconverted = true, LedgerStartAt = start
             }
         };
         var json = JObject.Parse(settings.ToJson());
@@ -79,6 +83,10 @@ public sealed class SettlementSettingsTests(TestDatabase database) : IClassFixtu
         Assert.Equal(50m, read.ForwardMinAmount);
         Assert.Equal(0.25m, read.ForwardMaxFeePercent);
         Assert.Equal(ForwardApproval.Manual, read.ForwardApproval);
+        Assert.Equal(AddressConfirmation.Manual, read.ForwardAddressConfirmation);
+        Assert.True(read.ConfirmsAddresses);
+        Assert.Equal("Manual", json["Settlement"]!.Value<string>("ForwardAddressConfirmation"));
+        Assert.Null(json["Settlement"]!["ConfirmsAddresses"]);
         Assert.Equal(start, read.LedgerStartAt);
         Assert.Equal("kept", JObject.Parse(ExchangePayStoreSettings.Parse(json.ToString()).ToJson())["Settlement"]!.Value<string>("FromANewerVersion"));
         Assert.Equal("Interval", json["Settlement"]!.Value<string>("Trigger"));
@@ -99,7 +107,8 @@ public sealed class SettlementSettingsTests(TestDatabase database) : IClassFixtu
         { "main account to send to", s => s.Forward = true },
         { "asset to sell for", s => s.TargetAsset = " " },
         { "Unknown way of starting", s => s.Trigger = (SettlementTrigger)9 },
-        { "Unknown way of approving", s => s.ForwardApproval = (ForwardApproval)9 }
+        { "Unknown way of approving", s => s.ForwardApproval = (ForwardApproval)9 },
+        { "Unknown way of confirming", s => s.ForwardAddressConfirmation = (AddressConfirmation)9 }
     };
 
     [Theory]
@@ -136,13 +145,15 @@ public sealed class SettlementSettingsTests(TestDatabase database) : IClassFixtu
         {
             Enabled = true, Forward = true, MainAccountId = " ", Trigger = (SettlementTrigger)7, IntervalMinutes = 1,
             MinSaleValue = -3m, MaxSaleValue = 5000m, MaxSaleValuePerDay = 100m, MaxPriceGapPercent = 90m,
-            ForwardMinAmount = -1m, ForwardMaxFeePercent = -2m, ForwardApproval = (ForwardApproval)7, TargetAsset = " usdc "
+            ForwardMinAmount = -1m, ForwardMaxFeePercent = -2m, ForwardApproval = (ForwardApproval)7,
+            ForwardAddressConfirmation = (AddressConfirmation)7, TargetAsset = " usdc "
         }.Normalize();
 
         Assert.False(odd.Forward);
         Assert.Null(odd.MainAccountId);
         Assert.Equal(SettlementTrigger.Manual, odd.Trigger);
         Assert.Equal(ForwardApproval.Manual, odd.ForwardApproval);
+        Assert.Equal(AddressConfirmation.Manual, odd.ForwardAddressConfirmation);
         Assert.Equal(5, odd.IntervalMinutes);
         Assert.Equal(0m, odd.MinSaleValue);
         Assert.Equal(100m, odd.MaxSaleValue);
@@ -152,6 +163,19 @@ public sealed class SettlementSettingsTests(TestDatabase database) : IClassFixtu
         Assert.Equal(0m, odd.ForwardMaxFeePercent);
         Assert.Equal("USDC", odd.TargetAsset);
         Assert.Empty(odd.Validate());
+    }
+
+    [Fact]
+    public void Settings_stored_before_the_choice_existed_use_the_main_accounts_addresses_as_read()
+    {
+        var read = ExchangePayStoreSettings.Parse("""
+            {"Settlement":{"Enabled":true,"Forward":true,"MainAccountId":"main-1","ForwardApproval":"Automatic"}}
+            """).Settlement;
+
+        Assert.True(read.Enabled && read.Forward);
+        Assert.Equal(AddressConfirmation.Automatic, read.ForwardAddressConfirmation);
+        Assert.False(read.ConfirmsAddresses);
+        Assert.Empty(read.Validate());
     }
 
     [Fact]

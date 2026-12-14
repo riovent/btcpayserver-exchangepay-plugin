@@ -518,6 +518,7 @@ public sealed class SettlementDecisions(
     /// <summary>
     /// ReplaceDestination: a suspended address, or one a transfer to which is overdue, gives way to a new
     /// <c>Read</c> row from a fresh read of the main account; the old row stays as a record.
+    /// Where a person confirms addresses the new row waits for that; elsewhere it is used at once.
     /// </summary>
     public async Task<DecisionOutcome> ReplaceDestinationAsync(string storeId, string userId, string destinationId, string? note = null,
         CancellationToken cancellationToken = default)
@@ -565,6 +566,9 @@ public sealed class SettlementDecisions(
                 newDestinationId = fresh.Id, oldAddress = old.Address, oldMemo = old.Memo, newAddress = fresh.Address, newMemo = fresh.Memo,
                 suspendedReason = old.SuspendedReason
             });
+            // Where no person confirms addresses the new one is used at once, so the pools are planned again.
+            if (!(await SettlementSql.SettingsAsync(db, storeId, share: false, cancellationToken)).ConfirmsAddresses)
+                await PlanAgainAsync(db, storeId, null, now, cancellationToken);
             return null;
         }, cancellationToken);
         if (outcome.Written)

@@ -25,6 +25,8 @@ public sealed class SettlementPageViewModel
     public string? LiftCheck { get; init; }
     /// <summary>Settled funds are sent to the main account.</summary>
     public bool Forward { get; init; }
+    /// <summary>Whether a person confirms each address of the main account before it is used.</summary>
+    public bool ConfirmsAddresses { get; init; }
     /// <summary>The label of the main account the settings name; null when none is named or it is gone.</summary>
     public string? MainAccountLabel { get; init; }
     /// <summary>The main accounts' addresses transfers go to, one per asset and network.</summary>

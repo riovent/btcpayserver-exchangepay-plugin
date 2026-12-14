@@ -181,12 +181,20 @@ public sealed class SettlementOverview(
         };
     }
 
-    /// <summary>The sentence of a main account's address, from its state.</summary>
-    public static string DestinationSentence(SettlementDestinationData destination, string mainExchangeName, Func<string?, string> userName) =>
+    /// <summary>
+    /// The sentence of a main account's address, from its state and from whether a person confirms
+    /// addresses on this store.
+    /// </summary>
+    public static string DestinationSentence(SettlementDestinationData destination, string mainExchangeName, Func<string?, string> userName,
+        bool confirms = true) =>
         SettlementForwarding.StateOf(destination) switch
         {
-            DestinationState.Read => $"Read from {mainExchangeName}. Compare it with the address the exchange's website shows, then confirm.",
-            DestinationState.Confirmed => $"Confirmed by {userName(destination.ConfirmedBy)}. The first transfer is a small one that proves it.",
+            DestinationState.Read => confirms
+                ? $"Read from {mainExchangeName}. Compare it with the address the exchange's website shows, then confirm."
+                : $"Read from {mainExchangeName} with the main account's own key. Transfers are sent here.",
+            DestinationState.Confirmed => confirms
+                ? $"Confirmed by {userName(destination.ConfirmedBy)}. The first transfer is a small one that proves it."
+                : $"Confirmed by {userName(destination.ConfirmedBy)}. Transfers are sent here.",
             DestinationState.Proven => destination.ProvenAt is { } proven
                 ? $"Proven by a transfer on {Day(proven)}."
                 : "Proven by a transfer.",
@@ -342,7 +350,7 @@ public sealed class SettlementOverview(
             var state = SettlementForwarding.StateOf(d);
             arrivals.TryGetValue(d.Id, out var arrival);
             decimal? proof = null;
-            if (state == DestinationState.Read)
+            if (state == DestinationState.Read && settings.ConfirmsAddresses)
             {
                 bool Same(AssetNetwork n) => string.Equals(n.Asset, d.Asset, StringComparison.OrdinalIgnoreCase) && n.NetworkId == d.NetworkId;
                 var main = byId.TryGetValue(d.MainAccountId, out var m) ? AccountService.ParseCatalogue(m.Catalogue).FirstOrDefault(Same) : null;
@@ -357,9 +365,9 @@ public sealed class SettlementOverview(
                 Address = d.Address,
                 Memo = d.Memo,
                 State = state,
-                Sentence = DestinationSentence(d, MainExchange(d.MainAccountId), UserName),
+                Sentence = DestinationSentence(d, MainExchange(d.MainAccountId), UserName, settings.ConfirmsAddresses),
                 LastArrivalAt = arrival.Last,
-                CanConfirm = state == DestinationState.Read,
+                CanConfirm = state == DestinationState.Read && settings.ConfirmsAddresses,
                 ProofAmount = proof,
                 CanReplace = state == DestinationState.Suspended || arrival.Overdue
             };
@@ -445,6 +453,7 @@ public sealed class SettlementOverview(
             History = endedRows,
             Payouts = payouts.Any ? payouts : null,
             Forward = settings.Forward,
+            ConfirmsAddresses = settings.ConfirmsAddresses,
             MainAccountLabel = settings.MainAccountId is { } mainId && byId.TryGetValue(mainId, out var mainAccount) ? mainAccount.Label : null,
             Destinations = destinationRows
         };

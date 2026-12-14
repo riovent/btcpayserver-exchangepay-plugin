@@ -304,7 +304,14 @@
                 <p class="text-secondary" id="ForwardOn">
                     @if (Model.MainAccountLabel is { } mainLabel)
                     {
-                        @StringLocalizer["Settled funds are sent to the main account {0}, only to addresses confirmed here.", mainLabel]
+                        @if (Model.ConfirmsAddresses)
+                        {
+                            @StringLocalizer["Settled funds are sent to the main account {0}, only to addresses confirmed here.", mainLabel]
+                        }
+                        else
+                        {
+                            @StringLocalizer["Settled funds are sent to the main account {0}, to the addresses read from it with its own key. An address is read when a transfer first uses its network.", mainLabel]
+                        }
                     }
                     else
                     {
@@ -360,7 +367,14 @@
                                     {
                                         <form method="post" asp-action="ReplaceDestination" asp-route-storeId="@Model.StoreId" asp-route-destinationId="@destination.Id" class="mt-2">
                                             <button type="submit" class="btn btn-sm btn-outline-secondary" id="Replace-@destination.Id" text-translate="true">Read the address again</button>
-                                            <div class="form-text" text-translate="true">The main account's address is read again and waits for you to confirm it. This one stays as a record.</div>
+                                            @if (Model.ConfirmsAddresses)
+                                            {
+                                                <div class="form-text" text-translate="true">The main account's address is read again and waits for you to confirm it. This one stays as a record.</div>
+                                            }
+                                            else
+                                            {
+                                                <div class="form-text" text-translate="true">The main account's address is read again and used from then on. This one stays as a record.</div>
+                                            }
                                         </form>
                                     }
                                 </td>

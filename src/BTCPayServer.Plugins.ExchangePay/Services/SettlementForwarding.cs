@@ -20,8 +20,10 @@ public sealed record ForwardPlan(string? RunId, string? Note, PlanWait? Wait);
 /// <summary>
 /// Transfers to the main account: which pools are sent, over which network, to which
 /// destination and how much, and every check that must hold before a withdrawal leaves. A destination is
-/// an address of the main account. Nothing is ever sent to one that a person has not confirmed, and only
-/// its proof amount is sent until that proof arrived.
+/// an address of the main account, read from that account with its own key and never typed by anyone.
+/// By default it is used as it was read. Where the store's settings ask for it
+/// (<see cref="SettlementSettings.ConfirmsAddresses"/>), nothing is sent to one that a person has not
+/// confirmed, and only its proof amount is sent until that proof arrived.
 /// </summary>
 public sealed class SettlementForwarding(
     IDbContextFactory<ExchangePayDbContext> dbFactory,
@@ -43,12 +45,15 @@ public sealed class SettlementForwarding(
     public const string NoRouteText = "No network with a known withdrawal fee takes {0} from this account to the main account.";
     public const string WaitsForConfirmText = "The address on {0} (fee {1}) waits for you to confirm it.";
     public const string NewAddressText = "The main account's address of {0} on {1} was read and waits for you to confirm it.";
+    public const string WaitsForArrivalText = "The next transfer over {0} waits until the last one was seen at the main account.";
+    public const string DestinationWaitsText = "The address of this transfer waits for a person to confirm it.";
     public const string SuspendedText = "The address on {0} is suspended: {1}";
     public const string BusyText = "A transfer over {0} is still on its way.";
     public const string BelowProofText = "The pool holds less than the proof amount ({0} {1}) and its fee on {2}.";
     public const string ProofTooSmallText = "The proof amount {0} {1} is below the exchange's minimum on {2}.";
     public const string AddressReadFailedText = "The main account's address could not be read: {0}";
     public const string AddressChangedText = "The exchange now gives another address.";
+    public const string AddressReplacedText = "The exchange now gives another address on {0}. It was read again and is used from now on.";
     public const string ReceiverAddressText = "This address belongs to an account that receives payments.";
     public const string DestinationGoneText = "The address of this transfer was replaced or suspended.";
     public const string DestinationChangedText = "The address of this transfer is not the one the step was made for.";
@@ -144,6 +149,27 @@ public sealed class SettlementForwarding(
         : DestinationState.Proven;
 
     /// <summary>
+    /// Whether a destination may take a transfer. One that is suspended or replaced takes none. Where a
+    /// person confirms addresses, an address that was only read takes none either, a confirmed one takes
+    /// only its proof, and ordinary transfers follow once the proof arrived. Where no person does, an
+    /// address takes ordinary transfers as soon as it was read.
+    /// </summary>
+    internal static bool MayTake(SettlementDestinationData destination, bool isProof, SettlementSettings settings) =>
+        StateOf(destination) switch
+        {
+            DestinationState.Proven => true,
+            DestinationState.Confirmed => isProof || !settings.ConfirmsAddresses,
+            DestinationState.Read => !settings.ConfirmsAddresses,
+            _ => false
+        };
+
+    /// <summary>Why a destination does not take a run's transfer, or null when it does.</summary>
+    private static string? WhyNotTaking(SettlementDestinationData destination, SettlementRunData run, SettlementSettings settings) =>
+        MayTake(destination, run.IsProof, settings) ? null
+        : StateOf(destination) == DestinationState.Read ? DestinationWaitsText
+        : DestinationGoneText;
+
+    /// <summary>
     /// The proof amount a confirmation offers: the larger of the sending accounts' withdrawal
     /// minimum and the main account's deposit minimum plus the fee, rounded up to the coarsest precision.
     /// Null when no minimum is known: the person then gives the amount.
@@ -217,10 +243,14 @@ public sealed class SettlementForwarding(
 
     /// <summary>
     /// Checks a destination before a transfer is planned or sent: its address read
-    /// within the hour (read again otherwise; a changed address or memo suspends it), and not one that a
-    /// receiving account was given (which suspends it too). A read that fails suspends nothing.
+    /// within the hour (read again otherwise), and not one that a receiving account was given (which
+    /// suspends it). A changed address or memo suspends it where a person confirms addresses
+    /// (<paramref name="confirms"/>); elsewhere the row gives way to a new one with the address the exchange
+    /// gives now, and the transfer at hand is not sent: it is planned again for the new address. A read
+    /// that fails suspends nothing.
     /// </summary>
-    internal async Task<DestinationCheck> CheckDestinationAsync(SettlementDestinationData destination, AccountData main, CancellationToken cancellationToken)
+    internal async Task<DestinationCheck> CheckDestinationAsync(SettlementDestinationData destination, AccountData main, bool confirms,
+        CancellationToken cancellationToken)
     {
         await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
         {
@@ -242,7 +272,12 @@ public sealed class SettlementForwarding(
             return new DestinationCheck(string.Format(CultureInfo.InvariantCulture, AddressReadFailedText, ErrorText.Describe(e)), true);
         }
         if (!SameAddress(read.Address, read.Memo, destination.Address, destination.Memo))
-            return new DestinationCheck(await SuspendAsync(destination, AddressChangedText, cancellationToken), false);
+        {
+            if (confirms)
+                return new DestinationCheck(await SuspendAsync(destination, AddressChangedText, cancellationToken), false);
+            await ReplaceAsync(destination, read, cancellationToken);
+            return new DestinationCheck(string.Format(CultureInfo.InvariantCulture, AddressReplacedText, destination.NetworkId), true);
+        }
         await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
         {
             var now = await db.NowAsync(cancellationToken);
@@ -256,6 +291,52 @@ public sealed class SettlementForwarding(
     internal static bool SameAddress(string address, string? memo, string otherAddress, string? otherMemo) =>
         string.Equals(address.Trim(), otherAddress.Trim(), StringComparison.Ordinal) &&
         string.Equals((memo ?? "").Trim(), (otherMemo ?? "").Trim(), StringComparison.Ordinal);
+
+    /// <summary>
+    /// A destination whose address the exchange no longer gives makes way for a row with the address it
+    /// gives now. The old row stays as a record, and whatever was planned for it is not sent.
+    /// </summary>
+    private async Task ReplaceAsync(SettlementDestinationData destination, DepositAddress read, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await SettlementSql.TransactAsync(dbFactory, async db =>
+            {
+                var locked = (await db.SettlementDestinations.FromSqlRaw(LockDestination, destination.Id).ToListAsync(cancellationToken)).SingleOrDefault();
+                if (locked is null || locked.ReplacedAt is not null || locked.SuspendedAt is not null)
+                {
+                    destination.ReplacedAt ??= locked?.ReplacedAt;
+                    destination.SuspendedAt ??= locked?.SuspendedAt;
+                    return 0;
+                }
+                var now = await db.NowAsync(cancellationToken);
+                locked.ReplacedAt = now;
+                await db.SaveChangesAsync(cancellationToken);
+                db.SettlementDestinations.Add(new SettlementDestinationData
+                {
+                    Id = AccountService.NewId(),
+                    StoreId = locked.StoreId,
+                    MainAccountId = locked.MainAccountId,
+                    MainAccountKey = locked.MainAccountKey,
+                    Asset = locked.Asset,
+                    NetworkId = locked.NetworkId,
+                    Chain = locked.Chain,
+                    Address = read.Address,
+                    Memo = string.IsNullOrWhiteSpace(read.Memo) ? null : read.Memo,
+                    ReadAt = now
+                });
+                await db.SaveChangesAsync(cancellationToken);
+                destination.ReplacedAt = now;
+                logger.LogWarning("Destination {DestinationId} ({Asset} on {Network} of main account {MainAccountId}): the exchange now gives another address; it was read again and replaces this one",
+                    locked.Id, locked.Asset, locked.NetworkId, locked.MainAccountId);
+                return 1;
+            }, cancellationToken);
+        }
+        catch (DbUpdateException e) when (e.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+        {
+            // Another pass replaced it at the same moment; its row stands.
+        }
+    }
 
     /// <summary>Suspends a destination with the sentence its page prints. Returns that sentence.</summary>
     private async Task<string> SuspendAsync(SettlementDestinationData destination, string reason, CancellationToken cancellationToken)
@@ -274,8 +355,12 @@ public sealed class SettlementForwarding(
         return string.Format(CultureInfo.InvariantCulture, SuspendedText, destination.NetworkId, reason);
     }
 
-    /// <summary>Reads the main account's address of a network for the first time and stores it as <c>Read</c>.</summary>
-    private async Task<SettlementDestinationData?> AddDestinationAsync(AccountData main, string asset, SweepRoute route, CancellationToken cancellationToken)
+    /// <summary>
+    /// Reads the main account's address of a network for the first time and stores it as <c>Read</c>.
+    /// Null when another pool of the store stored it at the same moment.
+    /// </summary>
+    private async Task<SettlementDestinationData?> AddDestinationAsync(AccountData main, string asset, SweepRoute route, bool confirms,
+        CancellationToken cancellationToken)
     {
         var read = await ReadAddressAsync(main, asset, route.Destination.Chain, cancellationToken);
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
@@ -297,8 +382,8 @@ public sealed class SettlementForwarding(
         try
         {
             await db.SaveChangesAsync(cancellationToken);
-            logger.LogInformation("Store {StoreId}: the main account's address of {Asset} on {Network} was read and waits for a person to confirm it",
-                main.StoreId, asset, route.Destination.NetworkId);
+            logger.LogInformation("Store {StoreId}: the main account's address of {Asset} on {Network} was read{Waits}",
+                main.StoreId, asset, route.Destination.NetworkId, confirms ? " and waits for a person to confirm it" : "");
             return destination;
         }
         catch (DbUpdateException e) when (e.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
@@ -352,6 +437,19 @@ public sealed class SettlementForwarding(
                 return new ForwardPlan(null, $"{SettlementPlanner.KeptText} {why}", PlanWait.Stops);
             main = found;
         }
+        // The cheapest network is judged by the fees the exchange reports now. A read that fails leaves the
+        // stored ones to plan with: a withdrawal is never sent for more than the fee it was planned with.
+        if (account.CatalogueAt is not { } readAt || DateTimeOffset.UtcNow - readAt > CatalogueServes)
+        {
+            if (await accounts.RefreshCatalogueInBackgroundAsync(account.Id, cancellationToken) is { } failed)
+                logger.LogInformation("Pool {PoolId}: the account's networks could not be read again before planning ({Failure}); the stored ones are used",
+                    pool.Id, failed);
+            else
+            {
+                await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+                account = await db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == account.Id, cancellationToken) ?? account;
+            }
+        }
         var routes = AllowedRoutes(account, SweepPlanner.Routes(pool.Asset, AccountService.ParseCatalogue(account.Catalogue),
             AccountService.ParseCatalogue(main.Catalogue), account.Exchange == main.Exchange));
         if (routes.Count == 0)
@@ -370,17 +468,19 @@ public sealed class SettlementForwarding(
         var notes = new List<string>();
         var wait = PlanWait.Stops;
         var mode = ExchangeRegistry.Find(account.Exchange)?.WithdrawFeeMode ?? WithdrawFeeMode.Unknown;
+        var confirms = settings.ConfirmsAddresses;
         Choice? choice = null;
         foreach (var route in routes)
         {
             var network = NetworkName(route.Source);
             var fee = SettlementPlanner.Plain(route.Fee);
             var destination = current.FirstOrDefault(d => d.NetworkId == route.Destination.NetworkId);
-            if (destination is null)
+            if (destination is null && confirms)
             {
+                // Every network's address is read at once, so that a person can confirm them in one visit.
                 try
                 {
-                    destination = await AddDestinationAsync(main, pool.Asset, route, cancellationToken);
+                    destination = await AddDestinationAsync(main, pool.Asset, route, confirms, cancellationToken);
                 }
                 catch (Exception e) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -392,30 +492,41 @@ public sealed class SettlementForwarding(
                 notes.Add(string.Format(CultureInfo.InvariantCulture, NewAddressText, pool.Asset, network));
                 continue;
             }
-            switch (StateOf(destination))
+            if (destination is not null)
             {
-                case DestinationState.Read:
-                    notes.Add(string.Format(CultureInfo.InvariantCulture, WaitsForConfirmText, network, fee));
-                    continue;
-                case DestinationState.Suspended:
-                    notes.Add(string.Format(CultureInfo.InvariantCulture, SuspendedText, network, destination.SuspendedReason));
-                    continue;
-                case DestinationState.Replaced:
-                    continue;
-            }
-            if (busy.Contains(destination.Id))
-            {
-                notes.Add(string.Format(CultureInfo.InvariantCulture, BusyText, network));
-                if (wait == PlanWait.Stops)
-                    wait = PlanWait.Passes;
-                continue;
+                switch (StateOf(destination))
+                {
+                    case DestinationState.Read when confirms:
+                        notes.Add(string.Format(CultureInfo.InvariantCulture, WaitsForConfirmText, network, fee));
+                        continue;
+                    case DestinationState.Suspended:
+                        notes.Add(string.Format(CultureInfo.InvariantCulture, SuspendedText, network, destination.SuspendedReason));
+                        continue;
+                    case DestinationState.Replaced:
+                        continue;
+                }
+                if (busy.Contains(destination.Id))
+                {
+                    if (wait == PlanWait.Stops)
+                        wait = PlanWait.Passes;
+                    if (confirms)
+                    {
+                        notes.Add(string.Format(CultureInfo.InvariantCulture, BusyText, network));
+                        continue;
+                    }
+                    // With no person and no proof in between, one transfer at a time is on its way to an
+                    // address: the next waits until the last was seen at the main account, and a dearer
+                    // network is not taken in its place.
+                    notes.Add(string.Format(CultureInfo.InvariantCulture, WaitsForArrivalText, network));
+                    break;
+                }
             }
 
             decimal amount;
-            var isProof = StateOf(destination) == DestinationState.Confirmed;
+            var isProof = confirms && destination is not null && StateOf(destination) == DestinationState.Confirmed;
             if (isProof)
             {
-                amount = destination.ProofAmount ?? 0m;
+                amount = destination!.ProofAmount ?? 0m;
                 var smallest = Math.Max(route.Source.WithdrawMin ?? 0m,
                     (route.Destination.MinDeposit ?? 0m) + (mode == WithdrawFeeMode.OnTop ? 0m : route.Fee));
                 if (amount <= 0m || amount < smallest || SweepPlanner.RoundDown(amount, route.Source.WithdrawPrecision ?? 8) != amount)
@@ -450,8 +561,41 @@ public sealed class SettlementForwarding(
                 amount = decision.Amount;
             }
 
+            if (destination is null)
+            {
+                // No person confirms addresses here, so only the address of the network that is about to
+                // be used is read.
+                try
+                {
+                    destination = await AddDestinationAsync(main, pool.Asset, route, confirms, cancellationToken) ??
+                                  await CurrentDestinationAsync(main, pool.Asset, route.Destination.NetworkId, cancellationToken);
+                }
+                catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+                {
+                    logger.LogWarning(e, "Pool {PoolId}: the main account's address of {Asset} on {Network} could not be read", pool.Id, pool.Asset, network);
+                    notes.Add(string.Format(CultureInfo.InvariantCulture, AddressReadFailedText, ErrorText.Describe(e)));
+                    wait = PlanWait.Passes;
+                    continue;
+                }
+                if (destination is null || !MayTake(destination, false, settings))
+                {
+                    if (wait == PlanWait.Stops)
+                        wait = PlanWait.Passes;
+                    continue;
+                }
+            }
+
             // Only a destination that is about to be used is read again: reads of the main account are few.
-            var check = await CheckDestinationAsync(destination, main, cancellationToken);
+            var check = await CheckDestinationAsync(destination, main, confirms, cancellationToken);
+            if (check.Refusal is { } replacedNote && destination.ReplacedAt is not null &&
+                await CurrentDestinationAsync(main, pool.Asset, route.Destination.NetworkId, cancellationToken) is { } fresh &&
+                MayTake(fresh, false, settings))
+            {
+                // The exchange gave another address and the row was replaced: the transfer takes the new one.
+                notes.Add(replacedNote);
+                destination = fresh;
+                check = await CheckDestinationAsync(destination, main, confirms, cancellationToken);
+            }
             if (check.Refusal is { } refused)
             {
                 notes.Add(refused);
@@ -465,6 +609,15 @@ public sealed class SettlementForwarding(
         if (choice is null)
             return new ForwardPlan(null, string.Join(" ", notes.Distinct()), wait);
         return await InsertAsync(pool, account, main, choice, mode, notes, cancellationToken);
+    }
+
+    /// <summary>The current row of the main account's address of an asset on a network, or null.</summary>
+    private async Task<SettlementDestinationData?> CurrentDestinationAsync(AccountData main, string asset, string networkId, CancellationToken cancellationToken)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        return await db.SettlementDestinations.AsNoTracking()
+            .FirstOrDefaultAsync(d => d.StoreId == main.StoreId && d.MainAccountId == main.Id && d.Asset == asset && d.NetworkId == networkId &&
+                                      d.ReplacedAt == null, cancellationToken);
     }
 
     private async Task<ForwardPlan> InsertAsync(SettlementPoolData pool, AccountData account, AccountData main, Choice choice, WithdrawFeeMode mode,
@@ -499,9 +652,12 @@ public sealed class SettlementForwarding(
                 if (current.Available < amount + fee)
                     return new ForwardPlan(null, null, null);
                 var destination = (await db.SettlementDestinations.FromSqlRaw(LockDestination, choice.Destination.Id).ToListAsync(cancellationToken)).Single();
-                var state = StateOf(destination);
-                if (state != (choice.IsProof ? DestinationState.Confirmed : DestinationState.Proven) ||
-                    (await BusyAsync(db, [destination.Id], cancellationToken)).Count > 0)
+                // The settings are the stored ones: a proof is only planned where a person confirms addresses,
+                // and an ordinary transfer only to an address that may take one under them.
+                var fits = choice.IsProof
+                    ? settings.ConfirmsAddresses && StateOf(destination) == DestinationState.Confirmed
+                    : MayTake(destination, false, settings);
+                if (!fits || (await BusyAsync(db, [destination.Id], cancellationToken)).Count > 0)
                     return new ForwardPlan(null, null, null);
 
                 if (await db.Database.ExecuteSqlRawAsync(SettlementSql.Reserve, [pool.Id, amount + fee], cancellationToken) != 1)
@@ -571,10 +727,7 @@ public sealed class SettlementForwarding(
         var destination = await db.SettlementDestinations.AsNoTracking().FirstOrDefaultAsync(d => d.Id == run.DestinationId, cancellationToken);
         if (destination is null || destination.MainAccountId != main.Id)
             return MainChangedText;
-        var state = StateOf(destination);
-        if (state is not (DestinationState.Confirmed or DestinationState.Proven) || (state == DestinationState.Confirmed && !run.IsProof))
-            return DestinationGoneText;
-        return null;
+        return WhyNotTaking(destination, run, settings);
     }
 
     /// <summary>The withdrawal step of a transfer, made from its destination and the sending account's network.</summary>
@@ -633,15 +786,16 @@ public sealed class SettlementForwarding(
                 return new SendCheckResult(notMain, null);
             if (destination is null || destination.MainAccountId != main.Id)
                 return new SendCheckResult(MainChangedText, null);
-            var state = StateOf(destination);
-            if (state is not (DestinationState.Confirmed or DestinationState.Proven) || (state == DestinationState.Confirmed && !run.IsProof))
-                return new SendCheckResult(DestinationGoneText, null);
+            if (WhyNotTaking(destination, run, settings) is { } notTaking)
+                return new SendCheckResult(notTaking, null);
             if (step.Address is null || !SameAddress(step.Address, step.Memo, destination.Address, destination.Memo) || step.NetworkId != destination.NetworkId)
                 return new SendCheckResult(DestinationChangedText, null);
-            var checkedDestination = await CheckDestinationAsync(destination, main, cancellationToken);
+            var checkedDestination = await CheckDestinationAsync(destination, main, settings.ConfirmsAddresses, cancellationToken);
             if (checkedDestination.Refusal is { } refused)
             {
-                if (checkedDestination.Passes)
+                // A read that failed is tried again; a destination that was just replaced ends this
+                // transfer, and the pool is planned again for the new address.
+                if (checkedDestination.Passes && destination.ReplacedAt is null)
                     throw new InvalidOperationException(refused);
                 return new SendCheckResult(refused, null);
             }
@@ -683,9 +837,8 @@ public sealed class SettlementForwarding(
         var destination = await db.SettlementDestinations.AsNoTracking().FirstOrDefaultAsync(d => d.Id == run.DestinationId, cancellationToken);
         if (destination is null || destination.MainAccountId != settings.MainAccountId)
             return MainChangedText;
-        var state = StateOf(destination);
-        if (state is not (DestinationState.Confirmed or DestinationState.Proven) || (state == DestinationState.Confirmed && !run.IsProof))
-            return DestinationGoneText;
+        if (WhyNotTaking(destination, run, settings) is { } notTaking)
+            return notTaking;
         var network = AccountService.ParseCatalogue(account.Catalogue)
             .FirstOrDefault(n => string.Equals(n.Asset, run.Asset, StringComparison.OrdinalIgnoreCase) && n.NetworkId == destination.NetworkId);
         var planned = run.ReservedAmount - run.Amount;
@@ -701,11 +854,11 @@ public sealed class SettlementForwarding(
 /// <summary>The states of a destination.</summary>
 public enum DestinationState
 {
-    /// <summary>Read from the main account; nothing is sent until a person confirms it.</summary>
+    /// <summary>Read from the main account. Where a person confirms addresses, nothing is sent until one did.</summary>
     Read,
-    /// <summary>Confirmed; only the proof amount is sent.</summary>
+    /// <summary>Confirmed by a person. Where a person confirms addresses, only the proof amount is sent.</summary>
     Confirmed,
-    /// <summary>The proof arrived; ordinary transfers are sent.</summary>
+    /// <summary>A transfer arrived; ordinary transfers are sent.</summary>
     Proven,
     /// <summary>Something did not fit; nothing is sent.</summary>
     Suspended,

@@ -56,12 +56,14 @@ What a report can rely on as the intended behaviour:
   switched on, within the limits of the store's settings. It buys nothing and cancels nothing.
 - **When the plugin withdraws.** Only from an account whose form says "This account may withdraw",
   and only to one of two kinds of address. The first is a deposit address of the store's main
-  account that the plugin read from that account's own API and that a signed-in user confirmed on
-  the Settlement page; the first transfer there is a small one, and larger ones follow only after
-  it was seen among the main account's deposits. The second is the destination of a payout of
-  BTCPay Server, from an account whose form also says "This account may pay payouts", and only
-  after a user who may manage the store's payouts pressed "Send" for that payout and confirmed the
-  figures the page showed. No payout is sent without a person.
+  account that the plugin read from that account's own API. No address can be typed. By default
+  it is used as it was read, one transfer at a time: the next one waits until the last was seen
+  among the main account's deposits. A store can ask that a signed-in user confirms each address
+  on the Settlement page first; the first transfer there is then a small one, and larger ones
+  follow only after it was seen among the main account's deposits. The second is the destination
+  of a payout of BTCPay Server, from an account whose form also says "This account may pay
+  payouts", and only after a user who may manage the store's payouts pressed "Send" for that
+  payout and confirmed the figures the page showed. No payout is sent without a person.
 - **Requests that move money.** A sale or a withdrawal is sent to the exchange at most once. When
   its result is not known, the plugin asks the exchange by the request's id and, where that cannot
   settle it, waits for a person. It never sends the request again by itself.

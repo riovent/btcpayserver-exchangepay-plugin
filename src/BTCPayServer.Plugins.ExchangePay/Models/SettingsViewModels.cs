@@ -125,6 +125,7 @@ public sealed class SettlementSettingsInput
     public string? ForwardMaxFeePercent { get; set; }
     /// <summary>"Ask me before each transfer".</summary>
     public bool ForwardApproval { get; set; }
+    public bool ConfirmAddresses { get; set; }
     public bool ForwardUnconverted { get; set; }
 
     public static SettlementSettingsInput From(SettlementSettings settings) => new()
@@ -144,6 +145,7 @@ public sealed class SettlementSettingsInput
         ForwardMinAmount = Plain(settings.ForwardMinAmount),
         ForwardMaxFeePercent = Plain(settings.ForwardMaxFeePercent),
         ForwardApproval = settings.ForwardApproval == global::BTCPayServer.Plugins.ExchangePay.Configuration.ForwardApproval.Manual,
+        ConfirmAddresses = settings.ConfirmsAddresses,
         ForwardUnconverted = settings.ForwardUnconverted
     };
 
@@ -179,6 +181,7 @@ public sealed class SettlementSettingsInput
             settings.ForwardApproval = ForwardApproval
                 ? global::BTCPayServer.Plugins.ExchangePay.Configuration.ForwardApproval.Manual
                 : global::BTCPayServer.Plugins.ExchangePay.Configuration.ForwardApproval.Automatic;
+            settings.ForwardAddressConfirmation = ConfirmAddresses ? AddressConfirmation.Manual : AddressConfirmation.Automatic;
             settings.ForwardUnconverted = ForwardUnconverted;
         }
         return errors;
@@ -194,6 +197,8 @@ public sealed class SettlementSettingsInput
             return nameof(ForwardMaxFeePercent);
         if (Has("approving transfers"))
             return nameof(ForwardApproval);
+        if (Has("confirming the main account's addresses"))
+            return nameof(ConfirmAddresses);
         if (Has("main account"))
             return nameof(MainAccountId);
         if (Has("interval"))

@@ -46,7 +46,7 @@ Supported exchanges: Binance, OKX, Bybit, Gate, KuCoin, Kraken, Coinbase, Crypto
 
 A store can connect several accounts, also several at the same exchange, and chooses which assets and networks it accepts. Payments are told apart in one of two ways. One invoice per account is the default: an invoice holds an account for its asset until the invoice ends, so partial payments and overpayments work. With many invoices per account, each invoice is asked for a slightly different amount, and the payer has to send the amount shown. Deposits that matched no invoice wait on a page of their own, where you can credit one to an invoice by hand.
 
-New in 2.1.0 and off by default: a store can sell what it received for one asset such as USDT with market orders, send it on to one main exchange account of its own, and pay BTCPay payouts and refunds by a withdrawal from an OKX or WhiteBIT account when a person presses Send. Each of these works only from accounts you allowed it for, with a key that may trade or withdraw, within limits you set. They were tested against simulated exchanges only: start with small amounts.
+New in 2.1.0 and off by default: a store can sell what it received for one asset such as USDT with market orders, send it on to one main exchange account of its own, and pay BTCPay payouts and refunds by a withdrawal from an OKX or WhiteBIT account when a person presses Send. Each of these works only from accounts you allowed it for, with a key that may trade or withdraw, within limits you set. Since 2.2.0 a transfer to the main account needs no step by hand: it takes the network with the lowest fee both accounts have, or the networks you chose on the account, and goes to the address read from the main account with its own key. They were tested against simulated exchanges only: start with small amounts.
 
 Rates come from BTCPay, and the exchanges' public tickers are used only for assets BTCPay has no rate for. The plugin follows your store's invoice expiry, payment tolerance and monitoring time. It learns about deposits by push where the exchange offers it, and it reads the deposit history at intervals in any case.
 
@@ -67,6 +67,12 @@ every draft release on GitHub; add what is new to the draft before publishing it
 
 ```
 New, off by default: sell received assets for one asset, send them to a main exchange account, and pay BTCPay payouts and refunds from an OKX or WhiteBIT account. Tested against simulated exchanges only.
+```
+
+For 2.2.0:
+
+```
+Transfers to the main account need no step by hand any more: the address read from the main account with its own key is used as it is, with no confirmation and no proof transfer, over the network with the lowest fee both accounts have or the networks chosen on the account. Stores that want to confirm each address first switch "Let me confirm each address first" on in the settings. Tested against simulated exchanges only.
 ```
 
 ## What the listing request asks for

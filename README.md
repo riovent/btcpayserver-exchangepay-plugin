@@ -20,7 +20,8 @@ off by default, and each only works from the accounts the merchant allowed it fo
 - **Selling.** What the payments brought is sold for one asset, for example USDT, with a market
   order on the exchange that received them.
 - **Sending to a main account.** What was received or sold leaves each account by withdrawal to
-  one exchange account the merchant chose, and only to an address the merchant confirmed.
+  one exchange account the merchant chose, and only to an address the plugin read from that
+  account with its own key.
 - **Payouts.** A payout or a refund of BTCPay Server in one of these assets is paid by a
   withdrawal from an exchange account, when a person presses "Send" for it.
 
@@ -301,10 +302,11 @@ account).
   account sells for when that is not the store's choice. Coinbase can sell; Bitstamp cannot, and so
   cannot KuCoin TR, Bybit EU, Gate TR and WhiteBIT's EU and TR sites.
 - **"This account may withdraw"**, in the section "Sending to the main account". What was settled
-  leaves the account by withdrawal, only to an address of the main account that you confirmed.
-  "Networks for transfers" lists up to six networks in your order of choice; a transfer uses the
-  first one both accounts have. With no choice it uses any network both accounts have, the lowest
-  fee first. Coinbase and Bitstamp accounts cannot withdraw through the plugin, and neither can
+  leaves the account by withdrawal, only to an address the plugin read from the main account with
+  that account's own key. "Networks for transfers" decides the network. With no choice a transfer
+  uses any network both accounts have, the lowest fee first, by the fees the exchange reports when
+  the transfer is planned. To keep to one network, or to your own order, list up to six networks; a
+  transfer then uses the first one both accounts have. Coinbase and Bitstamp accounts cannot withdraw through the plugin, and neither can
   accounts on OKX Europe, KuCoin TR and WhiteBIT's EU and TR sites.
 
 Switching one of the two on asks the exchange again what the key may do. For selling, a key that
@@ -349,6 +351,7 @@ The Settings page has a section "Settlement" with a form of its own.
 | Smallest transfer | Less than this waits until more has come in. 0: only the exchanges' own minimums apply. | 0 |
 | Largest fee share | Percent. A transfer waits while the withdrawal fee is more than this share of its amount. | 1 |
 | Ask me before each transfer | Each transfer waits on the Settlement page until you approve it. | Off |
+| Let me confirm each address first | Off: an address of the main account is used as the plugin read it with the main account's own key. On: nothing is sent to an address until you confirmed it on the Settlement page, and the first transfer to it is a small proof transfer. | Off |
 | Also send assets that could not be sold | Without it, only the asset you sell for is sent. | Off |
 
 Switching "Settle automatically" on asks "Start settling from now?". Only payments that are
@@ -362,8 +365,8 @@ withdrawal fee apply and are the store's.
 - **"Settle now"** starts the work at once, whatever the setting "When" says. **"Pause"** stops new
   sales and transfers for the store until "Resume".
 - **Needs you** lists what waits for a person: a transfer to approve or decline, an address to
-  confirm, a transfer that was sent and not seen at the main account, and a request whose result
-  the exchange did not tell. The plugin never sends a request a second time by itself. Where it
+  confirm where the store confirms addresses, a transfer that was sent and not seen at the main
+  account, and a request whose result the exchange did not tell. The plugin never sends a request a second time by itself. Where it
   cannot learn what became of one, it stops and asks, and the run's page says what to look for at
   the exchange.
 - **Pauses** lists what the plugin stopped by itself and why, for example an account whose balance
@@ -371,11 +374,17 @@ withdrawal fee apply and are the store's.
 - **Pools** shows, per account and asset, what the ledger holds: available, reserved for a run,
   and missing.
 - **Destinations** lists the main account's deposit addresses. The plugin reads an address from
-  the main account's own API and from nowhere else. Compare it with the address the exchange's
-  website shows, then press "Confirm the address". The first transfer to a confirmed address is a
-  small "Proof transfer" of the amount the page names. Ordinary transfers follow once it has been
-  seen among the main account's deposits. When the exchange shows another address later, nothing
-  more is sent to the old one.
+  the main account's own API and from nowhere else, and nobody can type one. It reads the address
+  of a network when a transfer first uses that network, and sends what the pool holds in one
+  transfer. While a transfer has not been seen among the main account's deposits, the next one to
+  that address waits; one that is not seen within a day is listed under "Needs you". When the
+  exchange gives another address later, the plugin reads it again and nothing more is sent to the
+  old one. An address that also belongs to an account that receives payments is never used.
+  With "Let me confirm each address first" switched on in the settings, every network's address
+  is read at once and waits: compare it with the address the exchange's website shows, then press
+  "Confirm the address". The first transfer to a confirmed address is a small "Proof transfer" of
+  the amount the page names, ordinary transfers follow once it has been seen among the main
+  account's deposits, and an address the exchange changed waits for you again.
 - **Runs** lists the sales and transfers that are open and the last 50 that ended. Each run has a
   page with its steps, its figures and what was asked of the exchange.
 
@@ -465,8 +474,11 @@ the way a new invoice does.
   that sells or withdraws, and restrict it to your server's IP address. The plugin refuses a key
   that can withdraw and is not restricted to an IP address, where the exchange reports that.
 - The plugin withdraws to two kinds of address only: a deposit address of the store's main account
-  that it read from that account's own API and that a person confirmed, and the destination of a
-  payout that a person sent. Where the exchange has a withdrawal whitelist or address book, keep it
+  that it read from that account's own API, and the destination of a payout that a person sent.
+  Nobody can type the first kind, so a transfer to the main account goes where the main account's
+  key points. Make sure that key is the key of the account you mean; to compare each address with
+  the exchange's website before anything is sent to it, switch on "Let me confirm each address
+  first". Where the exchange has a withdrawal whitelist or address book, keep it
   switched on: it holds even when a key leaks.
 - Who may change the store's settings can switch selling and sending on and change their limits.
   Who may manage the store's payouts can pay them from an exchange account. Give these rights in

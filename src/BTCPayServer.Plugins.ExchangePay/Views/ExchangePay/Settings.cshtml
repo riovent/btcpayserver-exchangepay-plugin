@@ -292,7 +292,7 @@
                     {
                         <div class="text-danger">@error</div>
                     }
-                    <div class="form-text" text-translate="true">What was settled leaves each account by withdrawal to the main account, only from accounts you allowed to withdraw under Accounts, and only to an address you confirmed on the Settlement page. The exchange's withdrawal fee applies.</div>
+                    <div class="form-text" text-translate="true">What was settled leaves each account by withdrawal to the main account, only from accounts you allowed to withdraw under Accounts, and only to an address the plugin read from the main account with that account's own key. Which network a transfer uses is chosen on each account under "Networks for transfers": the lowest fee first, or the networks you choose there. The exchange's withdrawal fee applies.</div>
                 </div>
                 <div class="form-group">
                     <label for="ForwardMinAmount" class="form-label" text-translate="true">Smallest transfer</label>
@@ -324,6 +324,19 @@
                         </span>
                     </label>
                     @foreach (var error in settlement.ErrorsOf("ForwardApproval"))
+                    {
+                        <div class="text-danger">@error</div>
+                    }
+                </div>
+                <div class="form-group">
+                    <label class="d-flex align-items-center mb-0">
+                        <input id="ConfirmAddresses" name="ConfirmAddresses" type="checkbox" value="true" class="btcpay-toggle me-3" checked="@sInput.ConfirmAddresses" />
+                        <span>
+                            <span text-translate="true">Let me confirm each address first</span>
+                            <span class="form-text d-block" text-translate="true">Off: the main account's address is read with the main account's own key and used as it is. On: nothing is sent to an address until you confirmed it on the Settlement page, and the first transfer to it is a small proof transfer.</span>
+                        </span>
+                    </label>
+                    @foreach (var error in settlement.ErrorsOf("ConfirmAddresses"))
                     {
                         <div class="text-danger">@error</div>
                     }

@@ -268,15 +268,45 @@ public sealed class ForwardingPagesTests(TestDatabase database) : IClassFixture<
         Assert.Equal(2.5m, stored.ForwardMaxFeePercent);
         Assert.Equal(ForwardApproval.Manual, stored.ForwardApproval);
         Assert.True(stored.ForwardUnconverted);
+        // Left unticked, the main account's addresses are used as they were read.
+        Assert.Equal(AddressConfirmation.Automatic, stored.ForwardAddressConfirmation);
 
         var again = Pages.Model<StoreSettingsViewModel>(await Settings(host).Settings()).Settlement.Input;
         Assert.True(again.Forward);
         Assert.Equal(main.Id, again.MainAccountId);
         Assert.True(again.ForwardApproval);
+        Assert.False(again.ConfirmAddresses);
 
         // A form without the forwarding fields keeps them as stored.
         Pages.Redirect(await Settings(host).Settlement(SettingsInput(i => i.ForwardingShown = false)), "Settings");
         Assert.True((await host.Settings.GetAsync(Store)).Settlement.Forward);
+    }
+
+    [Fact]
+    public async Task The_settings_save_whether_a_person_confirms_the_main_accounts_addresses()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var main = await host.AddAccountAsync(Store, "binance", role: AccountRole.Main, configure: f => f.Offer("USDT", "tron", "TRX"));
+        Assert.False(Pages.Model<StoreSettingsViewModel>(await Settings(host).Settings()).Settlement.Input.ConfirmAddresses);
+
+        Pages.Redirect(await Settings(host).Settlement(SettingsInput(i =>
+        {
+            i.Forward = true;
+            i.MainAccountId = main.Id;
+            i.ConfirmAddresses = true;
+        })), "Settings");
+        Assert.Equal(AddressConfirmation.Manual, (await host.Settings.GetAsync(Store)).Settlement.ForwardAddressConfirmation);
+        Assert.True(Pages.Model<StoreSettingsViewModel>(await Settings(host).Settings()).Settlement.Input.ConfirmAddresses);
+
+        // A form without the forwarding fields keeps the choice; one with them and the box unticked ends it.
+        Pages.Redirect(await Settings(host).Settlement(SettingsInput(i => i.ForwardingShown = false)), "Settings");
+        Assert.Equal(AddressConfirmation.Manual, (await host.Settings.GetAsync(Store)).Settlement.ForwardAddressConfirmation);
+        Pages.Redirect(await Settings(host).Settlement(SettingsInput(i =>
+        {
+            i.Forward = true;
+            i.MainAccountId = main.Id;
+        })), "Settings");
+        Assert.Equal(AddressConfirmation.Automatic, (await host.Settings.GetAsync(Store)).Settlement.ForwardAddressConfirmation);
     }
 
     [Fact]
@@ -316,6 +346,8 @@ public sealed class ForwardingPagesTests(TestDatabase database) : IClassFixture<
         Assert.True(page.Has("#ForwardMinAmount"));
         Assert.True(page.Has("#ForwardMaxFeePercent"));
         Assert.True(page.Has("#ForwardApproval"));
+        Assert.True(page.Has("#ConfirmAddresses"));
+        Assert.Null(page.Attribute("#ConfirmAddresses", "checked"));
         Assert.True(page.Has("#ForwardUnconverted"));
         Assert.Empty(page.DeadEnds);
     }

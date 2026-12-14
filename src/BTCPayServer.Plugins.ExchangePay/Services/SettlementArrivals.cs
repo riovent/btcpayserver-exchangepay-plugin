@@ -13,9 +13,10 @@ namespace BTCPayServer.Plugins.ExchangePay.Services;
 /// The main account's deposits of the asset are read every 2 minutes in the first hour, every 15 minutes
 /// up to a day after the withdrawal was taken, then hourly for 14 more days, the arrival marked overdue.
 /// One read serves every run towards the same main account and asset. A deposit is matched by its
-/// transaction id, or, where either side has none, by the network, address, memo, amount and time when
-/// exactly one deposit fits. A match is only taken for a withdrawal that is <c>Done</c>: an arrival never
-/// settles a withdrawal by itself. Nothing found here is written into the main account's deposits.
+/// transaction id, or, where either side has none or the exchange moved the funds inside its own books,
+/// by the network, address, memo, amount and time when exactly one deposit fits. A match is only taken
+/// for a withdrawal that is <c>Done</c>: an arrival never settles a withdrawal by itself. Nothing found
+/// here is written into the main account's deposits.
 /// </summary>
 public sealed class SettlementArrivals(
     IDbContextFactory<ExchangePayDbContext> dbFactory,
@@ -176,8 +177,10 @@ public sealed class SettlementArrivals(
         }
         var fee = step.PlannedFee ?? 0m;
         var since = step.RequestedAt!.Value - Slack;
+        // A transfer between two accounts of one exchange never reaches a chain: what each side calls its
+        // transaction id is the exchange's own reference, and the two need not be the same text.
         var fits = free.Where(d =>
-                (string.IsNullOrWhiteSpace(step.TxId) || string.IsNullOrWhiteSpace(d.TxId)) &&
+                (string.IsNullOrWhiteSpace(step.TxId) || string.IsNullOrWhiteSpace(d.TxId) || d.IsInternal) &&
                 (d.NetworkId is null || d.NetworkId == destination.NetworkId) &&
                 (string.IsNullOrWhiteSpace(d.Address) || string.Equals(d.Address.Trim(), destination.Address.Trim(), StringComparison.Ordinal)) &&
                 (string.IsNullOrWhiteSpace(d.Memo) || string.Equals(d.Memo.Trim(), (destination.Memo ?? "").Trim(), StringComparison.Ordinal)) &&
@@ -188,8 +191,8 @@ public sealed class SettlementArrivals(
     }
 
     /// <summary>
-    /// Marks a run's transfer arrived, and its destination proven when it was the proof. False when the
-    /// arrival was no longer awaited or the deposit is already another run's.
+    /// Marks a run's transfer arrived, and its destination proven when no transfer had arrived there
+    /// before. False when the arrival was no longer awaited or the deposit is already another run's.
     /// </summary>
     internal async Task<bool> ArrivedAsync(SettlementRunData run, string? depositId, decimal? amount, string? decisionId, CancellationToken cancellationToken)
     {
@@ -220,9 +223,12 @@ public sealed class SettlementArrivals(
         locked.ArrivedAt = now;
         locked.UpdatedAt = now;
         await db.SaveChangesAsync(cancellationToken);
-        if (locked.IsProof)
-            await db.SettlementDestinations.Where(d => d.Id == locked.DestinationId && d.ProvenAt == null)
-                .ExecuteUpdateAsync(set => set.SetProperty(d => d.ProvenAt, now), cancellationToken);
+        // The first transfer that arrives proves the address, whether it was a proof transfer or, where no
+        // person confirms addresses, an ordinary one.
+        await db.SettlementDestinations.Where(d => d.Id == locked.DestinationId && d.ProvenAt == null)
+            .ExecuteUpdateAsync(set => set
+                .SetProperty(d => d.ProvenAt, now)
+                .SetProperty(d => d.ConfirmedAt, d => d.ConfirmedAt ?? now), cancellationToken);
         // The pools of the asset that wait for the proof or for this transfer are planned again.
         if (await db.SettlementDestinations.AsNoTracking().Where(d => d.Id == locked.DestinationId).Select(d => new { d.StoreId, d.Asset })
                 .FirstOrDefaultAsync(cancellationToken) is { } where &&

@@ -22,6 +22,18 @@ public enum ForwardApproval
     Manual
 }
 
+/// <summary>Whether an address of the main account waits for a person before anything is sent to it.</summary>
+public enum AddressConfirmation
+{
+    /// <summary>
+    /// An address read with the main account's own key is used as it is: no person confirms it and no
+    /// proof transfer comes first.
+    /// </summary>
+    Automatic,
+    /// <summary>A person confirms each address, and the first transfer to it is a small proof transfer.</summary>
+    Manual
+}
+
 /// <summary>
 /// What a store does with the payments its exchange accounts received: sell them for one asset, send them
 /// to its main account, or both. Part of the store's settings document, under <c>Settlement</c>. Everything
@@ -78,6 +90,17 @@ public sealed class SettlementSettings
     [JsonConverter(typeof(StringEnumConverter))]
     public ForwardApproval ForwardApproval { get; set; } = ForwardApproval.Automatic;
 
+    /// <summary>
+    /// Whether a person confirms each address of the main account before it is used. Settings stored
+    /// before this value existed read as <see cref="AddressConfirmation.Automatic"/>.
+    /// </summary>
+    [JsonConverter(typeof(StringEnumConverter))]
+    public AddressConfirmation ForwardAddressConfirmation { get; set; } = AddressConfirmation.Automatic;
+
+    /// <summary>True when a person confirms each address of the main account before it is used.</summary>
+    [JsonIgnore]
+    public bool ConfirmsAddresses => ForwardAddressConfirmation != AddressConfirmation.Automatic;
+
     /// <summary>Also forward assets that were not converted.</summary>
     public bool ForwardUnconverted { get; set; }
 
@@ -103,6 +126,8 @@ public sealed class SettlementSettings
             errors.Add("Unknown way of starting settlement.");
         if (!Enum.IsDefined(ForwardApproval))
             errors.Add("Unknown way of approving transfers.");
+        if (!Enum.IsDefined(ForwardAddressConfirmation))
+            errors.Add("Unknown way of confirming the main account's addresses.");
         if (string.IsNullOrWhiteSpace(TargetAsset))
             errors.Add("Choose the asset to sell for.");
         if (IntervalMinutes is < MinIntervalMinutes or > MaxIntervalMinutes)
@@ -136,6 +161,8 @@ public sealed class SettlementSettings
             Trigger = SettlementTrigger.Manual;
         if (!Enum.IsDefined(ForwardApproval))
             ForwardApproval = ForwardApproval.Manual;
+        if (!Enum.IsDefined(ForwardAddressConfirmation))
+            ForwardAddressConfirmation = AddressConfirmation.Manual;
         TargetAsset = string.IsNullOrWhiteSpace(TargetAsset) ? DefaultTargetAsset : TargetAsset.Trim().ToUpperInvariant();
         MainAccountId = string.IsNullOrWhiteSpace(MainAccountId) ? null : MainAccountId.Trim();
         if (MainAccountId is null)
