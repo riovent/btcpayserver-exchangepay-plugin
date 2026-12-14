@@ -1,0 +1,9 @@
+**/bin/**/*
+**/obj
+.idea
+Plugins/packed
+.vs/
+*.DotSettings
+*.DotSettings.user
+/publish/
+/packed/

@@ -1,0 +1,65 @@
+namespace ExchangePay.Core.Exchanges.Binance;
+
+/// <summary>
+/// Binance's network codes. Only codes that differ from the common names in the network catalog are listed;
+/// the rest resolve there, and a code nobody knows still gets a stable id of its own.
+/// </summary>
+internal static class BinanceChains
+{
+    public static ChainMap Map { get; } = new(new Dictionary<string, string>
+    {
+        ["BTC"] = "bitcoin",
+        ["SEGWITBTC"] = "bitcoin",
+        ["ETH"] = "ethereum",
+        ["TRX"] = "tron",
+        ["BSC"] = "bsc",
+        ["MATIC"] = "polygon",
+        ["POL"] = "polygon",
+        ["ARBITRUM"] = "arbitrum",
+        ["ARBINOVA"] = "arbitrum-nova",
+        ["OPTIMISM"] = "optimism",
+        ["AVAXC"] = "avalanche-c",
+        ["AVAX"] = "avalanche-x",
+        ["SOL"] = "solana",
+        ["APT"] = "aptos",
+        ["ZKSYNCERA"] = "zksync-era",
+        ["KLAY"] = "kaia",
+        ["FTM"] = "fantom",
+        ["RON"] = "ronin",
+        ["BERA"] = "berachain",
+        ["KAVAEVM"] = "kava-evm",
+        ["KAVA"] = "kava",
+        ["ATOM"] = "cosmos",
+        ["INJ"] = "injective",
+        ["TIA"] = "celestia",
+        ["OSMO"] = "osmosis",
+        ["LTC"] = "litecoin",
+        ["DOGE"] = "dogecoin",
+        ["BCH"] = "bitcoin-cash",
+        ["ETC"] = "ethereum-classic",
+        ["XRP"] = "xrp",
+        ["XLM"] = "stellar",
+        ["ADA"] = "cardano",
+        ["DOT"] = "polkadot",
+        ["STATEMINT"] = "polkadot-asset-hub",
+        ["KSM"] = "kusama",
+        ["ALGO"] = "algorand",
+        ["XTZ"] = "tezos",
+        ["HBAR"] = "hedera",
+        ["ZEC"] = "zcash",
+        ["DASH"] = "dash",
+        ["FIL"] = "filecoin",
+        ["ICP"] = "internet-computer",
+        ["STX"] = "stacks",
+        ["VET"] = "vechain",
+        ["IOTA"] = "iota",
+        ["ZIL"] = "zilliqa",
+        ["GLMR"] = "moonbeam",
+        ["ASTR"] = "astar",
+        ["EGLD"] = "multiversx",
+        ["TAO"] = "bittensor",
+        ["MINA"] = "mina",
+        ["SEI"] = "sei",
+        ["MANTA"] = "manta-pacific",
+    });
+}

@@ -1,0 +1,346 @@
+using BTCPayServer.Abstractions.Extensions;
+using BTCPayServer.Abstractions.Models;
+using BTCPayServer.Plugins.ExchangePay.Data;
+using BTCPayServer.Plugins.ExchangePay.Models;
+using BTCPayServer.Plugins.ExchangePay.Services;
+using ExchangePay.Core;
+using ExchangePay.Core.Exchanges;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Localization;
+
+namespace BTCPayServer.Plugins.ExchangePay.Controllers;
+
+/// <summary>The exchange accounts of a store: list, order, connect, change, remove, test, refresh.</summary>
+public sealed class UIExchangePayAccountsController(AccountService accounts, IStringLocalizer stringLocalizer)
+    : ExchangePayStoreController(stringLocalizer)
+{
+    [HttpGet("accounts")]
+    public async Task<IActionResult> Accounts()
+    {
+        var list = await accounts.ListAsync(StoreId, HttpContext.RequestAborted);
+        return Page("Accounts", new AccountsViewModel
+        {
+            StoreId = StoreId,
+            Accounts = list.Select(AccountRowViewModel.From).ToList()
+        });
+    }
+
+    /// <summary>The whole order at once, as the list sends it after a row was dragged.</summary>
+    [HttpPost("accounts/reorder")]
+    public async Task<IActionResult> Reorder([FromForm] string[]? order)
+    {
+        // The service only moves accounts of this store; ids it doesn't know are skipped.
+        await accounts.ReorderAsync(StoreId, order ?? [], HttpContext.RequestAborted);
+        Success(StringLocalizer["The order of the accounts was saved."].Value);
+        return RedirectToAction(nameof(Accounts), new { storeId = StoreId });
+    }
+
+    /// <summary>One step up or down, for browsers without JavaScript.</summary>
+    [HttpPost("accounts/{accountId}/move")]
+    public async Task<IActionResult> Move(string accountId, string? direction)
+    {
+        var ids = (await accounts.ListAsync(StoreId, HttpContext.RequestAborted)).Select(a => a.Id).ToList();
+        var index = ids.IndexOf(accountId);
+        if (index < 0)
+            return NotFound();
+        var target = string.Equals(direction, "up", StringComparison.OrdinalIgnoreCase) ? index - 1 : index + 1;
+        if (target >= 0 && target < ids.Count)
+        {
+            (ids[index], ids[target]) = (ids[target], ids[index]);
+            await accounts.ReorderAsync(StoreId, ids, HttpContext.RequestAborted);
+        }
+        return RedirectToAction(nameof(Accounts), new { storeId = StoreId });
+    }
+
+    [HttpGet("accounts/new")]
+    public IActionResult NewAccount(string? exchange)
+    {
+        if (string.IsNullOrEmpty(exchange))
+            return Page("ChooseExchange", new ExchangeChoiceViewModel
+            {
+                StoreId = StoreId,
+                Exchanges = ExchangeRegistry.All.Select(d => new ExchangeOption(d.Id, d.DisplayName)).ToList()
+            });
+        if (ExchangeRegistry.Find(exchange) is not { } descriptor)
+            return NotFound();
+        return Page("EditAccount", Form(descriptor, null, null));
+    }
+
+    [HttpPost("accounts/new")]
+    public async Task<IActionResult> NewAccount(AccountFormInput input)
+    {
+        ForgetTypedSecrets();
+        if (ExchangeRegistry.Find(input.Exchange ?? "") is not { } descriptor)
+            return NotFound();
+
+        AccountResult result;
+        try
+        {
+            using var deadline = ExchangeDeadline();
+            result = await accounts.AddAsync(StoreId, new AccountInput
+            {
+                Exchange = descriptor.Id,
+                Region = input.Region,
+                Country = ExchangeFormRules.WantsCountry(descriptor) ? input.Country : null,
+                Label = input.Label,
+                Enabled = input.Enabled,
+                ApiKey = input.ApiKey ?? "",
+                ApiSecret = input.ApiSecret ?? "",
+                Passphrase = input.Passphrase,
+                WebhookSecret = descriptor.Webhook is null ? null : input.WebhookSecret
+            }, deadline.Token);
+        }
+        catch (OperationCanceledException ex) when (TimedOut(ex))
+        {
+            // Only the key test can run out of time, and it comes before anything is saved.
+            ModelState.AddModelError(string.Empty, StringLocalizer["The exchange did not answer in time, so the key could not be checked. Nothing was saved. Try again."].Value);
+            return Page("EditAccount", Form(descriptor, null, input));
+        }
+
+        if (!result.Ok)
+        {
+            foreach (var error in result.Errors)
+                ModelState.AddModelError(string.Empty, error);
+            return Page("EditAccount", Form(descriptor, null, input));
+        }
+
+        var saved = StringLocalizer["The {0} account was connected.", descriptor.DisplayName].Value;
+        if (result.Warnings.Count > 0)
+            Warn(saved, result.Warnings);
+        else
+            Success(saved);
+        // An exchange that calls back still needs its address set up, which happens on the account's page.
+        return descriptor.Webhook is null
+            ? RedirectToAction(nameof(Accounts), new { storeId = StoreId })
+            : RedirectToAction(nameof(EditAccount), new { storeId = StoreId, accountId = result.Account!.Id });
+    }
+
+    [HttpGet("accounts/{accountId}")]
+    public async Task<IActionResult> EditAccount(string accountId)
+    {
+        if (await accounts.GetAsync(StoreId, accountId, HttpContext.RequestAborted) is not { } account ||
+            ExchangeRegistry.Find(account.Exchange) is not { } descriptor)
+            return NotFound();
+        return Page("EditAccount", Form(descriptor, account, null));
+    }
+
+    [HttpPost("accounts/{accountId}")]
+    public async Task<IActionResult> EditAccount(string accountId, AccountFormInput input)
+    {
+        ForgetTypedSecrets();
+        if (await accounts.GetAsync(StoreId, accountId, HttpContext.RequestAborted) is not { } account ||
+            ExchangeRegistry.Find(account.Exchange) is not { } descriptor)
+            return NotFound();
+
+        // Only a region the merchant really changed is sent on: a changed region makes the service test the key again.
+        var currentRegion = account.Region ?? descriptor.Regions.FirstOrDefault()?.Id;
+        var regionChanged = !string.IsNullOrWhiteSpace(input.Region) &&
+                            !string.Equals(input.Region.Trim(), currentRegion, StringComparison.OrdinalIgnoreCase);
+        AccountResult result;
+        try
+        {
+            using var deadline = ExchangeDeadline();
+            result = await accounts.UpdateAsync(StoreId, accountId, new AccountUpdate
+            {
+                Label = input.Label ?? "",
+                Enabled = input.Enabled,
+                Region = regionChanged ? input.Region : null,
+                Country = ExchangeFormRules.WantsCountry(descriptor) ? input.Country ?? "" : null,
+                // Empty fields keep what is saved.
+                ApiKey = NullIfBlank(input.ApiKey),
+                ApiSecret = NullIfBlank(input.ApiSecret),
+                Passphrase = NullIfBlank(input.Passphrase),
+                WebhookSecret = descriptor.Webhook is null ? null : NullIfBlank(input.WebhookSecret),
+                ClearWebhookSecret = descriptor.Webhook is not null && input.RemoveWebhookSecret
+            }, deadline.Token);
+        }
+        catch (OperationCanceledException ex) when (TimedOut(ex))
+        {
+            // Only the key test can run out of time, and it comes before anything is saved.
+            ModelState.AddModelError(string.Empty, StringLocalizer["The exchange did not answer in time, so the key could not be checked. Nothing was saved. Try again."].Value);
+            return Page("EditAccount", Form(descriptor, account, input));
+        }
+
+        if (!result.Ok)
+        {
+            foreach (var error in result.Errors)
+                ModelState.AddModelError(string.Empty, error);
+            return Page("EditAccount", Form(descriptor, account, input));
+        }
+
+        var saved = StringLocalizer["The account was saved."].Value;
+        if (result.Warnings.Count > 0)
+            Warn(saved, result.Warnings);
+        else
+            Success(saved);
+        return RedirectToAction(nameof(EditAccount), new { storeId = StoreId, accountId });
+    }
+
+    /// <summary>
+    /// Asks the exchange what a key may do. With an account and no typed key, the saved key is tested where
+    /// it is kept; a typed key is tested as typed and then forgotten.
+    /// </summary>
+    [HttpPost("accounts/test-key")]
+    public async Task<IActionResult> TestKey(AccountFormInput input)
+    {
+        ForgetTypedSecrets();
+        AccountView? account = null;
+        if (!string.IsNullOrEmpty(input.Id) &&
+            (account = await accounts.GetAsync(StoreId, input.Id, HttpContext.RequestAborted)) is null)
+            return NotFound();
+        if (ExchangeRegistry.Find(account?.Exchange ?? input.Exchange ?? "") is not { } descriptor)
+            return NotFound();
+
+        var savedKey = account is not null && !input.HasTypedKey;
+        KeyTestResult result;
+        try
+        {
+            using var deadline = ExchangeDeadline();
+            result = savedKey
+                ? await accounts.TestStoredKeyAsync(StoreId, account!.Id, deadline.Token)
+                : await accounts.TestKeyAsync(descriptor.Id, NullIfBlank(input.Region),
+                    ExchangeFormRules.WantsCountry(descriptor) ? input.Country : null,
+                    new ExchangeCredentials(input.ApiKey?.Trim() ?? "", input.ApiSecret?.Trim() ?? "", NullIfBlank(input.Passphrase)),
+                    deadline.Token);
+        }
+        catch (OperationCanceledException ex) when (TimedOut(ex))
+        {
+            result = KeyTestResult.Failed(TimeoutText);
+        }
+
+        var test = KeyTestViewModel.From(result, savedKey, nothingToTest: account is null && !input.HasTypedKey);
+        Response.Headers.CacheControl = "no-store";
+        if (Request.Headers.XRequestedWith == "XMLHttpRequest")
+            return PartialView(ExchangePayConstants.PageViews + "_KeyTest.cshtml", test);
+        var form = Form(descriptor, account, input);
+        form.KeyTest = test;
+        return Page("EditAccount", form);
+    }
+
+    [HttpGet("accounts/{accountId}/delete")]
+    public async Task<IActionResult> DeleteAccount(string accountId)
+    {
+        if (await accounts.GetAsync(StoreId, accountId, HttpContext.RequestAborted) is not { } account)
+            return NotFound();
+        return View("Confirm", new ConfirmModel(
+            StringLocalizer["Delete account"].Value,
+            StringLocalizer["The {0} account \"{1}\" will be removed from this store. Payments already recorded stay as they are.", account.ExchangeName, account.Label].Value,
+            StringLocalizer["Delete"].Value)
+        {
+            // The label is the merchant's own text: it is shown as text, whatever it contains.
+            DescriptionHtml = false
+        });
+    }
+
+    [HttpPost("accounts/{accountId}/delete")]
+    public async Task<IActionResult> DeleteAccountPost(string accountId)
+    {
+        if (await accounts.GetAsync(StoreId, accountId, HttpContext.RequestAborted) is null)
+            return NotFound();
+        var result = await accounts.DeleteAsync(StoreId, accountId, HttpContext.RequestAborted);
+        if (result.Ok)
+            Success(StringLocalizer["The account was deleted."].Value);
+        else
+            Failure(string.Join(" ", result.Errors));
+        return RedirectToAction(nameof(Accounts), new { storeId = StoreId });
+    }
+
+    /// <summary>
+    /// Makes a new webhook address. It is shown in the answer to this request and nowhere else: the saved
+    /// token is never read back for a page.
+    /// </summary>
+    [HttpPost("accounts/{accountId}/webhook-token")]
+    public async Task<IActionResult> NewWebhookToken(string accountId)
+    {
+        if (await accounts.GetAsync(StoreId, accountId, HttpContext.RequestAborted) is not { } account ||
+            ExchangeRegistry.Find(account.Exchange) is not { Webhook: not null } descriptor)
+            return NotFound();
+        if (await accounts.RegenerateWebhookTokenAsync(StoreId, accountId, HttpContext.RequestAborted) is not { } token)
+            return NotFound();
+
+        var form = Form(descriptor, account, null);
+        form.NewWebhookAddress = new WebhookAddressViewModel(WebhookAddress(accountId, token));
+        Response.Headers.CacheControl = "no-store";
+        return Page("EditAccount", form);
+    }
+
+    [HttpPost("accounts/{accountId}/refresh")]
+    public async Task<IActionResult> RefreshAccount(string accountId)
+    {
+        if (await accounts.GetAsync(StoreId, accountId, HttpContext.RequestAborted) is not { } account)
+            return NotFound();
+        string? error;
+        try
+        {
+            using var deadline = ExchangeDeadline();
+            error = await accounts.RefreshCatalogueAsync(StoreId, accountId, deadline.Token);
+        }
+        catch (OperationCanceledException ex) when (TimedOut(ex))
+        {
+            // The read was not stopped: it belongs to the account and stores what it finds.
+            Warn(StringLocalizer["The assets and networks of \"{0}\" are still being read from the exchange. They appear here when that is done; an error would show on the account.", account.Label].Value, []);
+            return RedirectToAction(nameof(Accounts), new { storeId = StoreId });
+        }
+        if (error is null)
+            Success(StringLocalizer["The assets and networks of \"{0}\" were read again.", account.Label].Value);
+        else
+            Failure(StringLocalizer["The assets and networks of \"{0}\" could not be read: {1}", account.Label, error].Value);
+        return RedirectToAction(nameof(Accounts), new { storeId = StoreId });
+    }
+
+    // ---- Helpers -------------------------------------------------------------------------------
+
+    /// <summary>
+    /// The form for an exchange. Of what the browser sent only the plain fields come back; keys, secrets
+    /// and passphrases have to be typed again.
+    /// </summary>
+    private AccountFormViewModel Form(ExchangeDescriptor descriptor, AccountView? account, AccountFormInput? typed)
+    {
+        var wantsCountry = ExchangeFormRules.WantsCountry(descriptor);
+        return new AccountFormViewModel
+        {
+            StoreId = StoreId,
+            Id = account?.Id,
+            Exchange = descriptor.Id,
+            ExchangeName = descriptor.DisplayName,
+            Regions = descriptor.Regions.Select(r => new ExchangeOption(r.Id, r.DisplayName)).ToList(),
+            Region = NullIfBlank(typed?.Region) ?? account?.Region ?? descriptor.Regions.FirstOrDefault()?.Id,
+            Label = typed is not null ? typed.Label : account?.Label,
+            Enabled = typed?.Enabled ?? account?.Enabled ?? true,
+            Country = wantsCountry ? (typed is not null ? typed.Country : account?.Country) : null,
+            NeedsPassphrase = descriptor.RequiresPassphrase,
+            WantsCountry = wantsCountry,
+            HasWebhook = descriptor.Webhook is not null,
+            KeyHints = descriptor.KeyHints,
+            WebhookHints = descriptor.Webhook?.SetupHints ?? [],
+            SavedKeyHint = account?.ApiKeyHint,
+            HasSavedKey = account is not null,
+            HasSavedPassphrase = account?.HasPassphrase ?? false,
+            HasSavedWebhookSecret = account?.HasWebhookSecret ?? false,
+            KeyRejected = account?.AuthFailedAt is not null,
+            LastError = account?.LastError,
+            LastErrorAt = account?.LastErrorAt,
+            LastReadAt = account?.LastReadAt,
+            CatalogueAt = account?.CatalogueAt,
+            AssetCount = account is null ? 0 : AccountRowViewModel.From(account).AssetCount,
+            WebhookAddressWithoutToken = account is not null && descriptor.Webhook is not null ? WebhookAddress(account.Id, "") : null
+        };
+    }
+
+    private string WebhookAddress(string accountId, string token) =>
+        Request.GetAbsoluteRoot().TrimEnd('/') + "/" + ExchangePayConstants.WebhookRoute
+            .Replace("{accountId}", Uri.EscapeDataString(accountId), StringComparison.Ordinal)
+            .Replace("{token}", Uri.EscapeDataString(token), StringComparison.Ordinal);
+
+    /// <summary>
+    /// Model binding keeps what was posted so a form can show it again. For keys and secrets that is
+    /// exactly what must not happen, so their entries are dropped before anything is rendered.
+    /// </summary>
+    private void ForgetTypedSecrets()
+    {
+        foreach (var field in AccountFormInput.SecretFields)
+            ModelState.Remove(field);
+    }
+
+    private static string? NullIfBlank(string? text) => string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+}

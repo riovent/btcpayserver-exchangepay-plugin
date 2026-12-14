@@ -1,0 +1,11 @@
+@using BTCPayServer.Client
+@model BTCPayServer.Components.MainNav.MainNavViewModel
+@if (Model.Store is not null)
+{
+    <li class="nav-item" permission="@Policies.CanModifyStoreSettings">
+        <a layout-menu-item="@ExchangePayConstants.NavItemId" asp-area="" asp-controller="UIExchangePayOverview" asp-action="Overview" asp-route-storeId="@Model.Store.Id">
+            <vc:icon symbol="nav-plugin" />
+            <span text-translate="true">ExchangePay</span>
+        </a>
+    </li>
+}

@@ -1,0 +1,130 @@
+@using BTCPayServer.Plugins.ExchangePay.Controllers
+@using BTCPayServer.Plugins.ExchangePay.Services
+@model AssignDepositViewModel
+@{
+    var deposit = Model.Deposit;
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Credit the deposit to invoice {0}?", Model.InvoiceId]).SetCategory(WellKnownCategories.Store));
+
+    string StageText(InvoiceStage stage) => stage switch
+    {
+        InvoiceStage.Open => StringLocalizer["Waiting for payment"].Value,
+        InvoiceStage.Paid => StringLocalizer["Paid, not settled yet"].Value,
+        InvoiceStage.Settled => StringLocalizer["Settled"].Value,
+        InvoiceStage.Expired => StringLocalizer["Expired"].Value,
+        _ => StringLocalizer["Invalid"].Value
+    };
+    string StageNote(InvoiceStage stage) => stage switch
+    {
+        InvoiceStage.Open => StringLocalizer["The invoice still waits for payment, so this deposit counts like any other payment: BTCPay Server marks the invoice as paid when its payments cover the price."].Value,
+        InvoiceStage.Paid => StringLocalizer["The invoice is already paid in full. This deposit is added on top of that, so the invoice will show as paid over."].Value,
+        InvoiceStage.Settled => StringLocalizer["The invoice is already settled. This deposit is added to its payments, and the invoice stays settled."].Value,
+        InvoiceStage.Expired => StringLocalizer["The invoice has expired, and BTCPay Server does not reopen an expired invoice: it stays expired and shows the payment as paid late, or as paid partly when the payments don't cover the price. To accept the order anyway, use \"Mark as settled\" on the invoice's page afterwards."].Value,
+        _ => StringLocalizer["The invoice is marked invalid, and a payment does not change that: the deposit is added to its payments and the invoice stays invalid. To accept the order anyway, use \"Mark as settled\" on the invoice's page afterwards."].Value
+    };
+}
+
+<div class="sticky-header align-items-start">
+    <div class="d-flex flex-column gap-1 flex-grow-1">
+        <nav aria-label="breadcrumb">
+            <ol class="breadcrumb mb-0">
+                <li class="breadcrumb-item">
+                    <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" text-translate="true">Deposits</a>
+                </li>
+                <li class="breadcrumb-item">
+                    <a asp-action="Deposit" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id">@deposit.ExchangeDepositId</a>
+                </li>
+                <li class="breadcrumb-item active" aria-current="page" text-translate="true">Credit to an invoice</li>
+            </ol>
+        </nav>
+        <h2 class="mb-0">@ViewData["Title"]</h2>
+    </div>
+</div>
+<partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Deposits")" />
+<partial name="_StatusMessage" />
+
+<div class="row">
+    <div class="col-xl-8 col-xxl-constrain">
+        <h3 class="mb-3" text-translate="true">The deposit</h3>
+        <table class="table table-borderless table-sm mb-4" id="AssignDepositFacts">
+            <tbody>
+            <tr>
+                <th class="fw-semibold w-25" text-translate="true">Amount</th>
+                <td><span data-sensitive>@DepositText.Amount(deposit.Amount) @deposit.Asset</span></td>
+            </tr>
+            <tr>
+                <th class="fw-semibold" text-translate="true">Account</th>
+                <td class="text-break">
+                    @if (deposit.AccountLabel is { } label)
+                    {
+                        <span>@label (@deposit.ExchangeName)</span>
+                    }
+                    else
+                    {
+                        <span>@deposit.ExchangeName</span>
+                    }
+                </td>
+            </tr>
+            @if (deposit.NetworkName is { } network)
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Network</th>
+                    <td>@network</td>
+                </tr>
+            }
+            <tr>
+                <th class="fw-semibold" text-translate="true">The exchange's time</th>
+                <td>@deposit.Timestamp.ToBrowserDate()</td>
+            </tr>
+            @if (!string.IsNullOrEmpty(deposit.TxId))
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Transaction</th>
+                    <td class="text-break font-monospace"><span data-sensitive>@deposit.TxId</span></td>
+                </tr>
+            }
+            </tbody>
+        </table>
+
+        <h3 class="mb-3" text-translate="true">The invoice</h3>
+        <table class="table table-borderless table-sm mb-4" id="AssignInvoiceFacts">
+            <tbody>
+            <tr>
+                <th class="fw-semibold w-25" text-translate="true">Invoice</th>
+                <td class="text-break">
+                    <a asp-controller="UIInvoice" asp-action="Invoice" asp-route-invoiceId="@Model.InvoiceId" target="_blank" rel="noreferrer noopener">@Model.InvoiceId</a>
+                </td>
+            </tr>
+            <tr>
+                <th class="fw-semibold" text-translate="true">Status</th>
+                <td id="AssignInvoiceStage">@StageText(Model.Stage)</td>
+            </tr>
+            @if (Model.Price is { } price)
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Price</th>
+                    <td><span data-sensitive>@DepositText.Amount(price) @Model.Currency</span></td>
+                </tr>
+            }
+            @if (Model.CreatedAt is { } createdAt)
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Created</th>
+                    <td>@createdAt.ToBrowserDate()</td>
+                </tr>
+            }
+            </tbody>
+        </table>
+
+        <div class="alert alert-warning" id="AssignNote">
+            <p class="mb-2">@StageNote(Model.Stage)</p>
+            <p class="mb-0">@StringLocalizer["The whole deposit goes to this one invoice and is counted at the rate that invoice has for {0}. It can't be taken back or moved to another invoice afterwards.", deposit.Asset]</p>
+        </div>
+
+        <form method="post" asp-action="Assign" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" id="ConfirmAssignForm" class="d-flex flex-wrap gap-3 align-items-center">
+            <input type="hidden" name="invoiceId" value="@Model.InvoiceId" />
+            <input type="hidden" name="confirmed" value="true" />
+            <button type="submit" id="ConfirmAssign" class="btn btn-primary" text-translate="true">Credit the deposit to this invoice</button>
+            <a asp-action="Deposit" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" id="CancelAssign" class="btn btn-secondary" text-translate="true">Back, without crediting</a>
+        </form>
+    </div>
+</div>

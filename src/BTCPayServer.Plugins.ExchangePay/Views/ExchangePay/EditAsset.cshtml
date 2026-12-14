@@ -1,0 +1,169 @@
+@model AssetViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["{0} payments", Model.Code]).SetCategory(WellKnownCategories.Store));
+    var input = Model.Input;
+    var every = !string.Equals(input.Scope, AssetInput.Chosen, StringComparison.Ordinal);
+}
+
+<form method="post" asp-action="EditAsset" asp-route-storeId="@Model.StoreId" asp-route-asset="@Model.Code" autocomplete="off" id="AssetForm">
+    <div class="sticky-header align-items-start">
+        <div class="d-flex flex-column gap-1 flex-grow-1">
+            <h2 class="mb-0">@ViewData["Title"]</h2>
+            <p class="text-secondary mb-0">@StringLocalizer["Whether this store accepts {0} ({1}) and on which networks.", Model.Code, Model.Name]</p>
+        </div>
+        <div class="d-flex gap-3">
+            <a asp-action="Assets" asp-route-storeId="@Model.StoreId" class="btn btn-secondary" role="button" text-translate="true">Back</a>
+            <button id="page-primary" type="submit" class="btn btn-primary" text-translate="true">Save</button>
+        </div>
+    </div>
+    <partial name="_StatusMessage" />
+
+    <div class="row">
+        <div class="col-xl-8 col-xxl-constrain">
+            @if (!ViewContext.ModelState.IsValid)
+            {
+                <div asp-validation-summary="All" class="@(ViewContext.ModelState.ErrorCount.Equals(1) ? "no-marker" : "")"></div>
+            }
+            @if (Model.Unreadable)
+            {
+                <div class="alert alert-danger" role="alert" id="UnreadableNote">
+                    @StringLocalizer["The saved settings of {0} can't be read. Until they are saved again, a payer who picks {0} in a checkout gets no new address to pay to. Saving this page replaces them.", Model.Code]
+                </div>
+            }
+            @if (Model.ReceivingAccounts == 0)
+            {
+                <div class="alert alert-warning" role="alert" id="NoReceivingAccounts">
+                    <span text-translate="true">No account of this store can receive right now, so a payer who picks this asset in a checkout gets no new address to pay to, whatever is chosen here.</span>
+                    <a asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@Model.StoreId" class="alert-link" text-translate="true">Look at the accounts</a>
+                </div>
+            }
+
+            <div class="form-check mb-4">
+                <input class="form-check-input" type="checkbox" name="Accepted" id="Accepted" value="true" checked="@input.Accepted" />
+                <label class="form-check-label" for="Accepted">
+                    <strong>@StringLocalizer["Accept {0}", Model.Code]</strong>
+                    <span class="form-text d-block" text-translate="true">New invoices offer the asset while this is ticked. A payer who picks it gets an address only while an account that can receive takes it. Without the tick new invoices do not offer it; an invoice that already offers it can still be paid with it.</span>
+                </label>
+            </div>
+
+            <h3 class="settings-section__heading" text-translate="true">Networks</h3>
+            <div class="settings-section">
+                <div class="form-check mb-3">
+                    <input class="form-check-input" type="radio" name="Scope" id="ScopeEvery" value="@AssetInput.Every" checked="@every" />
+                    <label class="form-check-label" for="ScopeEvery">
+                        <strong text-translate="true">Every network my accounts take it on</strong>
+                        <span class="form-text d-block" text-translate="true">Payers choose among all of them, also a network an account starts to offer later.</span>
+                    </label>
+                </div>
+                <div class="form-check mb-3">
+                    <input class="form-check-input" type="radio" name="Scope" id="ScopeChosen" value="@AssetInput.Chosen" checked="@(!every)" />
+                    <label class="form-check-label" for="ScopeChosen">
+                        <strong text-translate="true">Only the networks ticked below</strong>
+                        <span class="form-text d-block" text-translate="true">Payers choose among the ticked networks that an account takes the asset on at that moment. A network that appears later is not offered until you tick it.</span>
+                    </label>
+                </div>
+
+                @if (Model.Networks.Count == 0)
+                {
+                    <p class="text-secondary mb-0" id="NoNetworks">@StringLocalizer["No account that can receive takes {0} right now. Once one does, its networks are listed here.", Model.Code]</p>
+                }
+                else
+                {
+                    <div class="table-responsive-md">
+                        <table class="table table-hover mb-0">
+                            <thead>
+                            <tr>
+                                <th class="w-75px" text-translate="true">Offer</th>
+                                <th text-translate="true">Network</th>
+                                <th text-translate="true">Accounts that take it</th>
+                                <th text-translate="true">Smallest deposit</th>
+                            </tr>
+                            </thead>
+                            <tbody id="NetworkRows">
+                            @foreach (var network in Model.Networks)
+                            {
+                                <tr data-network="@network.Id">
+                                    <td>
+                                        <input class="form-check-input network-choice" type="checkbox" name="Networks" value="@network.Id" id="Network_@network.Id" checked="@network.Ticked" />
+                                    </td>
+                                    <td>
+                                        <label for="Network_@network.Id" class="mb-0">@network.Name</label>
+                                        @if (network.MemoRequired)
+                                        {
+                                            <div class="small text-secondary" text-translate="true">Payers have to add a memo or tag to the transfer.</div>
+                                        }
+                                    </td>
+                                    <td class="text-break">
+                                        @if (network.Accounts.Count == 0)
+                                        {
+                                            <span class="text-secondary" text-translate="true">None right now. Chosen earlier; it is offered again when an account takes it.</span>
+                                        }
+                                        else
+                                        {
+                                            @string.Join(", ", network.Accounts)
+                                        }
+                                    </td>
+                                    <td class="text-nowrap">
+                                        @if (network.MinDeposit is { } minDeposit)
+                                        {
+                                            <span>@minDeposit @Model.Code</span>
+                                        }
+                                        else if (network.Accounts.Count > 0)
+                                        {
+                                            <span class="text-secondary" text-translate="true">none reported</span>
+                                        }
+                                    </td>
+                                </tr>
+                            }
+                            </tbody>
+                        </table>
+                    </div>
+                    <p class="text-secondary small mt-3 mb-0" text-translate="true">An exchange does not credit a deposit below its smallest deposit; where accounts differ, the largest of their figures is shown. A change here also applies to invoices that already offer the asset and have not shown an address yet.</p>
+                }
+            </div>
+        </div>
+    </div>
+</form>
+
+@if (Model.Configured)
+{
+    <div class="row">
+        <div class="col-xl-8 col-xxl-constrain">
+            <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Remove</h3>
+            <div class="settings-section">
+                <p>@StringLocalizer["Removing takes {0} out of this store together with the networks chosen here. Untick \"Accept {0}\" instead to stop offering it on new invoices and keep open invoices payable.", Model.Code]</p>
+                <a id="RemoveAsset" asp-action="RemoveAsset" asp-route-storeId="@Model.StoreId" asp-route-asset="@Model.Code" class="btn btn-outline-danger" role="button"
+                   data-bs-toggle="modal" data-bs-target="#ConfirmModal">@StringLocalizer["Remove {0}", Model.Code]</a>
+            </div>
+        </div>
+    </div>
+    <partial name="_Confirm" model="@(new ConfirmModel(StringLocalizer["Remove {0}", Model.Code], StringLocalizer[AssetViewModel.RemoveQuestion, Model.Code], StringLocalizer["Remove"]))" />
+}
+
+@section PageFootContent {
+    <script>
+        (function () {
+            const chosen = document.getElementById('ScopeChosen');
+            const every = document.getElementById('ScopeEvery');
+            const boxes = document.querySelectorAll('.network-choice');
+            if (!chosen || !every) return;
+            // With "every network" the boxes say nothing, so they are shown ticked and can't be changed.
+            let remembered = null;
+            function apply() {
+                if (every.checked) {
+                    remembered = Array.from(boxes, function (box) { return box.checked; });
+                    boxes.forEach(function (box) { box.checked = true; box.disabled = true; });
+                } else {
+                    boxes.forEach(function (box, i) {
+                        box.disabled = false;
+                        if (remembered) box.checked = remembered[i];
+                    });
+                    remembered = null;
+                }
+            }
+            every.addEventListener('change', apply);
+            chosen.addEventListener('change', apply);
+            apply();
+        })();
+    </script>
+}

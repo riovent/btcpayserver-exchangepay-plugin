@@ -1,0 +1,269 @@
+@using BTCPayServer.Plugins.ExchangePay.Controllers
+@using BTCPayServer.Plugins.ExchangePay.Hosting
+@using BTCPayServer.Plugins.ExchangePay.Services
+@using ExchangePay.Core
+@model DepositsViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Deposits"]).SetCategory(WellKnownCategories.Store));
+
+    string StateText(DepositState state) => state switch
+    {
+        DepositState.Settled => StringLocalizer["Received"].Value,
+        DepositState.Failed => StringLocalizer["Rejected or returned"].Value,
+        DepositState.Held => StringLocalizer["Held by the exchange"].Value,
+        DepositState.Processing => StringLocalizer["Credited, not final yet"].Value,
+        _ => StringLocalizer["Not credited by the exchange yet"].Value
+    };
+    string StateClass(DepositState state) => state switch
+    {
+        DepositState.Settled => "bg-success",
+        DepositState.Failed => "bg-danger",
+        DepositState.Held => "bg-warning",
+        _ => "bg-secondary"
+    };
+    string ListClass(string list) => Model.Show == list ? "btn btn-sm btn-primary" : "btn btn-sm btn-outline-secondary";
+
+    var followDays = DepositWatcher.FollowLimit.Days;
+    var reachDays = DepositWatcher.FollowReach.Days;
+}
+
+<div class="sticky-header align-items-start">
+    <div class="d-flex flex-column gap-1 flex-grow-1">
+        <h2 class="mb-0">@ViewData["Title"]</h2>
+        <p class="text-secondary mb-0" text-translate="true">What the server read from this store's exchange accounts. A deposit that the rules could not match to one invoice waits here for you: credit it to an invoice yourself, or set it aside when it is not a payment.</p>
+    </div>
+</div>
+<partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Deposits")" />
+<partial name="_StatusMessage" />
+
+<div class="d-flex flex-wrap gap-2 mb-4" id="DepositLists">
+    <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" id="ListOpen" class="@ListClass(DepositLists.Open)">@StringLocalizer["To decide ({0})", Model.OpenCount]</a>
+    <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@DepositLists.Aside" id="ListAside" class="@ListClass(DepositLists.Aside)">@StringLocalizer["Set aside ({0})", Model.AsideCount]</a>
+    <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@DepositLists.Credited" id="ListCredited" class="@ListClass(DepositLists.Credited)">@StringLocalizer["With an invoice ({0})", Model.CreditedCount]</a>
+    <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@DepositLists.Unwritten" id="ListUnwritten" class="@ListClass(DepositLists.Unwritten)">@StringLocalizer["Waiting for their payment ({0})", Model.UnwrittenCount]</a>
+    <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@DepositLists.Unfinished" id="ListUnfinished" class="@ListClass(DepositLists.Unfinished)">@StringLocalizer["Waiting for the exchange ({0})", Model.UnfinishedCount]</a>
+</div>
+
+@switch (Model.Show)
+{
+    case DepositLists.Unwritten:
+        <p class="text-secondary" id="ListMeaning">@StringLocalizer["Deposits that belong to an invoice and are final at the exchange, while this server has no record of their payment on the invoice. Such a payment is written from what is stored: the server tries that by itself during the {0} days after it first read the deposit, and the deposit's page offers it at any time. They are also counted under \"With an invoice\".", followDays]</p>
+        break;
+    case DepositLists.Unfinished:
+        <p class="text-secondary" id="ListMeaning">@StringLocalizer["Deposits that belong to an invoice, where what the invoice gets for them can still change: the exchange had not finished the deposit when it was last read, or the payment on record is not the one that the exchange's last answer calls for. Only a read of the account that returns the deposit can change what is recorded. The server makes such reads by itself during the {0} days after it first read the deposit, as long as the exchange dates the deposit within the last {1} days and a key of the account works. They are also counted under \"With an invoice\".", followDays, reachDays]</p>
+        break;
+}
+
+@if (Model.Deposits.Count == 0)
+{
+    <p class="text-secondary" id="NoDeposits">
+        @switch (Model.Show)
+        {
+            case DepositLists.Aside:
+                <span text-translate="true">No deposit was set aside.</span>
+                break;
+            case DepositLists.Credited:
+                <span text-translate="true">No deposit belongs to an invoice of this store yet.</span>
+                break;
+            case DepositLists.Unwritten:
+                <span text-translate="true">No deposit of an invoice waits for its payment.</span>
+                break;
+            case DepositLists.Unfinished:
+                <span text-translate="true">No deposit of an invoice waits for the exchange.</span>
+                break;
+            default:
+                <span text-translate="true">No deposit waits for a decision.</span>
+                break;
+        }
+    </p>
+}
+else
+{
+    <div class="table-responsive-md">
+        <table class="table table-hover mb-0" id="DepositRows">
+            <thead>
+            <tr>
+                @* The switch between a date and "how long ago", as on BTCPay Server's own lists; it turns every time on the page. *@
+                <vc:date-column column-name="@StringLocalizer["First read"].Value" />
+                <th text-translate="true">Account</th>
+                <th class="text-end" text-translate="true">Amount</th>
+                <th text-translate="true">Network</th>
+                <th text-translate="true">At the exchange</th>
+                @switch (Model.Show)
+                {
+                    case DepositLists.Aside:
+                        <th class="date-col" text-translate="true">Set aside</th>
+                        break;
+                    case DepositLists.Credited:
+                        <th text-translate="true">Invoice</th>
+                        break;
+                    case DepositLists.Unwritten:
+                    case DepositLists.Unfinished:
+                        <th text-translate="true">Invoice</th>
+                        <th text-translate="true">What the server does by itself</th>
+                        break;
+                    default:
+                        <th text-translate="true">Why no invoice was credited</th>
+                        break;
+                }
+                <th class="actions-col" text-translate="true">Actions</th>
+            </tr>
+            </thead>
+            <tbody>
+            @foreach (var deposit in Model.Deposits)
+            {
+                <tr data-deposit-id="@deposit.Id">
+                    <td class="date-col">@deposit.FirstSeen.ToBrowserDate()</td>
+                    <td class="text-break">
+                        @if (deposit.AccountLabel is { } label)
+                        {
+                            @label
+                            <div class="small text-secondary">@deposit.ExchangeName</div>
+                        }
+                        else
+                        {
+                            @deposit.ExchangeName
+                        }
+                    </td>
+                    <td class="text-end text-nowrap">
+                        <span data-sensitive>@DepositText.Amount(deposit.Amount) @deposit.Asset</span>
+                    </td>
+                    <td>
+                        @if (deposit.NetworkName is { } network)
+                        {
+                            @network
+                        }
+                        else
+                        {
+                            <span class="text-secondary" text-translate="true">not reported</span>
+                        }
+                    </td>
+                    <td><span class="badge @StateClass(deposit.State)">@StateText(deposit.State)</span></td>
+                    @switch (Model.Show)
+                    {
+                        case DepositLists.Aside:
+                            <td class="date-col">@(deposit.SetAsideAt?.ToBrowserDate())</td>
+                            break;
+                        case DepositLists.Credited:
+                        case DepositLists.Unwritten:
+                        case DepositLists.Unfinished:
+                            <td class="text-break">
+                                <a asp-controller="UIInvoice" asp-action="Invoice" asp-route-invoiceId="@deposit.InvoiceId">@deposit.InvoiceId</a>
+                                @if (deposit.AssignedManually)
+                                {
+                                    <span class="badge bg-info" text-translate="true">by hand</span>
+                                }
+                                @if (deposit.PaymentMissing)
+                                {
+                                    <span class="badge bg-warning" text-translate="true">no payment on record</span>
+                                }
+                                else if (deposit.PaymentOutOfLine)
+                                {
+                                    <span class="badge bg-warning" text-translate="true">payment not up to date</span>
+                                }
+                                else if (deposit.Credited)
+                                {
+                                    <span class="badge bg-success" text-translate="true">payment counts</span>
+                                }
+                                else if (deposit.PaymentStatus == RecordedPaymentStatus.Unaccounted)
+                                {
+                                    <span class="badge bg-secondary" text-translate="true">payment does not count</span>
+                                }
+                                else
+                                {
+                                    <span class="badge bg-secondary" text-translate="true">payment does not count yet</span>
+                                }
+                            </td>
+                            @if (Model.SaysWhatTheServerDoes)
+                            {
+                                <td><partial name="/Views/ExchangePay/_DepositOutlook.cshtml" model="deposit.Outlook" /></td>
+                            }
+                            break;
+                        default:
+                            <td class="text-break">@deposit.Reason</td>
+                            break;
+                    }
+                    <td class="actions-col text-md-nowrap">
+                        @if (Model.Show == DepositLists.Open)
+                        {
+                            <a asp-action="Deposit" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" text-translate="true">Decide</a>
+                        }
+                        else
+                        {
+                            <a asp-action="Deposit" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" text-translate="true">Details</a>
+                        }
+                        @if (Model.Show == DepositLists.Aside)
+                        {
+                            <span>-</span>
+                            <form method="post" asp-action="SetAside" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" class="d-inline">
+                                <input type="hidden" name="aside" value="false" />
+                                <button type="submit" class="btn btn-link p-0 align-baseline" text-translate="true">Put back</button>
+                            </form>
+                        }
+                    </td>
+                </tr>
+            }
+            </tbody>
+        </table>
+    </div>
+    @if (Model.HasNewer || Model.HasOlder)
+    {
+        <div class="d-flex gap-3 mt-3" id="DepositPages">
+            @if (Model.HasNewer)
+            {
+                <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@Model.Show" asp-route-skip="@Model.NewerSkip" text-translate="true">Newer</a>
+            }
+            @if (Model.HasOlder)
+            {
+                <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@Model.Show" asp-route-skip="@Model.OlderSkip" text-translate="true">Older</a>
+            }
+        </div>
+    }
+}
+
+<h3 class="mt-5 mb-3" text-translate="true">A payment that is not listed</h3>
+<p class="text-secondary">@StringLocalizer["The server reads an account whose key works while an invoice waits for a payment there, for as long as BTCPay Server keeps watching that invoice afterwards, and, for up to {0} days after it first read the deposit, while the payment of a deposit that belongs to an invoice can still change. A payment that arrived at another time is not known here until the account is read for that time.", DepositWatcher.FollowLimit.Days]</p>
+@if (Model.CanLook)
+{
+    <form method="post" asp-action="Look" asp-route-storeId="@Model.StoreId" id="LookForm" class="row g-3 align-items-end">
+        <div class="col-12 col-md-4">
+            <label for="LookAccount" class="form-label" text-translate="true">Account</label>
+            <select id="LookAccount" name="accountId" class="form-select" required>
+                @foreach (var account in Model.LookAccounts)
+                {
+                    <option value="@account.Id">@account.Label (@account.ExchangeName)</option>
+                }
+            </select>
+        </div>
+        <div class="col-6 col-md-2">
+            <label for="LookAsset" class="form-label" text-translate="true">Asset</label>
+            <select id="LookAsset" name="asset" class="form-select" required>
+                @foreach (var asset in Model.LookAssets)
+                {
+                    <option value="@asset">@asset</option>
+                }
+            </select>
+        </div>
+        <div class="col-6 col-md-3">
+            <label for="LookDays" class="form-label" text-translate="true">Period</label>
+            <select id="LookDays" name="days" class="form-select" required>
+                @foreach (var days in DepositsViewModel.Periods)
+                {
+                    <option value="@days">@(days == 1 ? StringLocalizer["The last 24 hours"].Value : StringLocalizer["The last {0} days", days].Value)</option>
+                }
+            </select>
+        </div>
+        <div class="col-12 col-md-3">
+            <button type="submit" id="LookSubmit" class="btn btn-secondary" text-translate="true">Read the account</button>
+        </div>
+    </form>
+    <p class="text-secondary mt-3 mb-0" text-translate="true">What the read finds is handled like every other read: a deposit without an invoice that the rules can match to one invoice goes to that invoice, and one they cannot match waits under "To decide" unless you set it aside.</p>
+}
+else if (Model.LookAccounts.Count == 0)
+{
+    <p class="text-secondary mb-0" id="CannotLook" text-translate="true">No account of this store can be read: none is connected, or no key works.</p>
+}
+else
+{
+    <p class="text-secondary mb-0" id="CannotLook" text-translate="true">This store accepts no asset through ExchangePay yet, so no invoice could take a payment.</p>
+}

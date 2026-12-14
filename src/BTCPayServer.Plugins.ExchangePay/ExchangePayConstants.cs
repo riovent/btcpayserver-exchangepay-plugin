@@ -1,0 +1,48 @@
+namespace BTCPayServer.Plugins.ExchangePay;
+
+public static class ExchangePayConstants
+{
+    public const string PluginIdentifier = "BTCPayServer.Plugins.ExchangePay";
+    public const string DisplayName = "ExchangePay";
+
+    /// <summary>Second half of every payment method id: USDT-EXCHANGEPAY, ETH-EXCHANGEPAY...</summary>
+    public const string PaymentMethodSuffix = "EXCHANGEPAY";
+
+    /// <summary>Configuration key of the extra assets (environment BTCPAY_EXCHANGEPAY_ASSETS).</summary>
+    public const string AssetsConfigKey = "exchangepay-assets";
+
+    public const string DatabaseSchema = "BTCPayServer.Plugins.ExchangePay";
+    public const string MigrationsHistoryTable = "__EFMigrationsHistory_ExchangePay";
+
+    public const string CheckoutComponentName = "ExchangePayCheckout";
+    /// <summary>Name of the plugin's object in the checkout model JSON.</summary>
+    public const string CheckoutDataKey = "exchangePay";
+    public const string CheckoutPartial = "ExchangePay/ExchangePayCheckout";
+    public const string PaymentDataPartial = "ExchangePay/ViewExchangePayPaymentData";
+    public const string StoreNavPartial = "ExchangePay/StoreNav";
+
+    /// <summary>Id of the plugin's entry in the store navigation; every page of the plugin marks it active.</summary>
+    public const string NavItemId = "ExchangePay";
+    /// <summary>Folder of the store pages. Views are named by their full path so no other plugin's view can stand in.</summary>
+    public const string PageViews = "/Views/ExchangePay/";
+    public const string StoreRoutePrefix = "plugins/{storeId}/exchangepay";
+    public const string NetworkRoute = "i/{invoiceId}/exchangepay/{paymentMethodId}/network";
+    /// <summary>
+    /// The address an exchange calls about deposits. Its last part is the account's token, a secret, and it
+    /// is in the address because the only exchange that calls takes an address and nothing with it: where a
+    /// webhook is set up at WhiteBIT there is a field for the address and none for a header. So the address
+    /// is written into no log and shown once, when it is made, to the people who may change the store.
+    /// Whoever learns it anyway can do no more than be counted and refused: a call also has to be signed,
+    /// with the account's webhook secret or with the secret of its API key.
+    /// </summary>
+    public const string WebhookRoute = "plugins/exchangepay/webhook/{accountId}/{token}";
+
+    public const string ExchangeHttpClient = "ExchangePay.Exchange";
+    public const string TickerHttpClient = "ExchangePay.Tickers";
+
+    /// <summary>Prefix of the rate source ids: cexbinance, cexokx... and the combined source "cex".</summary>
+    public const string RateSourcePrefix = "cex";
+
+    /// <summary>Throttling key prefix of the public network endpoint.</summary>
+    public const string NetworkThrottleScope = "exchangepay-network";
+}

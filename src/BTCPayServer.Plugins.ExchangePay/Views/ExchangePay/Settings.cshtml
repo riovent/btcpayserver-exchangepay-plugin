@@ -1,0 +1,153 @@
+@using ExchangePay.Core.Reservations
+@model StoreSettingsViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["ExchangePay settings"]).SetCategory(WellKnownCategories.Store));
+    var input = Model.Input;
+    bool Is(string? value, object choice) => string.Equals(value, choice.ToString(), StringComparison.Ordinal);
+    var exchanges = string.Join(", ", Model.NetworkLockExchanges);
+}
+
+<form method="post" asp-action="Settings" asp-route-storeId="@Model.StoreId" autocomplete="off" id="SettingsForm">
+    <div class="sticky-header align-items-start">
+        <div class="d-flex flex-column gap-1 flex-grow-1">
+            <h2 class="mb-0">@ViewData["Title"]</h2>
+            <p class="text-secondary mb-0" text-translate="true">How this store's invoices share its exchange accounts.</p>
+        </div>
+        <button id="page-primary" type="submit" class="btn btn-primary" text-translate="true">Save</button>
+    </div>
+    <partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Settings")" />
+    <partial name="_StatusMessage" />
+
+    <div class="row">
+        <div class="col-xl-8 col-xxl-constrain">
+            @if (!ViewContext.ModelState.IsValid)
+            {
+                <div asp-validation-summary="All" class="@(ViewContext.ModelState.ErrorCount.Equals(1) ? "no-marker" : "")"></div>
+            }
+            @if (Model.WaitingInvoices > 0)
+            {
+                <div class="alert alert-info" role="alert" id="WaitingNote">
+                    @StringLocalizer["{0} invoice(s) hold an account right now. They keep the address and the amount they were given; a change here applies to addresses handed out after you save.", Model.WaitingInvoices]
+                </div>
+            }
+
+            <h3 class="settings-section__heading" text-translate="true">Telling payments apart</h3>
+            <div class="settings-section">
+                <p text-translate="true">An exchange gives an account one deposit address per asset and network, so the server needs a way to know which invoice a deposit was meant for.</p>
+                <div class="form-check mb-3">
+                    <input class="form-check-input" type="radio" name="Mode" id="ModeReservedAddress" value="@MatchMode.ReservedAddress" checked="@Is(input.Mode, MatchMode.ReservedAddress)" />
+                    <label class="form-check-label" for="ModeReservedAddress">
+                        <strong text-translate="true">One invoice per account (recommended)</strong>
+                        <span class="form-text d-block" text-translate="true">An invoice holds an account for the asset its payer chose until the invoice ends. Whatever arrives there in that time is counted for the invoice, so partial payments and overpayments work. You can take as many invoices at the same time as you have accounts that offer the asset; a payer who comes while all of them are held is asked to try again in a moment or to pick another asset.</span>
+                    </label>
+                </div>
+                <div class="form-check">
+                    <input class="form-check-input" type="radio" name="Mode" id="ModeExactAmount" value="@MatchMode.ExactAmount" checked="@Is(input.Mode, MatchMode.ExactAmount)" />
+                    <label class="form-check-label" for="ModeExactAmount">
+                        <strong text-translate="true">Many invoices per account, told apart by the amount</strong>
+                        <span class="form-text d-block" text-translate="true">Invoices that wait on the same account at the same time are each asked for a slightly different amount, and a deposit belongs to the invoice whose amount it carries. The payer has to send the amount shown: a deposit with another amount is not credited to any invoice by itself and waits under Deposits, where you can credit it to an invoice yourself. A deposit that is short by no more than the store's payment tolerance still counts. Invoices without a fixed amount can't be paid this way.</span>
+                    </label>
+                </div>
+            </div>
+
+            <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">What one invoice holds</h3>
+            <div class="settings-section">
+                <div class="form-check mb-3">
+                    <input class="form-check-input" type="radio" name="LockScope" id="LockScopeAsset" value="@LockScope.Asset" checked="@Is(input.LockScope, LockScope.Asset)" />
+                    <label class="form-check-label" for="LockScopeAsset">
+                        <strong text-translate="true">The asset on every network (works with every exchange)</strong>
+                        <span class="form-text d-block" text-translate="true">While an invoice waits for an asset on an account, no other invoice is sent to that account for the same asset, whatever the network.</span>
+                    </label>
+                </div>
+                <div class="form-check">
+                    <input class="form-check-input" type="radio" name="LockScope" id="LockScopeNetwork" value="@LockScope.Network" checked="@Is(input.LockScope, LockScope.Network)" />
+                    <label class="form-check-label" for="LockScopeNetwork">
+                        <strong text-translate="true">The asset on one network</strong>
+                        <span class="form-text d-block">
+                            @StringLocalizer["Two invoices can wait on one account for the same asset when their payers chose different networks. This is only safe where the exchange says on which network every deposit arrived. Today that is: {0}. On accounts at other exchanges an invoice keeps holding the asset on every network, whatever is chosen here.", exchanges]
+                        </span>
+                        <span class="form-text d-block" id="NetworkLockAccounts">
+                            @if (Model.NetworkLockAccounts.Count > 0)
+                            {
+                                @StringLocalizer["Of your accounts this applies to: {0}.", string.Join(", ", Model.NetworkLockAccounts)]
+                            }
+                            else
+                            {
+                                <span text-translate="true">None of your accounts that take payments is at such an exchange, so this choice changes nothing right now.</span>
+                            }
+                        </span>
+                    </label>
+                </div>
+            </div>
+
+            <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Which account a new invoice gets</h3>
+            <div class="settings-section">
+                <div class="form-check mb-3">
+                    <input class="form-check-input" type="radio" name="SlotOrder" id="SlotOrderPriority" value="@SlotOrder.Priority" checked="@Is(input.SlotOrder, SlotOrder.Priority)" />
+                    <label class="form-check-label" for="SlotOrderPriority">
+                        <strong text-translate="true">The first free account in my order</strong>
+                        <span class="form-text d-block">
+                            <span text-translate="true">The order is the one of the list under</span>
+                            <a asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@Model.StoreId" text-translate="true">Accounts</a>.
+                        </span>
+                    </label>
+                </div>
+                <div class="form-check">
+                    <input class="form-check-input" type="radio" name="SlotOrder" id="SlotOrderRotate" value="@SlotOrder.Rotate" checked="@Is(input.SlotOrder, SlotOrder.Rotate)" />
+                    <label class="form-check-label" for="SlotOrderRotate">
+                        <strong text-translate="true">The account that was unused the longest</strong>
+                        <span class="form-text d-block" text-translate="true">Spreads payments over all accounts and leaves the longest pause before an address is shown to a payer again.</span>
+                    </label>
+                </div>
+            </div>
+
+            <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Times and limits</h3>
+            <div class="settings-section">
+                <div class="form-group">
+                    <label for="ReleaseGraceMinutes" class="form-label" text-translate="true">Keep the account after an invoice expired</label>
+                    <div class="input-group w-200px">
+                        <input id="ReleaseGraceMinutes" name="ReleaseGraceMinutes" class="form-control" inputmode="numeric" value="@input.ReleaseGraceMinutes" />
+                        <span class="input-group-text" text-translate="true">minutes</span>
+                    </div>
+                    <div class="form-text">
+                        @StringLocalizer["0 to {0}. A payment that was sent just before the invoice expired needs time to arrive. The account stays held for the invoice this long after it expired or was marked invalid, and what arrives in that time is counted for it. A longer time means the account is free for the next invoice later.", Model.MaxGraceMinutes]
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="PaidCooldownMinutes" class="form-label" text-translate="true">Keep the account after an invoice was paid</label>
+                    <div class="input-group w-200px">
+                        <input id="PaidCooldownMinutes" name="PaidCooldownMinutes" class="form-control" inputmode="numeric" value="@input.PaidCooldownMinutes" />
+                        <span class="input-group-text" text-translate="true">minutes</span>
+                    </div>
+                    <div class="form-text">
+                        @StringLocalizer["0 to {0}. A payer sometimes sends a second payment right after the first. For this long after an invoice was paid in full, what arrives on the account is still counted for that invoice and not for the next one.", Model.MaxCooldownMinutes]
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="MaxReservationsPerInvoice" class="form-label" text-translate="true">Accounts one invoice may hold</label>
+                    <input id="MaxReservationsPerInvoice" name="MaxReservationsPerInvoice" class="form-control w-100px" inputmode="numeric" value="@input.MaxReservationsPerInvoice" />
+                    <div class="form-text">
+                        @StringLocalizer["1 to {0}. A payer who picks another asset after an address was shown gets a new address, and the one shown before stays held for the invoice as well, because a payment may already be on its way to it. This number caps how many of your accounts a single invoice can keep busy. A payer who has used them up is asked to pay to an address the invoice already showed.", Model.MaxReservationsLimit]
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="MaxAmountSlots" class="form-label" text-translate="true">Invoices per account and asset, when payments are told apart by the amount</label>
+                    <input id="MaxAmountSlots" name="MaxAmountSlots" class="form-control w-100px" inputmode="numeric" value="@input.MaxAmountSlots" />
+                    <div class="form-text">
+                        @StringLocalizer["1 to {0}. Invoices for the same amount that wait at the same time are kept apart by adding one more of the asset's smallest shown unit for each: the first payer is asked for the plain amount, the next for a little more. This number caps how far that goes, and so how much more than the invoice's amount a payer can be asked for. It has no effect with one invoice per account.", Model.MaxSlotLimit]
+                    </div>
+                </div>
+                <div class="form-group mb-0">
+                    <label for="PollSeconds" class="form-label" text-translate="true">Time between two reads of an account while an invoice waits</label>
+                    <div class="input-group w-200px">
+                        <input id="PollSeconds" name="PollSeconds" class="form-control" inputmode="numeric" value="@input.PollSeconds" />
+                        <span class="input-group-text" text-translate="true">seconds</span>
+                    </div>
+                    <div class="form-text">
+                        @StringLocalizer["{0} to {1}. A shorter time shows a payment sooner and asks the exchange more often. The server never reads an account more often than its exchange allows, and an account whose exchange reports deposits by itself is read once a minute as a check. Accounts no invoice waits on are read rarely or not at all.", Model.MinPollSeconds, Model.MaxPollSeconds]
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</form>

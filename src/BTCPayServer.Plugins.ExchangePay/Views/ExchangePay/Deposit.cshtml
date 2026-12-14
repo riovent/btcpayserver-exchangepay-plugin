@@ -1,0 +1,416 @@
+@using BTCPayServer.Plugins.ExchangePay.Controllers
+@using BTCPayServer.Plugins.ExchangePay.Hosting
+@using BTCPayServer.Plugins.ExchangePay.Services
+@using ExchangePay.Core
+@using ExchangePay.Core.Matching
+@model DepositViewModel
+@{
+    var deposit = Model.Deposit;
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Deposit of {0} {1}", DepositText.Amount(deposit.Amount), deposit.Asset]).SetCategory(WellKnownCategories.Store));
+
+    string StateText(DepositState state) => state switch
+    {
+        DepositState.Settled => StringLocalizer["Received: the exchange counts it as final."].Value,
+        DepositState.Failed => StringLocalizer["Rejected or returned: the amount does not belong to the account."].Value,
+        DepositState.Held => StringLocalizer["Held by the exchange until the account's owner acts."].Value,
+        DepositState.Processing => StringLocalizer["Credited to the account, but not final yet."].Value,
+        _ => StringLocalizer["Seen by the exchange, not credited to the account yet."].Value
+    };
+    string StageText(InvoiceStage stage) => stage switch
+    {
+        InvoiceStage.Open => StringLocalizer["Waiting for payment"].Value,
+        InvoiceStage.Paid => StringLocalizer["Paid, not settled yet"].Value,
+        InvoiceStage.Settled => StringLocalizer["Settled"].Value,
+        InvoiceStage.Expired => StringLocalizer["Expired"].Value,
+        _ => StringLocalizer["Invalid"].Value
+    };
+
+    var outlook = deposit.Outlook;
+    var followMinutes = (int)DepositWatcher.FollowInterval.TotalMinutes;
+    // Why the server does not read the account for the sake of this deposit.
+    string LeftAloneText() => outlook.LeftAlone switch
+    {
+        DepositLeftAlone.DatedTooFarBack => StringLocalizer["the exchange dates the deposit more than {0} days back, and the server's own reads for a deposit never reach back further", DepositWatcher.FollowReach.Days].Value,
+        DepositLeftAlone.NoWorkingKey => StringLocalizer["no key of the deposit's exchange account works, and an account is not read without one"].Value,
+        _ => StringLocalizer["it does that only during the {0} days after it first read a deposit, and that time is over for this one", DepositWatcher.FollowLimit.Days].Value
+    };
+
+    // What the server does by itself about a deposit that waits for a read of its account.
+    void FollowNote()
+    {
+        <div class="mt-1" id="DepositFollow">
+            @if (outlook.Until is { } followedUntil)
+            {
+                if (outlook.WithInvoiceReads)
+                {
+                    <span>@StringLocalizer["The server asks the exchange about this deposit by itself: at the moment with every read of the account for the invoices that can still be paid there, later about every {0} minutes, until", followMinutes] @followedUntil.ToBrowserDate().</span>
+                }
+                else
+                {
+                    <span>@StringLocalizer["The server asks the exchange about this deposit by itself, about every {0} minutes, until", followMinutes] @followedUntil.ToBrowserDate().</span>
+                }
+            }
+            else if (outlook.WithInvoiceReads)
+            {
+                <span>@StringLocalizer["The server does not read the account for the sake of this deposit: {0}. It still reads the account for an invoice that can be paid there, and that read asks about this deposit too.", LeftAloneText()]</span>
+            }
+            else
+            {
+                <span>@StringLocalizer["The server does not read the account for the sake of this deposit: {0}.", LeftAloneText()]</span>
+            }
+        </div>
+    }
+}
+
+<div class="sticky-header align-items-start">
+    <div class="d-flex flex-column gap-1 flex-grow-1">
+        <nav aria-label="breadcrumb">
+            <ol class="breadcrumb mb-0">
+                <li class="breadcrumb-item">
+                    <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" text-translate="true">Deposits</a>
+                </li>
+                <li class="breadcrumb-item active" aria-current="page">@deposit.ExchangeDepositId</li>
+            </ol>
+        </nav>
+        <h2 class="mb-0"><span data-sensitive>@ViewData["Title"]</span></h2>
+    </div>
+</div>
+<partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Deposits")" />
+<partial name="_StatusMessage" />
+
+<div class="row">
+    <div class="col-xl-8 col-xxl-constrain">
+        <table class="table table-borderless table-sm mb-4" id="DepositFacts">
+            <tbody>
+            <tr>
+                <th class="fw-semibold w-25" text-translate="true">Amount</th>
+                <td><span data-sensitive>@DepositText.Amount(deposit.Amount) @deposit.Asset</span></td>
+            </tr>
+            <tr>
+                <th class="fw-semibold" text-translate="true">Account</th>
+                <td class="text-break">
+                    @if (deposit.AccountLabel is { } label)
+                    {
+                        <span>@label (@deposit.ExchangeName)</span>
+                    }
+                    else
+                    {
+                        <span>@deposit.ExchangeName</span>
+                        <span class="text-secondary" text-translate="true">(this store no longer has the account)</span>
+                    }
+                </td>
+            </tr>
+            <tr>
+                <th class="fw-semibold" text-translate="true">Network</th>
+                <td>
+                    @if (deposit.NetworkName is { } network)
+                    {
+                        @network
+                    }
+                    else
+                    {
+                        <span class="text-secondary" text-translate="true">The exchange did not report it.</span>
+                    }
+                </td>
+            </tr>
+            <tr>
+                <th class="fw-semibold" text-translate="true">At the exchange</th>
+                <td id="DepositState">
+                    @StateText(deposit.State)
+                    @if (deposit.RawStatus is { } raw)
+                    {
+                        <span class="text-secondary">@StringLocalizer["The exchange's own word for it: {0}", raw]</span>
+                    }
+                    @if (deposit.IsInternal)
+                    {
+                        <div class="text-secondary" text-translate="true">A transfer inside the exchange, not a transaction on a network.</div>
+                    }
+                </td>
+            </tr>
+            <tr>
+                <th class="fw-semibold" text-translate="true">The exchange's time</th>
+                <td>@deposit.Timestamp.ToBrowserDate()</td>
+            </tr>
+            <tr>
+                <th class="fw-semibold" text-translate="true">First read here</th>
+                <td>@deposit.FirstSeen.ToBrowserDate()</td>
+            </tr>
+            <tr>
+                <th class="fw-semibold" text-translate="true">Last read here</th>
+                <td>@deposit.LastSeen.ToBrowserDate()</td>
+            </tr>
+            <tr>
+                <th class="fw-semibold" text-translate="true">The exchange's deposit id</th>
+                <td class="text-break font-monospace">@deposit.ExchangeDepositId</td>
+            </tr>
+            @if (!string.IsNullOrEmpty(deposit.TxId))
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Transaction</th>
+                    <td class="text-break font-monospace"><span data-sensitive>@deposit.TxId</span></td>
+                </tr>
+            }
+            @if (!string.IsNullOrEmpty(deposit.Address))
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Paid to</th>
+                    <td class="text-break font-monospace">
+                        <span data-sensitive>@deposit.Address</span>
+                        @if (!string.IsNullOrEmpty(deposit.Memo))
+                        {
+                            <div class="font-sans-serif">@StringLocalizer["Memo or tag: {0}", deposit.Memo]</div>
+                        }
+                    </td>
+                </tr>
+            }
+            @if (!string.IsNullOrEmpty(deposit.Sender))
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Sender, as the exchange reports it</th>
+                    <td class="text-break font-monospace"><span data-sensitive>@deposit.Sender</span></td>
+                </tr>
+            }
+            </tbody>
+        </table>
+
+        @if (deposit.PaymentMissing)
+        {
+            <div class="alert alert-warning" id="DepositPaymentMissing">
+                <span text-translate="true">This deposit belongs to invoice</span>
+                <a asp-controller="UIInvoice" asp-action="Invoice" asp-route-invoiceId="@deposit.InvoiceId" class="alert-link">@deposit.InvoiceId</a>.
+                <span text-translate="true">This server has no record that its payment is on the invoice: writing it is under way, failed, was interrupted or was refused, or the payment was written and that could not be noted here.</span>
+                @if (!Model.CanWritePayment)
+                {
+                    <div class="mt-1" text-translate="true">The exchange had not finished the deposit when it was last read, so its payment is not written from what is stored. A read of the account that returns the deposit writes it, with what the exchange says then.</div>
+                    FollowNote();
+                }
+                else
+                {
+                    @if (deposit.State == DepositState.Failed)
+                    {
+                        <div class="mt-1" text-translate="true">The exchange rejected or returned the deposit, so the invoice gets it as a payment that does not count. Nothing is credited.</div>
+                    }
+                    <div class="mt-1" id="DepositPaymentTried">
+                        @if (outlook.Until is { } triedUntil)
+                        {
+                            <span>@StringLocalizer["The server tries to write it by itself: about every {0} minutes at first, less often after tries that failed, until", followMinutes] @triedUntil.ToBrowserDate().</span>
+                        }
+                        else if (outlook.WithInvoiceReads)
+                        {
+                            <span>@StringLocalizer["The server tries to write a missing payment from what is stored only during the {0} days after it first read the deposit, and that time is over for this one. It still reads the account for an invoice that can be paid there, and each of those reads that returns this deposit tries to write the payment.", DepositWatcher.FollowLimit.Days]</span>
+                        }
+                        else
+                        {
+                            <span>@StringLocalizer["The server tries to write a missing payment from what is stored only during the {0} days after it first read the deposit, and that time is over for this one.", DepositWatcher.FollowLimit.Days]</span>
+                        }
+                    </div>
+                    <form method="post" asp-action="WritePayment" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" class="mt-3">
+                        <button type="submit" id="WritePaymentSubmit" class="btn btn-primary" text-translate="true">Write the payment now</button>
+                        <div class="form-text" text-translate="true">Safe to press more than once: a payment that is already on the invoice is found, not written again. The message that follows says what came of it.</div>
+                    </form>
+                }
+            </div>
+        }
+        else if (deposit.HasOwner)
+        {
+            var ownerClass = deposit.Credited ? "alert-success"
+                : deposit.PaymentOutOfLine ? "alert-warning"
+                : deposit.PaymentStatus == RecordedPaymentStatus.Unaccounted ? "alert-secondary" : "alert-info";
+            <div class="alert @ownerClass" id="DepositOwner">
+                @if (deposit.Credited)
+                {
+                    @if (deposit.AssignedManually)
+                    {
+                        <span text-translate="true">A person credited this deposit to invoice</span>
+                    }
+                    else if (deposit.Attribution == AttributionKind.Late)
+                    {
+                        <span text-translate="true">This deposit came after its invoice had ended and was credited to invoice</span>
+                    }
+                    else
+                    {
+                        <span text-translate="true">This deposit was credited to invoice</span>
+                    }
+                }
+                else if (deposit.AssignedManually)
+                {
+                    <span text-translate="true">A person gave this deposit to invoice</span>
+                }
+                else if (deposit.Attribution == AttributionKind.Late)
+                {
+                    <span text-translate="true">This deposit came after its invoice had ended and belongs to invoice</span>
+                }
+                else
+                {
+                    <span text-translate="true">This deposit belongs to invoice</span>
+                }
+                <a asp-controller="UIInvoice" asp-action="Invoice" asp-route-invoiceId="@deposit.InvoiceId" class="alert-link">@deposit.InvoiceId</a>.
+                @if (deposit.PaymentOutOfLine)
+                {
+                    <div class="mt-1" id="DepositPaymentOutOfLine" text-translate="true">What the exchange said last about the deposit calls for another payment than the one this server has on record for the invoice: the payment was not brought up to date, or that could not be noted on the deposit. Every read of the account that returns the deposit tries to bring the payment up to date.</div>
+                }
+                else if (deposit.Credited)
+                {
+                    @if (!DepositService.IsFinal(deposit.State))
+                    {
+                        <div class="mt-1" text-translate="true">When the deposit was last read, the exchange no longer reported it as final. The payment stays counted unless the exchange rejects or returns the deposit.</div>
+                    }
+                }
+                else if (deposit.PaymentStatus == RecordedPaymentStatus.Unaccounted)
+                {
+                    <div class="mt-1" text-translate="true">Its payment does not count, because the exchange rejected or returned the deposit. Nothing is credited.</div>
+                }
+                else
+                {
+                    <div class="mt-1" text-translate="true">Its payment is on the invoice and does not count yet: the exchange had not finished the deposit when it was last read.</div>
+                }
+                @if (!deposit.AssignedManually && !string.IsNullOrEmpty(deposit.Reason))
+                {
+                    <div class="mt-1">@deposit.Reason</div>
+                }
+                @if (outlook.Need == DepositNeed.Read)
+                {
+                    FollowNote();
+                }
+            </div>
+        }
+        else
+        {
+            @if (!string.IsNullOrEmpty(deposit.Reason))
+            {
+                <p id="DepositReason">
+                    <strong text-translate="true">Why no invoice was credited:</strong>
+                    @deposit.Reason
+                </p>
+            }
+            @if (deposit.SetAsideAt is { } setAsideAt)
+            {
+                <div class="alert alert-secondary" id="DepositAside">
+                    @StringLocalizer["This deposit was set aside as not being a payment."] (@setAsideAt.ToBrowserDate())
+                </div>
+            }
+
+            <h3 class="mt-4 mb-3" text-translate="true">Credit it to an invoice</h3>
+            @if (Model.Obstacle is { } obstacle)
+            {
+                <div class="alert alert-warning" id="DepositObstacle">@obstacle</div>
+            }
+            else
+            {
+                <p class="text-secondary" text-translate="true">Crediting adds this deposit to the invoice's payments in full. You see the invoice once more before anything is written, and it can't be taken back afterwards.</p>
+                @if (Model.Candidates.Count > 0)
+                {
+                    <p class="mb-2">@StringLocalizer["Invoices of this store that asked for {0} in the seven days before this deposit arrived:", deposit.Asset]</p>
+                    <div class="table-responsive-md mb-4">
+                        <table class="table table-hover mb-0" id="DepositCandidates">
+                            <thead>
+                            <tr>
+                                <th text-translate="true">Invoice</th>
+                                <th text-translate="true">Status</th>
+                                <th class="text-end" text-translate="true">Price</th>
+                                <vc:date-column column-name="@StringLocalizer["Asked for {0}", deposit.Asset].Value" />
+                                <th text-translate="true">Where it was to be paid</th>
+                                <th class="actions-col"></th>
+                            </tr>
+                            </thead>
+                            <tbody>
+                            @foreach (var candidate in Model.Candidates)
+                            {
+                                <tr data-invoice-id="@candidate.InvoiceId">
+                                    <td class="text-break">
+                                        <a asp-controller="UIInvoice" asp-action="Invoice" asp-route-invoiceId="@candidate.InvoiceId" target="_blank" rel="noreferrer noopener">@candidate.InvoiceId</a>
+                                    </td>
+                                    <td>@StageText(candidate.Stage)</td>
+                                    <td class="text-end text-nowrap">
+                                        @if (candidate.Price is { } price)
+                                        {
+                                            <span data-sensitive>@DepositText.Amount(price) @candidate.Currency</span>
+                                        }
+                                    </td>
+                                    <td class="date-col">@candidate.AskedAt.ToBrowserDate()</td>
+                                    <td>
+                                        @candidate.NetworkName
+                                        @if (candidate.ExpectedAmount is { } expected)
+                                        {
+                                            <div class="small text-secondary"><span data-sensitive>@StringLocalizer["asked to send {0} {1}", DepositText.Amount(expected), deposit.Asset]</span></div>
+                                        }
+                                        @if (candidate.SameAccount)
+                                        {
+                                            <div class="small text-secondary" text-translate="true">on this account</div>
+                                        }
+                                        else
+                                        {
+                                            <div class="small text-secondary" text-translate="true">on another account</div>
+                                        }
+                                    </td>
+                                    <td class="actions-col">
+                                        <form method="post" asp-action="Assign" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" class="d-inline">
+                                            <input type="hidden" name="invoiceId" value="@candidate.InvoiceId" />
+                                            <button type="submit" class="btn btn-link p-0 align-baseline" text-translate="true">Choose</button>
+                                        </form>
+                                    </td>
+                                </tr>
+                            }
+                            </tbody>
+                        </table>
+                    </div>
+                }
+                <form method="post" asp-action="Assign" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" id="AssignForm" class="row g-3 align-items-end mb-4">
+                    <div class="col-12 col-md-7">
+                        <label for="AssignInvoiceId" class="form-label">
+                            @if (Model.Candidates.Count > 0)
+                            {
+                                <span text-translate="true">Another invoice: its id</span>
+                            }
+                            else
+                            {
+                                <span text-translate="true">The invoice's id</span>
+                            }
+                        </label>
+                        <input type="text" id="AssignInvoiceId" name="invoiceId" class="form-control font-monospace" value="@Model.InvoiceId" maxlength="@UIExchangePayDepositsController.MaxInvoiceIdLength" autocomplete="off" required />
+                    </div>
+                    <div class="col-12 col-md-5">
+                        <button type="submit" id="AssignSubmit" class="btn btn-primary" text-translate="true">Continue</button>
+                    </div>
+                </form>
+            }
+
+        }
+
+        @if (Model.OffersRead)
+        {
+            <h3 class="mt-4 mb-3" text-translate="true">Ask the exchange again</h3>
+            @if (deposit.HasOwner)
+            {
+                <p class="text-secondary" text-translate="true">What you see above is what the exchange said when this deposit was last read. Reading it now asks the exchange at once. When the exchange returns the deposit, the server writes the invoice's payment or brings it in line with what the exchange says. If that fails, or the exchange does not return the deposit, the message that follows says so.</p>
+            }
+            else
+            {
+                <p class="text-secondary" text-translate="true">What you see above is what the exchange said when this deposit was last read. The server does not read an account for the sake of a deposit that no invoice owns: this one is read again only when the account is read for another reason and that read reaches back to it, or when you ask for it here.</p>
+            }
+            <form method="post" asp-action="ReadAgain" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" class="mb-4">
+                <button type="submit" id="ReadAgainSubmit" class="btn btn-secondary" text-translate="true">Read this deposit again</button>
+            </form>
+        }
+
+        @if (!deposit.HasOwner)
+        {
+            <h3 class="mt-4 mb-3" text-translate="true">Not a payment</h3>
+            @if (deposit.SetAsideAt is null)
+            {
+                <p class="text-secondary" text-translate="true">Money you moved into the account yourself, for instance. Setting a deposit aside takes it off the list of deposits to decide on; it stays stored, no invoice is credited, and you can put it back.</p>
+                <form method="post" asp-action="SetAside" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id">
+                    <input type="hidden" name="aside" value="true" />
+                    <button type="submit" id="SetAsideSubmit" class="btn btn-outline-secondary" text-translate="true">Set aside</button>
+                </form>
+            }
+            else
+            {
+                <form method="post" asp-action="SetAside" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id">
+                    <input type="hidden" name="aside" value="false" />
+                    <button type="submit" id="PutBackSubmit" class="btn btn-outline-secondary" text-translate="true">Put back among the deposits to decide on</button>
+                </form>
+            }
+        }
+    </div>
+</div>

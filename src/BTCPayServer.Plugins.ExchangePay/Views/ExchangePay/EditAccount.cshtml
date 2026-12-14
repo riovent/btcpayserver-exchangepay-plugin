@@ -1,0 +1,296 @@
+@model AccountFormViewModel
+@{
+    var title = Model.IsNew
+        ? StringLocalizer["Connect a {0} account", Model.ExchangeName]
+        : StringLocalizer["{0} account", Model.ExchangeName];
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, title).SetCategory(WellKnownCategories.Store));
+    var saveAction = Model.IsNew ? "NewAccount" : "EditAccount";
+    var secretPlaceholder = Model.HasSavedKey ? StringLocalizer["saved - leave empty to keep it"].Value : "";
+}
+
+<form method="post" asp-action="@saveAction" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.Id" autocomplete="off" id="AccountForm">
+    <input type="hidden" name="Id" value="@Model.Id" />
+    <input type="hidden" name="Exchange" value="@Model.Exchange" />
+    <div class="sticky-header align-items-start">
+        <div class="d-flex flex-column gap-1 flex-grow-1">
+            <h2 class="mb-0">@ViewData["Title"]</h2>
+            <p class="text-secondary mb-0" text-translate="true">The API key lets this server read the account. It is stored encrypted and is never shown again.</p>
+        </div>
+        <div class="d-flex gap-3">
+            <a asp-action="Accounts" asp-route-storeId="@Model.StoreId" class="btn btn-secondary" role="button" text-translate="true">Back</a>
+            <button id="page-primary" type="submit" class="btn btn-primary" text-translate="true">Save</button>
+        </div>
+    </div>
+    <partial name="_StatusMessage" />
+
+    <div class="row">
+        <div class="col-xl-8 col-xxl-constrain">
+            @if (!ViewContext.ModelState.IsValid)
+            {
+                <div asp-validation-summary="All" class="@(ViewContext.ModelState.ErrorCount.Equals(1) ? "no-marker" : "")"></div>
+            }
+            @if (Model.KeyRejected)
+            {
+                <div class="alert alert-danger text-break" role="alert">
+                    <span text-translate="true">This account's key does not work, so the account is not read any more. Check the key at the exchange, enter a new one if needed, and save: saving makes the server try again.</span>
+                    @if (!string.IsNullOrEmpty(Model.LastError))
+                    {
+                        <div class="mt-2">
+                            <span text-translate="true">What was found:</span> @Model.LastError
+                            @if (Model.LastErrorAt is { } rejectedAt)
+                            {
+                                <span class="small">(@rejectedAt.ToBrowserDate())</span>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+            else if (!string.IsNullOrEmpty(Model.LastError))
+            {
+                <div class="alert alert-warning text-break" role="alert">
+                    <span text-translate="true">Last error:</span> @Model.LastError
+                    @if (Model.LastErrorAt is { } lastErrorAt)
+                    {
+                        <span class="small">(@lastErrorAt.ToBrowserDate())</span>
+                    }
+                </div>
+            }
+            @if (Model.NewWebhookAddress is { } fresh)
+            {
+                <div class="alert alert-success" role="alert" id="NewWebhookAddress">
+                    <h5 class="alert-heading" text-translate="true">New webhook address</h5>
+                    <p class="mb-2" text-translate="true">Copy this address now and enter it at the exchange. It is shown only this once. Any address made earlier for this account has stopped working.</p>
+                    <div class="input-group">
+                        <input id="WebhookAddress" class="form-control font-monospace" readonly value="@fresh.Address" />
+                        <button type="button" class="btn btn-outline-secondary only-for-js" data-clipboard-target="#WebhookAddress" data-clipboard-confirm="@StringLocalizer["Copied"]" aria-label="@StringLocalizer["Copy the address"]">
+                            <vc:icon symbol="actions-copy" />
+                        </button>
+                    </div>
+                </div>
+            }
+            <div id="KeyTestResult">
+                @if (Model.KeyTest is not null)
+                {
+                    <partial name="/Views/ExchangePay/_KeyTest.cshtml" model="Model.KeyTest" />
+                }
+            </div>
+
+            <h3 class="settings-section__heading" text-translate="true">Account</h3>
+            <div class="settings-section">
+                <div class="form-group">
+                    <label for="Label" class="form-label" text-translate="true">Label</label>
+                    <input id="Label" name="Label" class="form-control" value="@Model.Label" maxlength="64" />
+                    <div class="form-text" text-translate="true">Your own name for this account, to tell accounts apart. Payers do not see it.</div>
+                </div>
+                @if (Model.Regions.Count > 1)
+                {
+                    <div class="form-group">
+                        <label for="Region" class="form-label" text-translate="true">Region</label>
+                        <select id="Region" name="Region" class="form-select w-auto">
+                            @foreach (var region in Model.Regions)
+                            {
+                                <option value="@region.Id" selected="@string.Equals(region.Id, Model.Region, StringComparison.OrdinalIgnoreCase)">@region.Name</option>
+                            }
+                        </select>
+                        <div class="form-text" text-translate="true">The site of the exchange where the account was opened. A key only works on its own site.</div>
+                    </div>
+                }
+                @if (Model.WantsCountry)
+                {
+                    <div class="form-group">
+                        <label for="Country" class="form-label" text-translate="true">Country of the account holder</label>
+                        <input id="Country" name="Country" class="form-control w-auto" value="@Model.Country" maxlength="2" size="4" placeholder="DE" />
+                        <div class="form-text" text-translate="true">Optional. The two-letter country code, for example DE, FR or US. This exchange asks for it with some requests.</div>
+                    </div>
+                }
+                <div class="form-group mb-0">
+                    <label class="d-flex align-items-center mb-0">
+                        <input id="Enabled" name="Enabled" type="checkbox" value="true" class="btcpay-toggle me-3" checked="@Model.Enabled" />
+                        <span>
+                            <span text-translate="true">Enabled</span>
+                            <span class="form-text d-block" text-translate="true">A disabled account gets no new invoices. Payments for invoices it already has are still found.</span>
+                        </span>
+                    </label>
+                </div>
+            </div>
+
+            <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">API key</h3>
+            <div class="settings-section">
+                @if (Model.KeyHints.Count > 0)
+                {
+                    <div class="alert alert-info" role="alert" id="KeyHints">
+                        <strong text-translate="true">Creating the key at the exchange</strong>
+                        <ul class="mb-0 mt-2">
+                            @foreach (var hint in Model.KeyHints)
+                            {
+                                <li>@hint</li>
+                            }
+                        </ul>
+                    </div>
+                }
+                @if (Model.HasSavedKey)
+                {
+                    <p>
+                        <span text-translate="true">A key is saved:</span>
+                        <span class="font-monospace" id="SavedKeyHint">@(Model.SavedKeyHint ?? StringLocalizer["unreadable on this server - enter the key again"].Value)</span>.
+                        <span text-translate="true">Leave the fields below empty to keep it. To replace it, enter the new key completely.</span>
+                    </p>
+                }
+                <div class="form-group">
+                    <label for="ApiKey" class="form-label" text-translate="true">API key</label>
+                    <div class="input-group">
+                        <input id="ApiKey" name="ApiKey" type="password" class="form-control font-monospace" autocomplete="off" spellcheck="false" placeholder="@secretPlaceholder" />
+                        <button type="button" class="btn btn-secondary px-3 only-for-js" title="@StringLocalizer["Show or hide"]" data-toggle-password="#ApiKey">
+                            <vc:icon symbol="actions-show" />
+                        </button>
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="ApiSecret" class="form-label" text-translate="true">API secret</label>
+                    <div class="input-group">
+                        <input id="ApiSecret" name="ApiSecret" type="password" class="form-control font-monospace" autocomplete="off" spellcheck="false" placeholder="@secretPlaceholder" />
+                        <button type="button" class="btn btn-secondary px-3 only-for-js" title="@StringLocalizer["Show or hide"]" data-toggle-password="#ApiSecret">
+                            <vc:icon symbol="actions-show" />
+                        </button>
+                    </div>
+                    <div class="form-text" text-translate="true">Some exchanges call it the private key. If it has several lines, paste it as one line exactly as the exchange's key file has it.</div>
+                </div>
+                @if (Model.NeedsPassphrase)
+                {
+                    <div class="form-group">
+                        <label for="Passphrase" class="form-label" text-translate="true">Passphrase</label>
+                        <div class="input-group">
+                            <input id="Passphrase" name="Passphrase" type="password" class="form-control font-monospace" autocomplete="off" spellcheck="false" placeholder="@(Model.HasSavedPassphrase ? secretPlaceholder : "")" />
+                            <button type="button" class="btn btn-secondary px-3 only-for-js" title="@StringLocalizer["Show or hide"]" data-toggle-password="#Passphrase">
+                                <vc:icon symbol="actions-show" />
+                            </button>
+                        </div>
+                        <div class="form-text" text-translate="true">The passphrase you chose when you created the key at the exchange. It belongs to the key: a new key needs its passphrase again.</div>
+                    </div>
+                }
+                <button type="submit" id="TestKey" class="btn btn-secondary" asp-action="TestKey" asp-route-storeId="@Model.StoreId" text-translate="true">Test key</button>
+                <div class="form-text" text-translate="true">Asks the exchange what the key may do. Nothing is saved. With empty fields the saved key is tested.</div>
+            </div>
+
+            @if (Model.HasWebhook)
+            {
+                <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Messages from the exchange</h3>
+                <div class="settings-section">
+                    <p text-translate="true">This exchange can tell the server about a deposit the moment it arrives. Without it, deposits are still found by reading the account, only a little later.</p>
+                    @if (Model.WebhookHints.Count > 0)
+                    {
+                        <ol id="WebhookHints">
+                            @foreach (var hint in Model.WebhookHints)
+                            {
+                                <li>@hint</li>
+                            }
+                        </ol>
+                    }
+                    <div class="form-group">
+                        <label for="WebhookSecret" class="form-label" text-translate="true">Webhook secret</label>
+                        <div class="input-group">
+                            <input id="WebhookSecret" name="WebhookSecret" type="password" class="form-control font-monospace" autocomplete="off" spellcheck="false" placeholder="@(Model.HasSavedWebhookSecret ? secretPlaceholder : "")" />
+                            <button type="button" class="btn btn-secondary px-3 only-for-js" title="@StringLocalizer["Show or hide"]" data-toggle-password="#WebhookSecret">
+                                <vc:icon symbol="actions-show" />
+                            </button>
+                        </div>
+                        <div class="form-text" text-translate="true">The secret the exchange shows when you switch its webhook on, if it has one.</div>
+                    </div>
+                    @if (Model.HasSavedWebhookSecret)
+                    {
+                        <div class="form-group">
+                            <label class="d-flex align-items-center mb-0">
+                                <input id="RemoveWebhookSecret" name="RemoveWebhookSecret" type="checkbox" value="true" class="form-check-input me-3" />
+                                <span text-translate="true">Remove the saved webhook secret</span>
+                            </label>
+                        </div>
+                    }
+                    @if (Model.IsNew)
+                    {
+                        <p class="mb-0" text-translate="true">The address for the exchange is made after the account is saved.</p>
+                    }
+                </div>
+            }
+        </div>
+    </div>
+</form>
+
+@if (Model.HasWebhook && !Model.IsNew)
+{
+    <div class="row">
+        <div class="col-xl-8 col-xxl-constrain">
+            <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Webhook address</h3>
+            <div class="settings-section">
+                <p>
+                    <span text-translate="true">The exchange has to call an address that starts like this and ends with a secret part:</span>
+                    <code class="text-break" id="WebhookAddressStart">@(Model.WebhookAddressWithoutToken)…</code>
+                </p>
+                <p text-translate="true">The complete address is shown once, when it is made. If you did not copy it, or think somebody else knows it, make a new one. The old address stops working at once, so enter the new one at the exchange.</p>
+                <form method="post" asp-action="NewWebhookToken" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.Id">
+                    <button type="submit" id="NewWebhookToken" class="btn btn-secondary" text-translate="true">Make a new address</button>
+                </form>
+            </div>
+        </div>
+    </div>
+}
+
+@if (!Model.IsNew)
+{
+    <div class="row">
+        <div class="col-xl-8 col-xxl-constrain">
+            <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Assets and networks</h3>
+            <div class="settings-section">
+                <p>
+                    @if (Model.CatalogueAt is { } catalogueAt)
+                    {
+                        <span>@StringLocalizer["This account offers {0} assets for deposits.", Model.AssetCount]</span>
+                        <span text-translate="true">Last read:</span> @catalogueAt.ToBrowserDate()
+                    }
+                    else
+                    {
+                        <span text-translate="true">The assets and networks of this account have not been read yet.</span>
+                    }
+                </p>
+                <form method="post" asp-action="RefreshAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.Id" class="d-inline">
+                    <button type="submit" id="RefreshAccount" class="btn btn-secondary" text-translate="true">Refresh</button>
+                </form>
+                <a asp-action="DeleteAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.Id" class="btn btn-outline-danger ms-2" role="button" id="DeleteAccount" data-bs-toggle="modal" data-bs-target="#ConfirmModal" data-confirm-input="@StringLocalizer["Delete"]" text-translate="true">Delete account</a>
+            </div>
+        </div>
+    </div>
+    <partial name="_Confirm" model="@(new ConfirmModel(StringLocalizer["Delete account"], StringLocalizer["This account will be removed from this store. Payments already recorded stay as they are."], StringLocalizer["Delete"]))" />
+}
+
+@section PageFootContent {
+    <script>
+        (function () {
+            const form = document.getElementById('AccountForm');
+            const button = document.getElementById('TestKey');
+            const target = document.getElementById('KeyTestResult');
+            if (!form || !button || !target || !window.fetch) return;
+            // The test runs in the background so the typed key stays in the form and need not be typed twice.
+            button.addEventListener('click', function (event) {
+                event.preventDefault();
+                button.disabled = true;
+                fetch(button.formAction, {
+                    method: 'POST',
+                    body: new FormData(form),
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                    credentials: 'same-origin'
+                }).then(function (response) {
+                    if (!response.ok) throw new Error(response.status);
+                    return response.text();
+                }).then(function (html) {
+                    target.innerHTML = html;
+                    target.scrollIntoView({ block: 'nearest' });
+                }).catch(function () {
+                    // Fall back to the plain form post, which shows the result on a fresh page.
+                    form.action = button.formAction;
+                    form.submit();
+                }).finally(function () {
+                    button.disabled = false;
+                });
+            });
+        })();
+    </script>
+}

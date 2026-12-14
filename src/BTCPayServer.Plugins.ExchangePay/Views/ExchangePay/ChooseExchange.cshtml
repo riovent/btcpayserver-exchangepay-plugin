@@ -1,0 +1,24 @@
+@model ExchangeChoiceViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Add an exchange account"]).SetCategory(WellKnownCategories.Store));
+}
+
+<div class="sticky-header align-items-start">
+    <div class="d-flex flex-column gap-1 flex-grow-1">
+        <h2 class="mb-0">@ViewData["Title"]</h2>
+        <p class="text-secondary mb-0" text-translate="true">Choose the exchange where the account is. The next page asks for an API key of that account.</p>
+    </div>
+    <a asp-action="Accounts" asp-route-storeId="@Model.StoreId" class="btn btn-secondary" role="button" text-translate="true">Back to the accounts</a>
+</div>
+<partial name="_StatusMessage" />
+
+<div class="row">
+    <div class="col-xl-8 col-xxl-constrain">
+        <div class="list-group">
+            @foreach (var exchange in Model.Exchanges)
+            {
+                <a asp-action="NewAccount" asp-route-storeId="@Model.StoreId" asp-route-exchange="@exchange.Id" class="list-group-item list-group-item-action" id="Exchange-@exchange.Id">@exchange.Name</a>
+            }
+        </div>
+    </div>
+</div>

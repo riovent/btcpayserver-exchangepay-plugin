@@ -1,0 +1,714 @@
+@using System.Globalization
+@using BTCPayServer.Plugins.ExchangePay.Controllers
+@using BTCPayServer.Plugins.ExchangePay.Hosting
+@using BTCPayServer.Plugins.ExchangePay.Rates
+@using BTCPayServer.Plugins.ExchangePay.Services
+@using ExchangePay.Core
+@using ExchangePay.Core.Reservations
+@model OverviewViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["ExchangePay overview"]).SetCategory(WellKnownCategories.Store));
+
+    // BTCPay Server has one switch between local and relative times per page: it sits in the heading of a
+    // time column and changes every time on the page. The first table that shows a time gets it.
+    var timeSwitchPlaced = false;
+
+    // What a row says the server is doing about the payment is only said where a read of the server's own
+    // still returns the deposit: one for its sake, or one for an invoice that can be paid on the account.
+    // Otherwise nothing does it until a person reads the deposit again.
+    string StateText(UnfinishedDeposit deposit) => deposit.State switch
+    {
+        DepositState.Settled => deposit.Outlook.ByItself
+            ? StringLocalizer["Final at the exchange; the invoice's payment is being brought up to date"].Value
+            : StringLocalizer["Final at the exchange; the invoice's payment still has to be brought up to date"].Value,
+        DepositState.Failed => deposit.Outlook.ByItself
+            ? StringLocalizer["Rejected or returned by the exchange; the invoice still counts its payment, and that is being corrected"].Value
+            : StringLocalizer["Rejected or returned by the exchange; the invoice still counts its payment"].Value,
+        DepositState.Held => StringLocalizer["Held by the exchange until the account's owner acts"].Value,
+        DepositState.Processing => StringLocalizer["Credited, not final yet"].Value,
+        _ => StringLocalizer["Not credited by the exchange yet"].Value
+    };
+
+    // A rate is shown with four decimals, and with as many more as it takes to show six digits that count.
+    // A price can be far below one unit of the currency, so it is not cut to the currency's own decimals,
+    // and a rate that is above zero is never shown as 0. The same rule holds on both sides of 1.
+    string Number(decimal value)
+    {
+        var decimals = 4;
+        for (var scaled = value; scaled > 0m && scaled < 10m && decimals < 28; scaled *= 10m)
+            decimals++;
+        return Math.Round(value, decimals).ToString("0.############################", CultureInfo.InvariantCulture);
+    }
+
+    string Amount(decimal value) => DepositText.Amount(value);
+
+    // Beside an account that still holds an invoice and gets no new one.
+    string NoNewInvoices(HeldAccountLimit limit, string asset) => limit switch
+    {
+        HeldAccountLimit.Disabled => StringLocalizer["Disabled: no new invoice is sent to it"].Value,
+        HeldAccountLimit.KeyRefused => StringLocalizer["Its key does not work: no new invoice is sent to it"].Value,
+        HeldAccountLimit.AssetNotTaken => StringLocalizer["No new {0} invoice is sent to it: it takes {0} on no network this store accepts", asset].Value,
+        _ => StringLocalizer["No new invoice is sent to it"].Value
+    };
+}
+
+<div class="sticky-header align-items-start">
+    <div class="d-flex flex-column gap-1 flex-grow-1">
+        <h2 class="mb-0">@ViewData["Title"]</h2>
+        <p class="text-secondary mb-0" text-translate="true">What keeps this store from being paid, what waits for you, and how its exchange accounts stand right now.</p>
+    </div>
+</div>
+<partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Overview")" />
+<partial name="_StatusMessage" />
+
+@* ---- What is missing ---- *@
+@* An invoice gets every asset the store has settings for and has not switched off, whether an account takes
+   it or not: the account is looked for when a payer picks the asset. So none of these lines says that
+   invoices do not show an asset; they say what happens to the payer who picks it. *@
+@if (Model.Setup is null)
+{
+    <div class="alert alert-warning" role="alert" id="SetupUnread" text-translate="true">Whether this store is set up could not be read just now. Reload the page to try again.</div>
+}
+else
+{
+    @if (Model.Setup.InvoicesRefused)
+    {
+        <div class="alert alert-danger" role="alert" id="InvoicesRefused">
+            <span text-translate="true">BTCPay Server creates no invoice for this store right now. It answers "To create an invoice, you need to setup a wallet first", because the store has no payment method that is switched on. An asset you accept here is such a payment method; no wallet is needed.</span>
+        </div>
+    }
+    @foreach (var item in Model.Setup.Items)
+    {
+        <div class="alert alert-warning" role="alert" data-setup="@item.Problem" data-asset="@item.Asset">
+            @switch (item.Problem)
+            {
+                case SetupProblem.NoAccount:
+                    <span text-translate="true">No exchange account is connected yet, so no payment can arrive through ExchangePay.</span>
+                    <a asp-controller="UIExchangePayAccounts" asp-action="NewAccount" asp-route-storeId="@Model.StoreId" class="alert-link" text-translate="true">Connect an account</a>
+                    break;
+                case SetupProblem.NoReceivingAccount:
+                    <span text-translate="true">None of this store's accounts can receive right now: they are disabled, or their key does not work. Until one can, no new invoice can be paid through ExchangePay: a payer who picks one of its assets gets no address to pay to.</span>
+                    <a asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@Model.StoreId" class="alert-link" text-translate="true">Look at the accounts</a>
+                    break;
+                case SetupProblem.NoAsset:
+                    <span text-translate="true">No asset is accepted, so no new invoice can be paid through ExchangePay.</span>
+                    <a asp-controller="UIExchangePayAssets" asp-action="Assets" asp-route-storeId="@Model.StoreId" class="alert-link" text-translate="true">Accept an asset</a>
+                    break;
+                case SetupProblem.AssetUnreadable:
+                    <span>@StringLocalizer["The saved settings of {0} can't be read. Until they are saved again, a payer who picks {0} in a checkout gets no new address to pay to. Open the asset and save it again.", item.Asset!]</span>
+                    <a asp-controller="UIExchangePayAssets" asp-action="EditAsset" asp-route-storeId="@Model.StoreId" asp-route-asset="@item.Asset" class="alert-link">@StringLocalizer["Open {0}", item.Asset!]</a>
+                    break;
+                case SetupProblem.AssetWithoutAccount:
+                    <span>@StringLocalizer["{0} is accepted, but none of the accounts that can receive takes it right now. A new invoice can still show {0} in its checkout, but a payer who picks it there gets no address to pay to.", item.Asset!]</span>
+                    <a asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@Model.StoreId" class="alert-link" text-translate="true">Look at the accounts</a>
+                    break;
+                case SetupProblem.AssetWithoutNetwork:
+                    <span>@StringLocalizer["{0} is accepted, but every network it could be paid on is switched off for this store. A new invoice can still show {0} in its checkout, but a payer who picks it there gets no address to pay to.", item.Asset!]</span>
+                    <a asp-controller="UIExchangePayAssets" asp-action="EditAsset" asp-route-storeId="@Model.StoreId" asp-route-asset="@item.Asset" class="alert-link">@StringLocalizer["Choose the networks of {0}", item.Asset!]</a>
+                    break;
+            }
+        </div>
+    }
+}
+
+@* ---- Deposits ---- *@
+<h3 class="mt-4 mb-3" text-translate="true">Deposits</h3>
+@if (Model.Deposits is not { } deposits)
+{
+    <p class="text-secondary" id="DepositsUnread" text-translate="true">The deposits could not be read just now. Reload the page to try again.</p>
+}
+else
+{
+    <p id="WaitingDeposits">
+        @if (deposits.Waiting > 0)
+        {
+            <a asp-controller="UIExchangePayDeposits" asp-action="Deposits" asp-route-storeId="@Model.StoreId">@StringLocalizer["{0} deposit(s) wait for your decision", deposits.Waiting]</a>
+            <span text-translate="true">because no invoice was credited with them. Credit each one to an invoice, or set it aside when it is not a payment.</span>
+        }
+        else
+        {
+            <span text-translate="true">No deposit waits for a decision.</span>
+        }
+    </p>
+    @if (deposits.Unwritten > 0)
+    {
+        <p id="UnwrittenDeposits">
+            <a asp-controller="UIExchangePayDeposits" asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@DepositLists.Unwritten">@StringLocalizer["{0} deposit(s) of an invoice wait for their payment", deposits.Unwritten]</a>:
+            <span>@StringLocalizer["such a deposit is final at the exchange, and this server has no record of its payment on the invoice. The payment is written from what is stored: the server tries that by itself during the {0} days after it first read the deposit, and the deposit's page offers it at any time.", DepositWatcher.FollowLimit.Days]</span>
+            @if (deposits.UnwrittenLeftAlone > 0)
+            {
+                <span class="text-warning" id="UnwrittenLeftAlone">@StringLocalizer["For {0} of them that time is over. A read of the account for an invoice that can be paid there still tries when it returns such a deposit. Otherwise the payment is written only when you open the deposit and write it there.", deposits.UnwrittenLeftAlone]</span>
+            }
+        </p>
+    }
+    @if (deposits.Unfinished > 0)
+    {
+        <p id="UnfinishedDeposits">
+            <a href="#UnfinishedRows">@StringLocalizer["{0} deposit(s) of an invoice wait for an answer of the exchange", deposits.Unfinished]</a>:
+            <span>@StringLocalizer["what the invoice gets for such a deposit can still change, because the exchange had not finished the deposit when it was last read, or the payment on record is not the one that the exchange's last answer calls for. Only a read of the account that returns the deposit changes what is recorded. The server makes such a read about every {0} minutes during the {1} days after it first read the deposit, as long as the exchange dates the deposit within the last {2} days and a key of the account works.", (int)DepositWatcher.FollowInterval.TotalMinutes, DepositWatcher.FollowLimit.Days, DepositWatcher.FollowReach.Days]</span>
+            @if (deposits.NotFollowed > 0)
+            {
+                <span class="text-warning" id="NotFollowed">@StringLocalizer["For {0} of them the server makes no such read any more. A read of the account for an invoice that can be paid there still asks about such a deposit when it reaches back to it. Each of them can be read again on its own page while the store has the account with a working key.", deposits.NotFollowed]</span>
+            }
+        </p>
+        <div class="table-responsive-md">
+            <table class="table table-hover mb-0" id="UnfinishedRows">
+                <thead>
+                <tr>
+                    @if (!timeSwitchPlaced)
+                    {
+                        timeSwitchPlaced = true;
+                        <vc:date-column column-name="@StringLocalizer["First read"].Value" />
+                    }
+                    else
+                    {
+                        <th class="date-col" text-translate="true">First read</th>
+                    }
+                    <th text-translate="true">Account</th>
+                    <th class="text-end" text-translate="true">Amount</th>
+                    <th text-translate="true">At the exchange</th>
+                    <th text-translate="true">Invoice</th>
+                    <th text-translate="true">What the server does by itself</th>
+                    <th class="actions-col" text-translate="true">Actions</th>
+                </tr>
+                </thead>
+                <tbody>
+                @foreach (var deposit in deposits.Newest)
+                {
+                    <tr data-deposit-id="@deposit.Id">
+                        <td class="date-col">@deposit.FirstSeen.ToBrowserDate()</td>
+                        <td class="text-break">
+                            @if (deposit.AccountLabel is { } label)
+                            {
+                                @label
+                                <div class="small text-secondary">@deposit.ExchangeName</div>
+                            }
+                            else
+                            {
+                                @deposit.ExchangeName
+                            }
+                        </td>
+                        <td class="text-end text-nowrap"><span data-sensitive>@Amount(deposit.Amount) @deposit.Asset</span></td>
+                        <td>@StateText(deposit)</td>
+                        <td class="text-break"><a asp-controller="UIInvoice" asp-action="Invoice" asp-route-invoiceId="@deposit.InvoiceId">@deposit.InvoiceId</a></td>
+                        <td class="@(deposit.Outlook.ByItself ? null : "text-warning")"><partial name="/Views/ExchangePay/_DepositOutlook.cshtml" model="deposit.Outlook" /></td>
+                        <td class="actions-col"><a asp-controller="UIExchangePayDeposits" asp-action="Deposit" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" text-translate="true">Open</a></td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        </div>
+        @if (deposits.Unfinished > deposits.Newest.Count)
+        {
+            <p class="text-secondary mt-2" id="UnfinishedMore">
+                <span>@StringLocalizer["These are the newest {0}.", deposits.Newest.Count]</span>
+                <a asp-controller="UIExchangePayDeposits" asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@DepositLists.Unfinished" text-translate="true">All of them are in the list "Waiting for the exchange"</a>
+            </p>
+        }
+    }
+}
+
+@* ---- Rates ---- *@
+@if (Model.Rates is null)
+{
+    <h3 class="mt-5 mb-3" text-translate="true">Rates</h3>
+    <p class="text-secondary" id="RatesUnread" text-translate="true">The store's rate rules could not be read just now. Reload the page to try again.</p>
+}
+else if (Model.Rates is { Assets.Count: > 0 } rates)
+{
+    <h3 class="mt-5 mb-3" text-translate="true">Rates</h3>
+    <p>
+        <span>@StringLocalizer["An invoice needs a rate for the asset its payer picks. BTCPay Server works it out with this store's rate rules; the store's default currency is {0}.", rates.Currency]</span>
+        <a asp-controller="UIStores" asp-action="Rates" asp-route-storeId="@Model.StoreId" text-translate="true">The store's rate rules</a>
+    </p>
+    @if (rates.Scripted)
+    {
+        <div class="alert alert-warning" role="alert" id="ScriptedRates">
+            <p>@StringLocalizer["This store's rate rules are a script you wrote (\"Advanced rate rule scripting\" in the store's rate settings). BTCPay Server then uses your script alone: the rules that price the assets of the exchanges by default are not used. Make sure the script has a rule for every asset this store accepts ({0}) that leads to the currency of your invoices, and that the rate source each rule names has that market.", string.Join(", ", rates.Assets)]</p>
+            @* Only rules that were really registered on this server are shown: see RateExampleViewModel. *@
+            @if (rates.Example is { } example)
+            {
+                @switch (example.Pricing)
+                {
+                    case DefaultPricing.Registered:
+                        @if (example.Others.Count == 0)
+                        {
+                            <p class="mb-1" id="ExampleLead">@StringLocalizer["Without a script, {0} gets its rate from the default rules. ExchangePay registered these, which price {0}:", example.Asset]</p>
+                        }
+                        else
+                        {
+                            <p class="mb-1" id="ExampleLead">@StringLocalizer["Without a script, {0} gets its rate from the default rules. ExchangePay registered these for it:", example.Asset]</p>
+                        }
+                        <pre class="mb-2"><code>@(string.Join("\n", example.Rules))</code></pre>
+                        @if (example.Others.Count > 0)
+                        {
+                            <p class="mb-2" id="ExampleOthers">@StringLocalizer["Other default rules on this server have a rule for {0} as well, so for some pairs BTCPay Server may use one of those instead of one of these.", string.Join(", ", example.Others)]</p>
+                        }
+                        @if (example.AnchorElsewhere)
+                        {
+                            <p class="mb-2" id="AnchorElsewhere">@StringLocalizer["The rate of {0} in them comes from default rules that were on this server before ExchangePay's.", ExchangePayDefaultRules.Anchor]</p>
+                        }
+                        else
+                        {
+                            <p class="mb-2" id="ExampleThroughBitcoin" text-translate="true">They go through the rate of BTC, so a script that uses them needs a rule for BTC as well.</p>
+                        }
+                        break;
+                    case DefaultPricing.Elsewhere:
+                        <p class="mb-2" id="ExampleElsewhere">@StringLocalizer["Without a script, {0} gets its rate from the default rules. ExchangePay registered none for it: BTCPay Server's own default rules, or another plugin's, price {0}.", example.Asset]</p>
+                        break;
+                    default:
+                        <p class="mb-2" id="NoExample">@StringLocalizer["ExchangePay could register no default rule for {0}, so there is none to show here.", example.Asset]</p>
+                        break;
+                }
+            }
+            @if (rates.DefaultsBehind)
+            {
+                <p class="mb-0" id="DefaultsBehind" text-translate="true">The store's fallback rates are not a script: when your script gives no rate, BTCPay Server asks them, and they do use the default rules.</p>
+            }
+        </div>
+    }
+    @if (rates.Checked is { } answers)
+    {
+        <div class="table-responsive-md">
+            <table class="table table-hover mb-0" id="RateResults">
+                <thead>
+                <tr>
+                    <th text-translate="true">Asset</th>
+                    <th text-translate="true">Rate right now</th>
+                </tr>
+                </thead>
+                <tbody>
+                @foreach (var answer in answers)
+                {
+                    <tr data-asset="@answer.Asset" data-rate-ok="@(answer.Ok ? "true" : "false")">
+                        <td>@answer.Asset</td>
+                        <td>
+                            @if (answer.Ok)
+                            {
+                                <span>@StringLocalizer["1 {0} = {1} {2}", answer.Asset, Number(answer.Rate!.Value), answer.Currency]</span>
+                            }
+                            else
+                            {
+                                @switch (answer.Problem)
+                                {
+                                    case RateProblem.NoRule:
+                                        <span class="text-danger">@StringLocalizer["No rate: no rate rule covers {0}. An invoice can't be paid with {1} until the store's rate rules have one.", string.Join(", ", answer.MissingRules), answer.Asset]</span>
+                                        break;
+                                    case RateProblem.NoPrice:
+                                        <span class="text-danger" text-translate="true">No rate right now.</span>
+                                        @foreach (var missing in answer.MissingPrices)
+                                        {
+                                            <span class="text-danger">@StringLocalizer["The rate source {0} gave no price for {1}.", missing.Source, missing.Pair]</span>
+                                        }
+                                        @foreach (var source in answer.FailedSources)
+                                        {
+                                            <span class="text-danger">@StringLocalizer["The rate source {0} could not be asked.", source]</span>
+                                        }
+                                        break;
+                                    case RateProblem.BadRule:
+                                        <span class="text-danger" text-translate="true">No rate: the rate rule can't be worked out, or it comes to nothing above zero.</span>
+                                        break;
+                                    default:
+                                        @if (answer.TimedOut)
+                                        {
+                                            <span class="text-warning">@StringLocalizer["Could not be checked: no answer within {0} seconds. The rate sources are still being asked, so check again in a moment.", rates.LimitSeconds]</span>
+                                        }
+                                        else
+                                        {
+                                            <span class="text-warning" text-translate="true">Could not be checked: asking for the rate failed.</span>
+                                        }
+                                        break;
+                                }
+                                @if (answer.Rule is { } rule)
+                                {
+                                    <div class="small text-secondary"><span text-translate="true">The rule that was used:</span> <code>@rule</code></div>
+                                }
+                            }
+                        </td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        </div>
+    }
+    else
+    {
+        @foreach (var unpriced in rates.Unpriced)
+        {
+            <div class="alert alert-danger" role="alert" data-unpriced="@unpriced.Asset">
+                @if (unpriced.Problem == RateProblem.NoRule)
+                {
+                    <span>@StringLocalizer["{0} has no rate: no rate rule covers {1}. An invoice can't be paid with {0} until the store's rate rules have one.", unpriced.Asset, string.Join(", ", unpriced.MissingRules)]</span>
+                }
+                else
+                {
+                    <span>@StringLocalizer["{0} has no rate: its rate rule can't be worked out.", unpriced.Asset]</span>
+                }
+                @if (unpriced.Rule is { } rule)
+                {
+                    <div class="small"><span text-translate="true">The rule that would be used:</span> <code>@rule</code></div>
+                }
+            </div>
+        }
+    }
+    <form method="post" asp-action="CheckRates" asp-route-storeId="@Model.StoreId" class="mt-3" id="CheckRatesForm">
+        <button type="submit" class="btn btn-secondary" id="CheckRates">@(rates.Checked is null ? StringLocalizer["Check the rates now"] : StringLocalizer["Check the rates again"])</button>
+        <div class="form-text">@StringLocalizer["Asks BTCPay Server for the rate of every accepted asset the way a new invoice does, and waits at most {0} seconds for the answers. This page does not ask by itself, because every check sends requests to the rate sources.", rates.LimitSeconds]</div>
+    </form>
+}
+
+@* ---- Accounts ---- *@
+<h3 class="mt-5 mb-3" text-translate="true">Accounts</h3>
+@if (Model.Accounts is not { } accounts)
+{
+    <p class="text-secondary" id="AccountsUnread" text-translate="true">The accounts could not be read just now. Reload the page to try again.</p>
+}
+else if (accounts.Count == 0)
+{
+    <p class="text-secondary" id="NoAccounts" text-translate="true">No exchange account is connected.</p>
+}
+else
+{
+    var anyPush = accounts.Any(a => a.Push is not null);
+    <div class="table-responsive-md">
+        <table class="table table-hover mb-0" id="AccountStates">
+            <thead>
+            <tr>
+                <th text-translate="true">Account</th>
+                <th text-translate="true">Status</th>
+                <th class="date-col" text-translate="true">Assets and networks read</th>
+                @if (!timeSwitchPlaced)
+                {
+                    timeSwitchPlaced = true;
+                    <vc:date-column column-name="@StringLocalizer["Deposits last read"].Value" />
+                }
+                else
+                {
+                    <th class="date-col" text-translate="true">Deposits last read</th>
+                }
+                @if (anyPush)
+                {
+                    <th text-translate="true">Push connection</th>
+                }
+                <th text-translate="true">Last problem</th>
+            </tr>
+            </thead>
+            <tbody>
+            @foreach (var account in accounts)
+            {
+                // The status says of an account with such a key that it is not read, so no other cell says that it is.
+                var isRead = !account.KeyRefused && !account.KeyUnreadable;
+                <tr data-account-id="@account.Id">
+                    <td class="text-break">
+                        <a asp-controller="UIExchangePayAccounts" asp-action="EditAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id">@account.Label</a>
+                        <div class="small text-secondary">@account.ExchangeName</div>
+                    </td>
+                    <td>
+                        @if (!account.Enabled)
+                        {
+                            <span class="badge bg-secondary" text-translate="true">Disabled</span>
+                        }
+                        else if (!account.KeyRefused && !account.KeyUnreadable)
+                        {
+                            <span class="badge bg-success" text-translate="true">Enabled</span>
+                        }
+                        @* A key that can't be read is also marked as refused once a read was tried: the exchange never saw it. *@
+                        @if (account.KeyUnreadable)
+                        {
+                            <span class="badge bg-danger" text-translate="true">Key unreadable</span>
+                            <div class="small text-secondary" text-translate="true">The stored key can't be read on this server, so the account is not read. Enter the key again.</div>
+                        }
+                        else if (account.KeyRefused)
+                        {
+                            <span class="badge bg-danger" text-translate="true">Key refused</span>
+                            <div class="small text-secondary" text-translate="true">The account is not read until its key is saved again.</div>
+                        }
+                    </td>
+                    <td class="date-col">
+                        @if (account.CatalogueAt is { } catalogueAt)
+                        {
+                            @catalogueAt.ToBrowserDate()
+                        }
+                        else
+                        {
+                            <span class="text-secondary" text-translate="true">never</span>
+                        }
+                        @if (account.CatalogueFailed)
+                        {
+                            <div class="small text-danger" data-catalogue-failed="true" text-translate="true">The last try to read them failed; the last problem says why.</div>
+                        }
+                        @if (!account.CatalogueKept)
+                        {
+                            <div class="small text-secondary" text-translate="true">Not read again by itself while the account can't receive.</div>
+                        }
+                    </td>
+                    <td class="date-col">
+                        @if (account.LastReadAt is { } lastRead)
+                        {
+                            @lastRead.ToBrowserDate()
+                        }
+                        else
+                        {
+                            <span class="text-secondary" text-translate="true">never</span>
+                            @if (isRead)
+                            {
+                                <div class="small text-secondary" text-translate="true">Its deposits are read while an invoice waits on it.</div>
+                            }
+                        }
+                    </td>
+                    @if (anyPush)
+                    {
+                        <td data-push="@(account.Push?.Connection.ToString())">
+                            @if (account.Push is not { } push)
+                            {
+                                @if (isRead)
+                                {
+                                    <span class="text-secondary" text-translate="true">None for this account; it is read on a timer.</span>
+                                }
+                                else
+                                {
+                                    <span class="text-secondary" text-translate="true">None for this account.</span>
+                                }
+                            }
+                            else
+                            {
+                                @switch (push.Connection)
+                                {
+                                    case PushConnection.Connected:
+                                        <span class="badge bg-success" text-translate="true">Connected</span>
+                                        break;
+                                    case PushConnection.Connecting:
+                                        <span class="badge bg-warning" text-translate="true">Not connected</span>
+                                        <div class="small text-secondary" text-translate="true">The server keeps trying to connect.</div>
+                                        break;
+                                    case PushConnection.Paused:
+                                        <span class="badge bg-warning" text-translate="true">Ended</span>
+                                        <div class="small text-secondary">
+                                            @StringLocalizer["The connection ended {0} time(s) in a row.", push.EndedInARow]
+                                            @if (push.NextStart is { } nextStart)
+                                            {
+                                                <span text-translate="true">The next try is not before</span> @nextStart.ToBrowserDate()
+                                            }
+                                            else
+                                            {
+                                                <span text-translate="true">It is tried again shortly.</span>
+                                            }
+                                        </div>
+                                        break;
+                                    case PushConnection.Unavailable:
+                                        <span class="badge bg-danger" text-translate="true">Not started</span>
+                                        <div class="small text-secondary" text-translate="true">No connection could be set up for this account.</div>
+                                        break;
+                                    case PushConnection.Off:
+                                        <span class="text-secondary" text-translate="true">Off while the account's key can't be used.</span>
+                                        break;
+                                    default:
+                                        <span class="text-secondary" text-translate="true">Not open: it is kept only while an invoice waits on the account.</span>
+                                        break;
+                                }
+                                @if (push.Problem is { } problem)
+                                {
+                                    <div class="small text-danger text-break"><span text-translate="true">Last problem:</span> @problem</div>
+                                }
+                            }
+                        </td>
+                    }
+                    <td class="text-break">
+                        @if (account.LastError is { } error)
+                        {
+                            <span class="text-danger">@error</span>
+                            @if (account.LastErrorAt is { } lastErrorAt)
+                            {
+                                <div class="small text-secondary">@lastErrorAt.ToBrowserDate()</div>
+                            }
+                        }
+                    </td>
+                </tr>
+            }
+            </tbody>
+        </table>
+    </div>
+    @if (anyPush)
+    {
+        <p class="text-secondary mt-2 mb-0" id="PushNote" text-translate="true">A push connection only makes the server read an account sooner. With or without it, the deposits of an account whose key works are read on a timer while an invoice waits there.</p>
+    }
+}
+
+@* ---- What is held ---- *@
+<h3 class="mt-5 mb-3" text-translate="true">Accounts in use</h3>
+@if (Model.Load is not { } load)
+{
+    <p class="text-secondary" id="LoadUnread" text-translate="true">The store's settings could not be read just now. Reload the page to try again.</p>
+}
+else
+{
+    var exactAmounts = load.Mode == MatchMode.ExactAmount;
+    <p id="ModeLine" data-mode="@load.Mode" data-scope="@load.Scope">
+        @if (exactAmounts)
+        {
+            <span text-translate="true">Many invoices can wait on one account at the same time; they are told apart by the amount.</span>
+        }
+        else
+        {
+            <span text-translate="true">One invoice holds an account at a time: the account is kept for it until the invoice is paid or ends, and for the time the settings give after that.</span>
+        }
+        @if (load.Scope == LockScope.Network)
+        {
+            <span text-translate="true">An invoice holds the asset on one network where the exchange says on which network every deposit arrived, and on every network elsewhere.</span>
+        }
+        else
+        {
+            <span text-translate="true">An invoice holds the asset on every network of its account.</span>
+        }
+        @* A claim keeps the shape it was made with: the amount or every amount, one network or all of them. *@
+        <span text-translate="true">An invoice that was created before these settings were changed holds its account the way they said then.</span>
+        <a asp-controller="UIExchangePaySettings" asp-action="Settings" asp-route-storeId="@Model.StoreId" text-translate="true">Change this in the settings</a>
+    </p>
+    @if (load.Assets is not { } assetLoads)
+    {
+        <p class="text-secondary" id="ClaimsUnread" text-translate="true">What the accounts hold right now could not be read just now. Reload the page to try again.</p>
+    }
+    else
+    {
+        @foreach (var asset in assetLoads.Where(a => a.Accounts > 0 || a.Held.Count > 0))
+        {
+            // The sentences count the accounts a new invoice can be sent to, and the list shows every account
+            // something is held on. An account can hold an invoice and get no new one (it was disabled, its key
+            // stopped working, it no longer takes the asset), so the ones the list has beyond the count are
+            // named here and marked in the list.
+            var others = asset.Held.Count - asset.Waiting;
+            <div class="mb-4" data-load-asset="@asset.Asset">
+                <h5 class="mb-2">@asset.Asset</h5>
+                <p class="mb-2">
+                    @if (asset.Accounts == 0)
+                    {
+                        <span>@StringLocalizer["No account can be given to a new {0} invoice right now. What is listed here is still held by invoices that got their account earlier.", asset.Asset]</span>
+                    }
+                    else if (asset.Waiting == 0)
+                    {
+                        <span>@StringLocalizer["None of the {0} account(s) that take {1} is held for an invoice: all are free.", asset.Accounts, asset.Asset]</span>
+                    }
+                    else if (exactAmounts)
+                    {
+                        <a href="@("#Held-" + asset.Asset)">@StringLocalizer["{0} invoice(s) of this store hold an account for {1}", asset.Invoices, asset.Asset]</a>
+                        <span>@StringLocalizer["and {0} of {1} account(s) that take {2} are in use.", asset.Waiting, asset.Accounts, asset.Asset]</span>
+                    }
+                    else
+                    {
+                        <a href="@("#Held-" + asset.Asset)">@StringLocalizer["{0} of {1} account(s) are held for a {2} invoice", asset.Waiting, asset.Accounts, asset.Asset]</a><span>.</span>
+                    }
+                    @if (asset.Accounts > 0 && others > 0)
+                    {
+                        <span data-other-held="@others"><a href="@("#Held-" + asset.Asset)">@StringLocalizer["{0} other account(s) are listed below", others]</a><span text-translate="true">: they are still held by invoices that got them earlier, and no new invoice is sent to them.</span></span>
+                    }
+                    @* What a payer reads depends on the networks. With several, the payer chooses one and the
+                       plugin answers that choice, so its words reach the payer. With one, BTCPay Server asks
+                       for the address while it opens the asset and keeps the answer in the invoice's log: the
+                       payer is told nothing and gets no address. An invoice that already holds an account
+                       keeps it either way, and an account is given back some time after its invoice is paid or
+                       ends, as the settings say. *@
+                    @if (asset.Full)
+                    {
+                        <span class="text-warning" data-full="true">
+                            @if (asset.SeveralNetworks)
+                            {
+                                <span>@StringLocalizer["No account is free for one more invoice: its payer is told that all accounts are busy when picking {0}.", asset.Asset]</span>
+                            }
+                            else
+                            {
+                                <span>@StringLocalizer["No account is free for one more invoice: its payer gets no address to pay to when picking {0}.", asset.Asset]</span>
+                            }
+                            <span text-translate="true">An account is free again a set time after the invoice that holds it is paid or ends; the settings say how long.</span>
+                        </span>
+                    }
+                    else if (asset.BusyNetworks.Count > 0)
+                    {
+                        @* Some networks and not all: there are several, so the payer chooses and is answered. *@
+                        <span class="text-warning" data-busy-networks="true">@StringLocalizer["No account is free for one more invoice on: {0}. Its payer is told that all accounts are busy when picking {1} there.", string.Join(", ", asset.BusyNetworks), asset.Asset]</span>
+                    }
+                    else if (asset.Waiting > 0 && !exactAmounts)
+                    {
+                        <span>@StringLocalizer["The next {0} invoice gets a free account.", asset.Asset]</span>
+                    }
+                    @if (exactAmounts && asset.HighestStep is { } step)
+                    {
+                        <span data-step="@step">
+                            <span>@StringLocalizer["Invoices that ask for the same amount at the same time are told apart by a slightly higher amount, one step each. The furthest an invoice that waits now was moved is step {0} of {1}.", step, load.MaxAmountSlots]</span>
+                            @if (asset.SeveralNetworks)
+                            {
+                                <span>@StringLocalizer["A payer whose invoice would need a step beyond {0} is told that all accounts are busy.", load.MaxAmountSlots]</span>
+                            }
+                            else
+                            {
+                                <span>@StringLocalizer["A payer whose invoice would need a step beyond {0} gets no address to pay to.", load.MaxAmountSlots]</span>
+                            }
+                        </span>
+                    }
+                </p>
+                @if (asset.Held.Count > 0)
+                {
+                    <div class="table-responsive-md">
+                        <table class="table table-hover mb-0" id="@("Held-" + asset.Asset)">
+                            <thead>
+                            <tr>
+                                <th text-translate="true">Account</th>
+                                <th text-translate="true">Held by</th>
+                            </tr>
+                            </thead>
+                            <tbody>
+                            @foreach (var held in asset.Held)
+                            {
+                                <tr data-account-id="@held.AccountId" data-new-invoices="@(held.Limit == HeldAccountLimit.None ? "true" : "false")">
+                                    <td class="text-break">
+                                        @if (held.AccountId is { } accountId)
+                                        {
+                                            <a asp-controller="UIExchangePayAccounts" asp-action="EditAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@accountId">@held.Label</a>
+                                            <div class="small text-secondary">@held.ExchangeName</div>
+                                            @if (held.Limit != HeldAccountLimit.None)
+                                            {
+                                                <div class="small text-warning" data-no-new-invoices="@held.Limit">@NoNewInvoices(held.Limit, asset.Asset)</div>
+                                            }
+                                        }
+                                        else
+                                        {
+                                            <span>@StringLocalizer["An account at {0} this store no longer has", held.ExchangeName]</span>
+                                        }
+                                    </td>
+                                    <td>
+                                        @if (held.Own.Count > 0)
+                                        {
+                                            <details open="@(held.Own.Count <= 5)">
+                                                <summary>@StringLocalizer["{0} invoice(s) of this store", held.Own.Count]</summary>
+                                                <ul class="list-unstyled mb-0">
+                                                    @foreach (var claim in held.Own)
+                                                    {
+                                                        <li>
+                                                            <a asp-controller="UIInvoice" asp-action="Invoice" asp-route-invoiceId="@claim.InvoiceId">@claim.InvoiceId</a>
+                                                            @if (claim.NetworkName is { } network)
+                                                            {
+                                                                <span class="text-secondary">@StringLocalizer["on {0}", network]</span>
+                                                            }
+                                                            @if (claim.Amount is { } amount)
+                                                            {
+                                                                <span class="text-secondary" data-sensitive>@StringLocalizer["for exactly {0} {1}", Amount(amount), asset.Asset]</span>
+                                                            }
+                                                        </li>
+                                                    }
+                                                </ul>
+                                            </details>
+                                        }
+                                        @if (held.OtherStore)
+                                        {
+                                            <div data-other-store="true" text-translate="true">In use by another store</div>
+                                        }
+                                    </td>
+                                </tr>
+                            }
+                            </tbody>
+                        </table>
+                    </div>
+                }
+            </div>
+        }
+    }
+}

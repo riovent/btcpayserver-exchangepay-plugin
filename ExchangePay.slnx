@@ -1,0 +1,17 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="Debug" />
+    <BuildType Name="Release" />
+  </Configurations>
+  <Folder Name="/src/">
+    <Project Path="src/BTCPayServer.Plugins.ExchangePay/BTCPayServer.Plugins.ExchangePay.csproj" />
+    <Project Path="src/ExchangePay.Core/ExchangePay.Core.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/ExchangePay.StandIn/ExchangePay.StandIn.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/BTCPayServer.Plugins.ExchangePay.Tests/BTCPayServer.Plugins.ExchangePay.Tests.csproj" />
+    <Project Path="tests/ExchangePay.Core.Tests/ExchangePay.Core.Tests.csproj" />
+  </Folder>
+</Solution>

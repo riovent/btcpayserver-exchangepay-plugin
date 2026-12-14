@@ -1,0 +1,65 @@
+@model KeyTestViewModel
+@{
+    var css = !Model.Ok ? "danger" : Model.MoreRightsThanNeeded || Model.Warnings.Count > 0 ? "warning" : "success";
+    string Answer(bool? value) => value switch
+    {
+        true => StringLocalizer["yes"].Value,
+        false => StringLocalizer["no"].Value,
+        _ => StringLocalizer["the exchange does not say"].Value
+    };
+}
+<div class="alert alert-@css mb-4" role="alert" id="KeyTestOutcome">
+    <h5 class="alert-heading">
+        @if (Model.NothingToTest)
+        {
+            <span text-translate="true">There is no key to test yet.</span>
+        }
+        else if (Model.Ok)
+        {
+            <span text-translate="true">The key works.</span>
+        }
+        else
+        {
+            <span text-translate="true">This key can't be used.</span>
+        }
+    </h5>
+    @if (!Model.NothingToTest)
+    {
+        <p class="mb-2">
+            @if (Model.TestedSavedKey)
+            {
+                <span text-translate="true">The saved key was tested.</span>
+            }
+            else
+            {
+                <span text-translate="true">The key you typed was tested. It was not saved, and the page does not keep it: type it again to save it.</span>
+            }
+        </p>
+    }
+    @foreach (var error in Model.Errors)
+    {
+        <p class="mb-2 fw-semibold">@error</p>
+    }
+    @if (Model.HasReport)
+    {
+        <ul class="mb-2">
+            <li><span text-translate="true">Read the account and its deposits:</span> @Answer(Model.CanRead)</li>
+            <li><span text-translate="true">Trade:</span> @Answer(Model.CanTrade)</li>
+            <li><span text-translate="true">Withdraw:</span> @Answer(Model.CanWithdraw)</li>
+            <li><span text-translate="true">Only usable from fixed IP addresses:</span> @Answer(Model.IpRestricted)</li>
+        </ul>
+    }
+    @if (Model.MoreRightsThanNeeded)
+    {
+        <p class="mb-2 fw-semibold" id="KeyTestMoreRights" text-translate="true">This key can do more than receiving payments needs. Reading the account is enough. A key that can only read is safer: if it leaks, nobody can move your money with it.</p>
+    }
+    @if (Model.Warnings.Count > 0)
+    {
+        <ul class="mb-0">
+            @foreach (var warning in Model.Warnings)
+            {
+                <li>@warning</li>
+            }
+        </ul>
+    }
+</div>

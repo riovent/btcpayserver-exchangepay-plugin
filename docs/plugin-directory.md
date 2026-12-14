@@ -1,0 +1,73 @@
+# Texts for BTCPay Server's plugin directory
+
+This page is for the maintainer. It holds what is typed into the plugin's entry in BTCPay Server's
+plugin directory. The texts describe the plugin as it is in this repository: read every sentence
+against the plugin again before a release, and change the text here first.
+
+## The entry
+
+| Field | Value |
+| --- | --- |
+| Plugin slug | `exchangepay` |
+| Plugin Title | `ExchangePay` |
+| Git repository | `https://github.com/riovent/btcpayserver-exchangepay-plugin` |
+| Git branch or tag | `main` |
+| Directory to the plugin's project | `src/BTCPayServer.Plugins.ExchangePay` |
+| Dotnet build configuration | `Release` |
+| Documentation link | `https://github.com/riovent/btcpayserver-exchangepay-plugin/blob/main/README.md` |
+| Logo | `docs/images/exchangepay-logo.svg` from this repository |
+| Require GPG verification for plugin releases | on ([releasing.md](releasing.md) has the steps) |
+
+The plugin's identifier, name and version are not typed in: the directory reads them from the
+build. They come from the project file
+(`src/BTCPayServer.Plugins.ExchangePay/BTCPayServer.Plugins.ExchangePay.csproj`), and the BTCPay
+Server versions the plugin runs with from `ExchangePayPlugin.cs`. The project file also holds a
+one-line description; the directory shows it only while the entry has no description of its own.
+
+## Short description
+
+For the page that creates the entry, which takes 500 characters at most.
+
+```
+Accept crypto payments in BTCPay Server straight into your own exchange accounts. At checkout the payer picks an asset and a network and pays to a deposit address of your exchange account.
+```
+
+## Description
+
+For the entry's settings page. The directory shows this text as one paragraph: line breaks are not
+kept, and nothing is formatted. Its list of plugins shows the first 300 characters. So the text is
+plain sentences without lists, and its first two sentences say what the plugin is. BTCPay Server's
+own plugin pages show the directory's pages, so the text looks the same there.
+
+```
+Accept crypto payments in BTCPay Server straight into your own exchange accounts. At checkout the payer picks an asset and a network and pays to a deposit address of your exchange account. BTCPay records the payment when the exchange reports the deposit, and the payment is settled when the exchange calls the deposit final. No extra wallet and no node are needed for these assets. Your funds stay in your exchange account: the plugin never moves them.
+
+Supported exchanges: Binance, OKX, Bybit, Gate, KuCoin, Kraken, Coinbase, Crypto.com, WhiteBIT, Bitstamp (experimental) and Bitget. You connect an account with an API key. The page that adds an account says which rights each exchange needs for receiving payments, and it tests the key. Keys are stored encrypted on your server.
+
+A store can connect several accounts, also several at the same exchange, and chooses which assets and networks it accepts. Payments are told apart in one of two ways. One invoice per account is the default: an invoice holds an account for its asset until the invoice ends, so partial payments and overpayments work. With many invoices per account, each invoice is asked for a slightly different amount, and the payer has to send the amount shown. Deposits that matched no invoice wait on a page of their own, where you can credit one to an invoice by hand.
+
+Rates come from BTCPay, and the exchanges' public tickers are used only for assets BTCPay has no rate for. The plugin follows your store's invoice expiry, payment tolerance and monitoring time. It learns about deposits by push where the exchange offers it, and it reads the deposit history at intervals in any case.
+
+Make one small test payment at each exchange you connect before you rely on it. The documentation has the setup, the key rights for each exchange and the limits. Requires BTCPay Server 2.5.0 or later. Open source under the MIT licence.
+```
+
+## Release note
+
+For the listing request, which takes 200 characters at most. The request's page fills this field
+with the description above; replace it with this text.
+
+```
+ExchangePay lets BTCPay Server stores take crypto payments straight into their own exchange accounts. The payer picks an asset and a network. 11 exchanges, no extra wallet or node needed.
+```
+
+## What the listing request asks for
+
+The directory takes a listing request only when all of this is there:
+
+- the entry's settings hold a description, the git repository, the documentation link, a video
+  address and a logo
+- every owner of the entry has a verified e-mail address, GitHub account and Nostr key
+- a version has been released, and not as a pre-release
+- the request names the release note, a link to the owner's own message in BTCPay Server's Telegram
+  group (it starts with `https://t.me/btcpayserver/`) and a link to a public review by someone who
+  tested the plugin

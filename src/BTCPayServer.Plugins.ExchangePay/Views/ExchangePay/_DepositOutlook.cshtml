@@ -1,0 +1,44 @@
+@using BTCPayServer.Plugins.ExchangePay.Hosting
+@using BTCPayServer.Plugins.ExchangePay.Services
+@model DepositOutlook
+@* What the server does by itself about one deposit that waits for its payment or for a read of its
+   account. Every list that has such a row prints this, so a deposit reads the same wherever it is listed. *@
+@{
+    // Why the server makes no try or read of its own for a deposit that waits for one.
+    var leftAlone = Model.LeftAlone switch
+    {
+        DepositLeftAlone.DatedTooFarBack => StringLocalizer["the exchange dates the deposit more than {0} days back", DepositWatcher.FollowReach.Days].Value,
+        DepositLeftAlone.NoWorkingKey => StringLocalizer["no key of the account works"].Value,
+        _ => StringLocalizer["it first read the deposit {0} days ago or earlier", DepositWatcher.FollowLimit.Days].Value
+    };
+}
+@if (Model.Need == DepositNeed.Payment)
+{
+    if (Model.Until is { } triedUntil)
+    {
+        <span text-translate="true">Tries to write the payment until</span> @triedUntil.ToBrowserDate()
+    }
+    else if (Model.WithInvoiceReads)
+    {
+        <span>@StringLocalizer["Makes no try of its own: {0}. Its reads of the account for an invoice that can be paid there still try.", leftAlone]</span>
+    }
+    else
+    {
+        <span>@StringLocalizer["Makes no try of its own: {0}.", leftAlone]</span>
+    }
+}
+else if (Model.Need == DepositNeed.Read)
+{
+    if (Model.Until is { } followedUntil)
+    {
+        <span text-translate="true">Asks the exchange about it until</span> @followedUntil.ToBrowserDate()
+    }
+    else if (Model.WithInvoiceReads)
+    {
+        <span>@StringLocalizer["Makes no read for its sake: {0}. Its reads of the account for an invoice that can be paid there still ask about it.", leftAlone]</span>
+    }
+    else
+    {
+        <span>@StringLocalizer["Makes no read for its sake: {0}.", leftAlone]</span>
+    }
+}

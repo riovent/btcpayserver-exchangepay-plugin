@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!--
+    A stand-in for one exchange, for the people who work on the plugin: it answers on this machine what
+    the plugin's Bitstamp client asks, so that a whole payment can be run inside BTCPay Server without an
+    exchange account. It is no part of the plugin and is not packed with it. How it is used: Program.cs.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>14</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>ExchangePay.StandIn</RootNamespace>
+    <AssemblyName>ExchangePay.StandIn</AssemblyName>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,172 @@
+# Builds the plugin together with the BTCPay Server sources it is written against (the submodule) and
+# runs both test suites, the plugin's against a PostgreSQL 16 server. Then it builds and packs the
+# plugin with the same commands BTCPay Server's plugin directory uses, so that a change that would
+# break the directory's build is seen here first.
+#
+# It runs for pushes and pull requests to main, and when it is started by hand. While the repository
+# is private the job does its work only when it is started by hand: a push or a pull request then
+# ends as a skipped job, which uses none of the account's Actions minutes.
+#
+# The workflow uses GitHub's own actions only, each pinned to a commit. It reads the repository and
+# nothing else: no secret is used, and nothing is published or uploaded.
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+
+jobs:
+  build-and-test:
+    name: Build and test
+    # toJSON makes a missing value count as "not public".
+    if: github.event_name == 'workflow_dispatch' || toJSON(github.event.repository.private) == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - name: Check out the plugin and BTCPay Server
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up the .NET SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Build BTCPay Server
+        run: dotnet build submodules/btcpayserver/BTCPayServer/BTCPayServer.csproj -c Debug -nologo -v q
+
+      - name: Build the plugin and its tests
+        run: dotnet build ExchangePay.slnx -nologo -v q
+
+      - name: Test the core
+        working-directory: tests/ExchangePay.Core.Tests
+        run: dotnet test --no-build
+
+      - name: Test the plugin
+        working-directory: tests/BTCPayServer.Plugins.ExchangePay.Tests
+        env:
+          EXCHANGEPAY_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=postgres;Password=postgres
+        run: dotnet test --no-build
+
+      - name: Check that the documents name the key the release workflow signs with
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The fingerprint is written in the release workflow and in the pages that tell people how
+          # to check a download. All of them must name the same key.
+          expected="$(grep -oE 'RELEASE_KEY_FINGERPRINT: [0-9A-F]{40}$' .github/workflows/release.yml | cut -d' ' -f2)"
+          [ -n "$expected" ] || { echo "::error::The release workflow names no release key."; exit 1; }
+          found="$({ grep -shoE '\b[0-9A-F]{40}\b' .github/workflows/release.yml README.md SECURITY.md docs/releasing.md || true; } | sort -u)"
+          [ "$found" = "$expected" ] || { echo "::error::The documents and the release workflow name different release keys."; exit 1; }
+          # The security policy and the notes of a release send people to the README's section
+          # "Checking a download" for the key, and docs/releasing.md names it for the maintainer.
+          # So both pages must name the key, written in one piece, and the README must have that section.
+          for file in README.md docs/releasing.md; do
+            grep -qsF -- "$expected" "$file" \
+              || { echo "::error::$file does not name the release key."; exit 1; }
+          done
+          grep -qsxE '#{1,6} Checking a download' README.md \
+            || { echo "::error::README.md has no section \"Checking a download\". SECURITY.md and the notes of a release point to it."; exit 1; }
+
+      - name: Build and pack the plugin the way the plugin directory does
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=BTCPayServer.Plugins.ExchangePay
+          project="src/$name/$name.csproj"
+          work="$RUNNER_TEMP/pack"
+          mkdir -p "$work/publish" "$work/out"
+
+          # The directory restores from nuget.org alone, publishes the project in Release and hands
+          # the result to BTCPay Server's packer.
+          cat > "$work/NuGet.Config" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" protocolVersion="3" />
+            </packageSources>
+          </configuration>
+          EOF
+          dotnet restore "$project" --property:Configuration=Release --configfile "$work/NuGet.Config"
+          dotnet publish "$project" --configuration Release --output "$work/publish" --no-restore
+
+          # The package is the published folder as it is. It must not say where it was built: a
+          # Release build writes the repository's folder as /_/, in the assembly and in its debug file.
+          if grep -rlaF -- "$GITHUB_WORKSPACE" "$work/publish"; then
+            echo "::error::The published files named above hold the folder the plugin was built in."
+            exit 1
+          fi
+          grep -qaF -- "/_/src/$name/" "$work/publish/$name.dll" \
+            || { echo "::error::The assembly does not name its debug file under /_/, so the folder of the build was not replaced."; exit 1; }
+
+          # The setting that sends accounts to a stand-in exchange is part of a Debug build only. A
+          # package holds nothing of it: neither the setting's key nor its type, as plain text or
+          # as the two-byte text .NET keeps its strings in.
+          for word in exchangepay-standin StandInExchange; do
+            wide="$(printf '%s' "$word" | sed 's/./&\\x00/g')"
+            if grep -rlaF -e "$word" "$work/publish" || grep -rlaP -e "$wide" "$work/publish"; then
+              echo "::error::The published files named above hold \"$word\", which belongs to the stand-in exchange."
+              exit 1
+            fi
+          done
+
+          dotnet run --project submodules/btcpayserver/BTCPayServer.PluginPacker --configuration Release -- \
+            "$work/publish" "$name" "$work/out"
+
+          # Exactly one version was packed, and the package matches its checksums.
+          mapfile -t versions < <(find "$work/out/$name" -mindepth 1 -maxdepth 1 -type d -printf '%f\n')
+          [ "${#versions[@]}" = 1 ] || { echo "::error::Expected one packed version, found ${#versions[@]}."; exit 1; }
+          version="${versions[0]}"
+          packed="$work/out/$name/$version"
+          for file in "$name.btcpay" "$name.btcpay.json" SHA256SUMS; do
+            [ -s "$packed/$file" ] || { echo "::error::The packer did not write $file."; exit 1; }
+          done
+          (cd "$packed" && sha256sum --check --strict SHA256SUMS)
+
+          # The script the release workflow talks to the plugin directory with is tried against a
+          # stand-in directory on this machine. It contacts nothing else and reads no secret.
+          python3 scripts/plugin-directory-release.py --self-test
+
+          # The hash a signed release signs can be worked out from the packed manifest.
+          python3 scripts/plugin-manifest-hash.py --self-test
+          hash="$(python3 scripts/plugin-manifest-hash.py "$packed/$name.btcpay.json")"
+          echo "Packed version $version, manifest hash $hash"
+          {
+            echo "### Packed plugin"
+            echo
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| Version | \`$version\` |"
+            echo "| Manifest hash | \`$hash\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

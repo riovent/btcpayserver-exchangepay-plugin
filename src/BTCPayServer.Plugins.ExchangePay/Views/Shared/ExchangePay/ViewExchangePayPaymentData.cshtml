@@ -1,0 +1,142 @@
+@using BTCPayServer.Models.InvoicingModels
+@using BTCPayServer.Plugins.ExchangePay.Payments
+@using BTCPayServer.Services
+@using BTCPayServer.Services.Invoices
+@using ExchangePay.Core
+@using ExchangePay.Core.Catalog
+@using ExchangePay.Core.Exchanges
+@model InvoiceDetailsModel
+@inject PaymentMethodHandlerDictionary Handlers
+@inject DisplayFormatter DisplayFormatter
+
+@{
+    // One state has one name on the plugin's list of deposits and here: the two are read side by side.
+    string StateText(DepositState state) => state switch
+    {
+        DepositState.Settled => StringLocalizer["Received"].Value,
+        DepositState.Failed => StringLocalizer["Rejected or returned"].Value,
+        DepositState.Held => StringLocalizer["Held by the exchange"].Value,
+        DepositState.Processing => StringLocalizer["Credited, not final yet"].Value,
+        _ => StringLocalizer["Not credited by the exchange yet"].Value
+    };
+    string StateClass(DepositState state) => state switch
+    {
+        DepositState.Settled => "bg-success",
+        DepositState.Failed => "bg-danger",
+        DepositState.Held => "bg-warning text-dark",
+        _ => "bg-secondary"
+    };
+
+    var rows = Model.Payments
+        .Select(payment =>
+        {
+            if (Handlers.TryGet(payment.PaymentMethodId) is not ExchangePayPaymentMethodHandler handler)
+                return null;
+            ExchangePayPaymentDetails? details;
+            try
+            {
+                details = handler.ParsePaymentDetails(payment.Details);
+            }
+            catch (Exception)
+            {
+                // BTCPay Server renders this view on the invoice page and for every invoice of its list. A
+                // payment whose details can't be read is shown without them; it must not fail the page.
+                details = null;
+            }
+            var exchange = ExchangeRegistry.Find(details?.Exchange)?.DisplayName ?? details?.Exchange ?? "";
+            return new
+            {
+                Payment = payment,
+                Details = details,
+                Asset = handler.Asset.Code,
+                Account = string.IsNullOrWhiteSpace(details?.AccountLabel) ? exchange : $"{exchange} ({details.AccountLabel})",
+                Network = details is null
+                    ? ""
+                    : details.IsInternal
+                        ? StringLocalizer["Transfer inside the exchange"].Value
+                        : details.NetworkName ?? (details.NetworkId is null ? "" : NetworkCatalog.DisplayName(details.NetworkId, null)),
+                TxId = string.IsNullOrEmpty(details?.TxId) ? null : details.TxId,
+                // An exchange without an id of its own for a deposit reports the transaction id as both.
+                DepositId = string.IsNullOrEmpty(details?.DepositId) || details.DepositId == details.TxId ? null : details.DepositId
+            };
+        })
+        .Where(row => row is not null)
+        .Select(row => row!)
+        .ToList();
+}
+
+@if (rows.Count > 0)
+{
+    <section>
+        <h5 text-translate="true">Exchange deposits</h5>
+        <div class="invoice-payments table-responsive mt-0">
+            <table class="table table-hover mb-0">
+                <thead>
+                <tr>
+                    <th class="w-175px" text-translate="true">Account</th>
+                    <th class="w-175px" text-translate="true">Network</th>
+                    <th text-translate="true">Destination</th>
+                    <th text-translate="true">Deposit</th>
+                    <th text-translate="true">Exchange status</th>
+                    <th class="w-150px text-end" text-translate="true">Paid</th>
+                </tr>
+                </thead>
+                <tbody>
+                @foreach (var row in rows)
+                {
+                    <tr>
+                        @if (row.Details is not { } details)
+                        {
+                            <td colspan="5" class="text-warning" text-translate="true">The details stored with this payment can't be read.</td>
+                        }
+                        else
+                        {
+                            <td>@row.Account</td>
+                            <td>@row.Network</td>
+                            <td>
+                                @* The address this payer was shown, as BTCPay Server shows it for its own payments. *@
+                                @if (!string.IsNullOrEmpty(row.Payment.Destination))
+                                {
+                                    <vc:truncate-center text="@row.Payment.Destination" classes="truncate-center-id" />
+                                }
+                            </td>
+                            <td>
+                                @if (row.TxId is not null)
+                                {
+                                    <div class="d-flex flex-wrap align-items-center gap-1"><span class="small text-muted" text-translate="true">Transaction</span> <vc:truncate-center text="@row.TxId" classes="truncate-center-id" /></div>
+                                }
+                                @if (row.DepositId is not null)
+                                {
+                                    <div class="d-flex flex-wrap align-items-center gap-1"><span class="small text-muted" text-translate="true">The exchange's deposit id</span> <vc:truncate-center text="@row.DepositId" classes="truncate-center-id" /></div>
+                                }
+                                @if (!string.IsNullOrEmpty(details.Sender))
+                                {
+                                    <div class="d-flex flex-wrap align-items-center gap-1"><span class="small text-muted" text-translate="true">From</span> <vc:truncate-center text="@details.Sender" classes="truncate-center-id" /></div>
+                                }
+                            </td>
+                            <td>
+                                <span class="badge @StateClass(details.State)">@StateText(details.State)</span>
+                                @if (!string.IsNullOrEmpty(details.RawStatus))
+                                {
+                                    <span class="small text-muted">@StringLocalizer["The exchange's own word for it: {0}", details.RawStatus]</span>
+                                }
+                                @if (details.Late)
+                                {
+                                    <span class="badge bg-info text-dark" text-translate="true">Arrived late</span>
+                                }
+                                @if (details.AssignedManually)
+                                {
+                                    <span class="badge bg-info text-dark" text-translate="true">Assigned by hand</span>
+                                }
+                            </td>
+                        }
+                        <td class="payment-value text-end text-nowrap">
+                            <span data-sensitive class="@(row.Payment.Accounted ? "text-success" : "text-muted text-decoration-line-through")">@DisplayFormatter.Currency(row.Payment.Value, row.Asset, divisibility: row.Payment.Divisibility)</span>
+                        </td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        </div>
+    </section>
+}

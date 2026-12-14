@@ -1,0 +1,80 @@
+<Project Sdk="Microsoft.NET.Sdk.Razor">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>14</LangVersion>
+    <Configurations>Release;Debug;Altcoins-Debug</Configurations>
+    <Platforms>AnyCPU</Platforms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <!--
+    Plugin specific properties. BTCPay Server and the plugin directory read the plugin's name,
+    description and version from these three: they are what "Manage Plugins" shows.
+  -->
+  <PropertyGroup>
+    <Product>ExchangePay</Product>
+    <Description>Accept crypto payments straight into your own exchange accounts: Binance, OKX, Bybit, Gate, KuCoin, Kraken, Coinbase, Crypto.com, WhiteBIT, Bitstamp (experimental) and Bitget. The payer picks an asset and a network and pays to a deposit address of your account. For these assets no extra wallet and no node are needed.</Description>
+    <Version>2.0.0</Version>
+    <!--
+      BTCPay Server reads the plugin's version from the informational version and falls back to the
+      four-part assembly version when that text is not a plain version. The commit id the SDK appends
+      inside a git checkout would make the version read 2.0.0.0 there and 2.0.0 elsewhere, and the
+      version is part of what a signed release signs. Without the commit id it is the number above
+      wherever the plugin is built.
+    -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+
+  <!-- Plugin development properties -->
+  <PropertyGroup>
+    <AddRazorSupportForMvc>true</AddRazorSupportForMvc>
+    <PreserveCompilationContext>false</PreserveCompilationContext>
+    <GenerateEmbeddedFilesManifest>true</GenerateEmbeddedFilesManifest>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)' == 'Altcoins-Debug' ">
+    <DebugSymbols Condition=" '$(DebugSymbols)' == '' ">true</DebugSymbols>
+    <Optimize Condition=" '$(Optimize)' == '' ">false</Optimize>
+  </PropertyGroup>
+
+  <!--
+    A release package must not say where it was built. Left alone, the compiler writes the folder of
+    the build into the assembly and into its debug file, and that folder often holds the name of the
+    person who built it. In a Release build inside a git checkout the repository's folder is written
+    as /_/ instead. The workflows check this on the files they pack.
+  -->
+  <PropertyGroup Condition=" '$(Configuration)' == 'Release' ">
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <!--
+    The setting that sends an exchange's accounts to a stand-in on a work machine is part of a Debug
+    build only: its code is inside #if DEBUG. Every other build leaves its file out as well, so that
+    a release package holds nothing of it, not even the file's name in the debug file. The workflows
+    check this on the files they pack.
+  -->
+  <ItemGroup Condition=" '$(Configuration)' != 'Debug' ">
+    <Compile Remove="Hosting\StandInExchange.cs" />
+  </ItemGroup>
+
+  <!-- Referencing BTCPayServer must not put any of its files in the plugin package. -->
+  <ItemDefinitionGroup>
+    <ProjectReference>
+      <Properties>StaticWebAssetsEnabled=false</Properties>
+      <Private>false</Private>
+      <ExcludeAssets>runtime;native;build;buildTransitive;contentFiles</ExcludeAssets>
+    </ProjectReference>
+  </ItemDefinitionGroup>
+
+  <!-- The exchange library is compiled into the plugin so the package is a single assembly. -->
+  <ItemGroup>
+    <Compile Include="..\ExchangePay.Core\**\*.cs" Exclude="..\ExchangePay.Core\bin\**;..\ExchangePay.Core\obj\**" LinkBase="Core" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\submodules\btcpayserver\BTCPayServer\BTCPayServer.csproj" />
+  </ItemGroup>
+
+</Project>

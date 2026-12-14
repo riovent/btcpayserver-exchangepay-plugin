@@ -1,0 +1,134 @@
+@model AssetsViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Assets and networks"]).SetCategory(WellKnownCategories.Store));
+}
+
+<form method="post" asp-action="Assets" asp-route-storeId="@Model.StoreId" autocomplete="off" id="AssetsForm">
+    <div class="sticky-header align-items-start">
+        <div class="d-flex flex-column gap-1 flex-grow-1">
+            <h2 class="mb-0">@ViewData["Title"]</h2>
+            <p class="text-secondary mb-0" text-translate="true">What this store's payers can pay with through its exchange accounts.</p>
+        </div>
+        @if (Model.Assets.Count > 0)
+        {
+            <button id="page-primary" type="submit" class="btn btn-primary" text-translate="true">Save</button>
+        }
+    </div>
+    <partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Assets")" />
+    <partial name="_StatusMessage" />
+
+    @if (Model.Accounts == 0)
+    {
+        <div class="alert alert-info" role="alert" id="NoAccounts">
+            <span text-translate="true">No exchange account is connected yet, so no payment can arrive through ExchangePay.</span>
+            <a asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@Model.StoreId" class="alert-link" text-translate="true">Connect an account</a>
+        </div>
+    }
+    else if (Model.ReceivingAccounts == 0)
+    {
+        <div class="alert alert-warning" role="alert" id="NoReceivingAccounts">
+            <span text-translate="true">None of this store's accounts can receive right now: they are disabled, or their key does not work. Until one can, no new invoice can be paid through ExchangePay: a payer who picks one of its assets gets no address to pay to.</span>
+            <a asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@Model.StoreId" class="alert-link" text-translate="true">Look at the accounts</a>
+        </div>
+    }
+    else if (Model.Assets.Count == 0)
+    {
+        <div class="alert alert-warning" role="alert" id="NothingOffered">
+            <span text-translate="true">The accounts that can receive reported no asset this server has a payment method for. "Refresh" on the accounts page reads them again.</span>
+            <a asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@Model.StoreId" class="alert-link" text-translate="true">Look at the accounts</a>
+        </div>
+    }
+
+    @if (Model.Assets.Count > 0)
+    {
+        <div class="table-responsive-md">
+            <table class="table table-hover mb-0">
+                <thead>
+                <tr>
+                    <th class="w-75px" text-translate="true">Accept</th>
+                    <th text-translate="true">Asset</th>
+                    <th text-translate="true">Networks payers can choose</th>
+                    <th class="actions-col" text-translate="true">Actions</th>
+                </tr>
+                </thead>
+                <tbody id="AssetRows">
+                @foreach (var asset in Model.Assets)
+                {
+                    <tr data-asset="@asset.Code">
+                        <td>
+                            @if (asset.Unreadable)
+                            {
+                                <input class="form-check-input" type="checkbox" id="Accept_@asset.Code" disabled="disabled" title="@StringLocalizer["Open the asset to save its settings again"]" />
+                            }
+                            else
+                            {
+                                <input type="hidden" name="shown" value="@asset.Code" />
+                                <input class="form-check-input" type="checkbox" name="accepted" value="@asset.Code" id="Accept_@asset.Code" checked="@asset.Accepted" />
+                            }
+                        </td>
+                        <td>
+                            <label for="Accept_@asset.Code" class="mb-0">
+                                <strong>@asset.Code</strong>
+                                <span class="text-secondary d-block small">@asset.Name</span>
+                            </label>
+                        </td>
+                        <td class="text-break">
+                            @if (asset.Unreadable)
+                            {
+                                <span class="badge bg-danger" text-translate="true">Settings unreadable</span>
+                                <div class="small text-secondary" text-translate="true">A payer who picks this asset in a checkout gets no new address to pay to until its settings are saved again.</div>
+                            }
+                            else if (asset.Networks.Count == 0)
+                            {
+                                if (asset.Accepted)
+                                {
+                                    <span class="badge bg-warning" text-translate="true">Not payable</span>
+                                }
+                                <div class="small text-secondary">
+                                    @(asset.EveryNetwork
+                                        ? StringLocalizer["No account that can receive takes it right now."]
+                                        : StringLocalizer["No account that can receive takes it on a network you chose."])
+                                </div>
+                            }
+                            else
+                            {
+                                <span class="@(asset.Accepted ? "" : "text-secondary")">@string.Join(", ", asset.Networks)</span>
+                                @if (!asset.EveryNetwork)
+                                {
+                                    <div class="small text-secondary" text-translate="true">Only the networks you chose.</div>
+                                }
+                            }
+                        </td>
+                        <td class="actions-col text-md-nowrap">
+                            <a asp-action="EditAsset" asp-route-storeId="@Model.StoreId" asp-route-asset="@asset.Code" id="Edit_@asset.Code" text-translate="true">Networks</a>
+                        </td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        </div>
+        <p class="text-secondary mt-3 mb-2" text-translate="true">New invoices offer every asset you tick, on every network your accounts take it on unless you choose networks for it. An asset you untick is not offered on new invoices any more; an invoice that already offers it can still be paid with it.</p>
+        <p class="text-secondary mb-0" text-translate="true">The list holds what the accounts that can receive reported when they were last read. The server reads them again by itself about every half hour; "Refresh" on the accounts page does it at once.</p>
+    }
+</form>
+
+@if (Model.OtherAssets.Count > 0)
+{
+    <form method="post" asp-action="AskAboutAsset" asp-route-storeId="@Model.StoreId" autocomplete="off" id="AskForm" class="mt-5">
+        <h3 class="mb-3" text-translate="true">An asset that is not on the list</h3>
+        <p class="text-secondary">@StringLocalizer["{0} has to be asked about each asset on its own, so the list holds its most used assets and the ones this store has settings for. Choose another asset to ask whether the account takes it. If it does, the asset is accepted.", string.Join(", ", Model.AskedOneByOne)]</p>
+        <div class="d-flex flex-wrap align-items-end gap-3">
+            <div>
+                <label for="AskAsset" class="form-label" text-translate="true">Asset</label>
+                <select id="AskAsset" name="asset" class="form-select w-auto" required>
+                    <option value="" selected text-translate="true">Choose an asset</option>
+                    @foreach (var other in Model.OtherAssets)
+                    {
+                        <option value="@other.Code">@other.Code (@other.Name)</option>
+                    }
+                </select>
+            </div>
+            <button type="submit" class="btn btn-secondary" id="AskSubmit" text-translate="true">Ask and accept</button>
+        </div>
+    </form>
+}
