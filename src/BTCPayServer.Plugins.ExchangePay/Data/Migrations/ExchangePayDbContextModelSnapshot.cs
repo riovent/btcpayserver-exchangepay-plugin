@@ -476,6 +476,12 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("PayoutWithdrawalId")
+                        .HasFilter("\"PayoutWithdrawalId\" IS NOT NULL");
+
+                    b.HasIndex("RunId")
+                        .HasFilter("\"RunId\" IS NOT NULL");
+
                     b.ToTable("ExchangePayDecisions", "BTCPayServer.Plugins.ExchangePay");
                 });
 
@@ -653,7 +659,16 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
 
                     b.HasIndex("State", "NextLookupAt");
 
+                    b.HasIndex("StoreId", "PayoutId");
+
                     b.HasIndex("StoreId", "State");
+
+                    b.HasIndex("StoreId", "FinishedAt", "Id");
+
+                    b.HasIndex("StoreId", "Asset", "FinishedAt", "Id");
+
+                    b.HasIndex(new[] { "StoreId", "CreatedAt" }, "IX_PayoutWithdrawals_Unnoted")
+                        .HasFilter("\"NotedAt\" IS NULL AND (\"State\" = 'Duplicate' OR (\"State\" = 'Failed' AND \"SyncedState\" = 'Completed') OR (\"SyncedState\" = 'Cancelled' AND \"State\" IN ('Sending', 'Accepted', 'Unknown', 'Completed')) OR (\"State\" = 'Completed' AND ((\"RawStatus\" = 'amount that left given by a person' AND \"Error\" IS NOT NULL) OR (\"FeeMode\" = 'FromAmount' AND \"Fee\" IS NOT NULL AND \"Fee\" <> \"ConfirmedFee\"))))");
 
                     b.ToTable("PayoutWithdrawals", "BTCPayServer.Plugins.ExchangePay");
                 });
@@ -1003,7 +1018,16 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
 
                     b.HasIndex("State", "LeaseUntil");
 
+                    b.HasIndex("DestinationId", "ArrivedAt")
+                        .HasFilter("\"ArrivedAt\" IS NOT NULL");
+
                     b.HasIndex("StoreId", "State");
+
+                    b.HasIndex("StoreId", "FinishedAt", "Id");
+
+                    b.HasIndex("StoreId", "AccountId", "FinishedAt", "Id");
+
+                    b.HasIndex("StoreId", "Kind", "FinishedAt", "Id");
 
                     b.ToTable("SettlementRuns", "BTCPayServer.Plugins.ExchangePay");
                 });

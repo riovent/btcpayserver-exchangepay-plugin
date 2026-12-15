@@ -63,6 +63,19 @@ public sealed class SettlementForwarding(
     public const string PlannedText = "Transfer of {0} {1} to the main account planned over {2}, fee {3}.";
     public const string ProofPlannedText = "Proof transfer of {0} {1} to the main account planned over {2}, fee {3}.";
     public const string AwaitsApprovalText = " It waits for a person to approve it.";
+    // Why no network takes the pool's amount. Each is written once, for the network that comes closest,
+    // however many networks the two accounts share. {1} is the asset; the last place holds OfNetworksText
+    // when more than one network was refused for the same reason.
+    public const string NothingLeftText = "Too little to send: the pool holds {0} {1}, and the network fee is {2} {1} on {3}{4}.";
+    public const string BelowOwnMinimumText = "After the network fee, {0} {1} could be sent, less than the \"Smallest transfer\" set in Settings ({2} {1}).";
+    public const string BelowWithdrawMinimumText = "{0} sends at least {2} {1} on {3}{5}; after the network fee, the pool could send {4} {1}.";
+    public const string BelowDepositMinimumText = "The main account is credited with at least {0} {1} on {2}{3}; less would arrive.";
+    public const string FeeShareText = "The network fee of {0} {1} on {2}{3} is more than {4}% of the {5} {1} that would be sent. The share is the \"Largest fee share\" in Settings.";
+    public const string OfNetworksText = ", the lowest of {0} networks";
+    // In place of OfNetworksText where the account has no list of networks: a transfer then only goes over
+    // the network with the lowest fee, and {0} is how many networks both accounts have.
+    public const string LowestFeeNetworkText = ", the network with the lowest fee of the {0} both accounts have";
+    public const string OnlyLowestFeeText = "A transfer only goes over the network with the lowest fee. To send over another one, choose it under \"Networks for transfers\" on the account.";
 
     /// <summary>A destination's address is read again before a transfer when it was read longer ago than this.</summary>
     public static readonly TimeSpan AddressServes = TimeSpan.FromHours(1);
@@ -203,11 +216,16 @@ public sealed class SettlementForwarding(
         return down + step;
     }
 
-    /// <summary>The networks an account allows transfers over: all of them, or those of its list, in its order.</summary>
+    /// <summary>
+    /// The networks a transfer of an account may use. With no list on the account it is the network with the
+    /// lowest fee among all both accounts have, and no other: a transfer that this network does not take
+    /// waits, it never goes over a dearer one. Networks with the same lowest fee are all allowed. With a
+    /// list it is the networks of the list, in its order.
+    /// </summary>
     internal static IReadOnlyList<SweepRoute> AllowedRoutes(AccountData account, IReadOnlyList<SweepRoute> routes)
     {
         if (string.IsNullOrWhiteSpace(account.ForwardNetworks))
-            return routes;
+            return LowestFee(routes);
         List<string>? allowed;
         try
         {
@@ -218,9 +236,18 @@ public sealed class SettlementForwarding(
             allowed = null;
         }
         if (allowed is null || allowed.Count == 0)
-            return routes;
+            return LowestFee(routes);
         return allowed.Select(id => routes.FirstOrDefault(r => string.Equals(r.Source.NetworkId, id, StringComparison.OrdinalIgnoreCase)))
             .OfType<SweepRoute>().Distinct().ToArray();
+    }
+
+    /// <summary>The routes with the lowest fee of all, in the order they came in.</summary>
+    internal static IReadOnlyList<SweepRoute> LowestFee(IReadOnlyList<SweepRoute> routes)
+    {
+        if (routes.Count == 0)
+            return routes;
+        var lowest = routes.Min(r => r.Fee);
+        return routes.Where(r => r.Fee == lowest).ToArray();
     }
 
     internal static string NetworkName(AssetNetwork network) => network.NetworkId;
@@ -450,8 +477,11 @@ public sealed class SettlementForwarding(
                 account = await db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == account.Id, cancellationToken) ?? account;
             }
         }
-        var routes = AllowedRoutes(account, SweepPlanner.Routes(pool.Asset, AccountService.ParseCatalogue(account.Catalogue),
-            AccountService.ParseCatalogue(main.Catalogue), account.Exchange == main.Exchange));
+        var shared = SweepPlanner.Routes(pool.Asset, AccountService.ParseCatalogue(account.Catalogue),
+            AccountService.ParseCatalogue(main.Catalogue), account.Exchange == main.Exchange);
+        var routes = AllowedRoutes(account, shared);
+        // With no list on the account only the network with the lowest fee is a route; the notes say so.
+        var lowestOnly = routes.Count < shared.Count && routes.SequenceEqual(LowestFee(shared));
         if (routes.Count == 0)
             return new ForwardPlan(null, string.Format(CultureInfo.InvariantCulture, NoRouteText, pool.Asset), PlanWait.NeedsMore);
 
@@ -466,6 +496,7 @@ public sealed class SettlementForwarding(
         }
 
         var notes = new List<string>();
+        var overLimit = new List<RefusedRoute>();
         var wait = PlanWait.Stops;
         var mode = ExchangeRegistry.Find(account.Exchange)?.WithdrawFeeMode ?? WithdrawFeeMode.Unknown;
         var confirms = settings.ConfirmsAddresses;
@@ -553,7 +584,11 @@ public sealed class SettlementForwarding(
                 var decision = SweepPlanner.Plan(policy, pool.Available, [route]);
                 if (!decision.ShouldSweep)
                 {
-                    notes.Add(decision.Reason);
+                    // One sentence a reason is written at the end, not one a network.
+                    if (decision.Refusal is SweepRefusal.None or SweepRefusal.Other)
+                        notes.Add(decision.Reason);
+                    else
+                        overLimit.Add(new RefusedRoute(route, decision.Refusal, policy));
                     if (wait == PlanWait.Stops)
                         wait = PlanWait.NeedsMore;
                     continue;
@@ -606,9 +641,65 @@ public sealed class SettlementForwarding(
             choice = new Choice(route, destination, amount, isProof);
             break;
         }
+        notes.AddRange(RefusalNotes(ExchangeRegistry.Find(account.Exchange)?.DisplayName ?? account.Exchange, pool.Asset, pool.Available, overLimit,
+            lowestOnly ? shared.Count : 0));
         if (choice is null)
             return new ForwardPlan(null, string.Join(" ", notes.Distinct()), wait);
         return await InsertAsync(pool, account, main, choice, mode, notes, cancellationToken);
+    }
+
+    /// <summary>A network that does not take the pool's amount, with the limit that refused it.</summary>
+    internal sealed record RefusedRoute(SweepRoute Route, SweepRefusal Refusal, SweepPolicy Policy);
+
+    /// <summary>
+    /// Why no network takes the pool's amount, one sentence a reason and not one a network: of the
+    /// networks refused for the same reason, the one that comes closest is named. Where a network fails
+    /// for another reason than its fee being the whole pool, the networks whose fee is the whole pool are
+    /// not named: they cost more still. <paramref name="lowestFeeOf"/> is how many networks both accounts
+    /// have where only the one with the lowest fee was a route, and 0 otherwise: the sentence then says
+    /// that the network is the one with the lowest fee, and, where another network might take the amount,
+    /// how to allow it.
+    /// </summary>
+    internal static IReadOnlyList<string> RefusalNotes(string exchangeName, string asset, decimal available, IReadOnlyList<RefusedRoute> refused,
+        int lowestFeeOf = 0)
+    {
+        var sentences = new List<string>();
+        var others = refused.Any(r => r.Refusal != SweepRefusal.NothingLeft);
+        foreach (var kind in refused.GroupBy(r => r.Refusal))
+        {
+            if (kind.Key == SweepRefusal.NothingLeft && others)
+                continue;
+            var count = kind.Count();
+            var among = lowestFeeOf > 1 ? string.Format(CultureInfo.InvariantCulture, LowestFeeNetworkText, lowestFeeOf)
+                : count > 1 ? string.Format(CultureInfo.InvariantCulture, OfNetworksText, count) : "";
+            var closest = kind.Key switch
+            {
+                SweepRefusal.BelowWithdrawMinimum => kind.OrderBy(r => r.Route.Source.WithdrawMin ?? 0m).ThenBy(r => r.Route.Fee).First(),
+                SweepRefusal.BelowDepositMinimum => kind.OrderBy(r => r.Route.Destination.MinDeposit ?? 0m).ThenBy(r => r.Route.Fee).First(),
+                _ => kind.OrderBy(r => r.Route.Fee).First()
+            };
+            var route = closest.Route;
+            var network = NetworkName(route.Source);
+            var fee = SettlementPlanner.Plain(route.Fee);
+            var amount = SettlementPlanner.Plain(Math.Max(SweepPlanner.RoundDown(available - closest.Policy.KeepAmount - route.Fee, route.Source.WithdrawPrecision ?? 8), 0m));
+            sentences.Add(kind.Key switch
+            {
+                SweepRefusal.NothingLeft => string.Format(CultureInfo.InvariantCulture, NothingLeftText,
+                    SettlementPlanner.Plain(available), asset, fee, network, among),
+                SweepRefusal.BelowMinimum => string.Format(CultureInfo.InvariantCulture, BelowOwnMinimumText,
+                    amount, asset, SettlementPlanner.Plain(closest.Policy.MinAmount)),
+                SweepRefusal.BelowWithdrawMinimum => string.Format(CultureInfo.InvariantCulture, BelowWithdrawMinimumText,
+                    exchangeName, asset, SettlementPlanner.Plain(route.Source.WithdrawMin ?? 0m), network, amount, among),
+                SweepRefusal.BelowDepositMinimum => string.Format(CultureInfo.InvariantCulture, BelowDepositMinimumText,
+                    SettlementPlanner.Plain(route.Destination.MinDeposit ?? 0m), asset, network, among),
+                _ => string.Format(CultureInfo.InvariantCulture, FeeShareText,
+                    fee, asset, network, among.Length > 0 ? among + "," : "", SettlementPlanner.Plain(closest.Policy.MaxFeePercent), amount)
+            });
+        }
+        // A limit of the network itself, not its fee, may not hold on a dearer network.
+        if (lowestFeeOf > 1 && refused.Any(r => r.Refusal is SweepRefusal.BelowWithdrawMinimum or SweepRefusal.BelowDepositMinimum))
+            sentences.Add(OnlyLowestFeeText);
+        return sentences;
     }
 
     /// <summary>The current row of the main account's address of an asset on a network, or null.</summary>

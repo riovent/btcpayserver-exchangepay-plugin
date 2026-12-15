@@ -19,8 +19,10 @@ public sealed class SettlementOverview(
     StoreSettingsService storeSettings,
     IStoreGateway stores)
 {
-    /// <summary>How many ended runs the page lists under "Runs".</summary>
-    public const int HistoryLength = 50;
+    /// <summary>How many ended runs a page lists under "Runs" unless the reader chooses another size.</summary>
+    public const int HistoryLength = ListPagerViewModel.DefaultSize;
+    /// <summary>The part of the page the ended runs are in: the links of their list leave the browser there.</summary>
+    public const string HistoryFragment = "History";
 
     public const string WaitsForHoldText = "Waits: another request on this exchange account is not finished.";
     public const string WaitsToStartText = "Waits to start.";
@@ -215,9 +217,27 @@ public sealed class SettlementOverview(
 
     // ---- The page -----------------------------------------------------------------------------------
 
-    public async Task<SettlementPageViewModel> ReadPageAsync(string storeId, CancellationToken cancellationToken = default)
+    // What an address names is read by its name, as the filter's own links write it: a number or a list
+    // of names, which the parser of an enum would also take, is not a state and not a kind.
+    private static SettlementRunState? EndStateOf(string? text) =>
+        Enum.TryParse<SettlementRunState>(text?.Trim(), ignoreCase: false, out var state) && state.ToString() == text!.Trim() &&
+        state is SettlementRunState.Done or SettlementRunState.Failed or SettlementRunState.Cancelled
+            ? state
+            : null;
+
+    private static SettlementRunKind? RunKindOf(string? text) =>
+        Enum.TryParse<SettlementRunKind>(text?.Trim(), ignoreCase: false, out var kind) && kind.ToString() == text!.Trim() && Enum.IsDefined(kind)
+            ? kind
+            : null;
+
+    /// <summary>
+    /// The page "Settlement". The ended runs are kept for good, so the page reads one page of them, the one
+    /// <paramref name="query"/> asks for, and the steps and decisions of the runs it shows and of no others.
+    /// </summary>
+    public async Task<SettlementPageViewModel> ReadPageAsync(string storeId, RunListQuery? query = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
+        query ??= new RunListQuery();
         var settings = (await storeSettings.GetAsync(storeId, cancellationToken)).Settlement;
         var users = await stores.UserNamesAsync(storeId, cancellationToken);
         string UserName(string? id) => id is not null && users.TryGetValue(id, out var name) ? name : UnknownUserText;
@@ -271,27 +291,92 @@ public sealed class SettlementOverview(
 
         var open = await db.SettlementRuns.AsNoTracking().Where(r => r.StoreId == storeId && r.FinishedAt == null)
             .OrderBy(r => r.CreatedAt).ToListAsync(cancellationToken);
-        var ended = await db.SettlementRuns.AsNoTracking().Where(r => r.StoreId == storeId && r.FinishedAt != null)
-            .OrderByDescending(r => r.FinishedAt).ThenByDescending(r => r.CreatedAt).Take(HistoryLength).ToListAsync(cancellationToken);
         // A transfer whose arrival is still awaited at an address in use stays on the page however many
-        // runs ended after it: "It arrived" is decided from its line, and nothing more is sent to the
-        // address until then. There is at most one for an address.
+        // runs ended after it and whatever the list below is narrowed to: "It arrived" is decided from its
+        // line, and nothing more is sent to the address until then. There is at most one for an address.
         var awaited = await (
             from r in db.SettlementRuns.AsNoTracking()
             join d in db.SettlementDestinations.AsNoTracking() on r.DestinationId equals d.Id
             where r.StoreId == storeId && r.FinishedAt != null && d.ReplacedAt == null &&
                   (r.ArrivalState == ArrivalState.Waiting || r.ArrivalState == ArrivalState.Overdue)
-            orderby r.FinishedAt descending, r.CreatedAt descending
+            orderby r.FinishedAt descending, r.Id descending
             select r).ToListAsync(cancellationToken);
-        ended.AddRange(awaited.Where(a => ended.All(e => e.Id != a.Id)));
-        var runIds = open.Concat(ended).Select(r => r.Id).ToList();
+        var awaitedIds = awaited.Select(r => r.Id).ToList();
+
+        // The ended runs, the newest first, a page at a time. The filters come from an address: what names
+        // no account of the store, no kind, no end state and no day narrows nothing.
+        var days = DayRangeViewModel.Read(query.From, query.To, query.TimeZone);
+        var filter = new RunFilterViewModel
+        {
+            Accounts = accounts.OrderBy(a => a.Label, StringComparer.Ordinal).ThenBy(a => a.Id, StringComparer.Ordinal)
+                .Select(a => KeyValuePair.Create(a.Id, a.Label)).ToList(),
+            Account = query.Account?.Trim() is { Length: > 0 } accountId && byId.ContainsKey(accountId) ? accountId : null,
+            Kind = RunKindOf(query.Kind),
+            State = EndStateOf(query.State),
+            Days = days
+        };
+        var history = db.SettlementRuns.AsNoTracking().Where(r => r.StoreId == storeId && r.FinishedAt != null);
+        if (awaitedIds.Count > 0)
+            history = history.Where(r => !awaitedIds.Contains(r.Id));
+        if (filter.Account is { } onlyAccount)
+            history = history.Where(r => r.AccountId == onlyAccount);
+        if (filter.Kind is { } onlyKind)
+            history = history.Where(r => r.Kind == onlyKind);
+        if (filter.State is { } onlyState)
+            history = history.Where(r => r.State == onlyState);
+        if (days.Since is { } endedSince)
+            history = history.Where(r => r.FinishedAt >= endedSince);
+        if (days.Before is { } endedBefore)
+            history = history.Where(r => r.FinishedAt < endedBefore);
+        var newestFirst = history.OrderByDescending(r => r.FinishedAt).ThenByDescending(r => r.Id);
+        var size = ListPagerViewModel.SizeOf(query.Count);
+        var skip = ListPagerViewModel.StartOf(query.Skip);
+        // One run more than the page holds says whether there is a next page, without a count.
+        var ended = await newestFirst.Skip(skip).Take(size + 1).ToListAsync(cancellationToken);
+        var hasNext = ended.Count > size;
+        if (hasNext)
+            ended.RemoveAt(size);
+        var total = skip + ended.Count;
+        // Only a list that goes on, or a page beyond its end, has to be counted, and never further than it pages.
+        if (hasNext || (skip > 0 && ended.Count == 0))
+            total = await newestFirst.Select(r => r.Id).Take(ListPagerViewModel.Reach + 1).CountAsync(cancellationToken);
+        var carried = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (filter.Account is not null)
+            carried["account"] = filter.Account;
+        if (filter.Kind is { } carriedKind)
+            carried["kind"] = carriedKind.ToString();
+        if (filter.State is { } carriedState)
+            carried["state"] = carriedState.ToString();
+        if (days.Since is not null)
+            carried["from"] = days.From;
+        if (days.Before is not null)
+            carried["to"] = days.To;
+        if (days.Narrows && days.TimeZoneGiven)
+            carried["tz"] = days.TimeZone;
+        var pager = new ListPagerViewModel
+        {
+            Controller = "UIExchangePaySettlement",
+            Action = "Settlement",
+            StoreId = storeId,
+            Fragment = HistoryFragment,
+            Skip = skip,
+            Count = size,
+            Shown = ended.Count,
+            Total = Math.Min(total, ListPagerViewModel.Reach),
+            TotalIsMore = total > ListPagerViewModel.Reach,
+            HasNext = hasNext,
+            Query = carried
+        };
+
+        var listed = open.Concat(awaited).Concat(ended).ToList();
+        var runIds = listed.Select(r => r.Id).ToList();
         var steps = (await db.SettlementSteps.AsNoTracking().Where(s => runIds.Contains(s.RunId)).ToListAsync(cancellationToken))
             .GroupBy(s => s.RunId).ToDictionary(g => g.Key, g => (IReadOnlyList<SettlementStepData>)g.OrderBy(s => s.Seq).ToList());
         var deciders = (await db.Decisions.AsNoTracking().Where(d => d.RunId != null && runIds.Contains(d.RunId))
                 .OrderBy(d => d.At).Select(d => new { d.RunId, d.UserId }).ToListAsync(cancellationToken))
             .GroupBy(d => d.RunId!).ToDictionary(g => g.Key, g => g.Last().UserId);
         // The addresses: the current ones for the page's part "Destinations", and those the listed transfers went to.
-        var runDestinationIds = open.Concat(ended).Select(r => r.DestinationId).OfType<string>().Distinct().ToList();
+        var runDestinationIds = listed.Select(r => r.DestinationId).OfType<string>().Distinct().ToList();
         var destinations = await db.SettlementDestinations.AsNoTracking()
             .Where(d => d.StoreId == storeId && (d.ReplacedAt == null || runDestinationIds.Contains(d.Id)))
             .ToListAsync(cancellationToken);
@@ -299,10 +384,18 @@ public sealed class SettlementOverview(
         var current = destinations.Where(d => d.ReplacedAt == null)
             .OrderBy(d => d.Asset, StringComparer.Ordinal).ThenBy(d => d.NetworkId, StringComparer.Ordinal).ToList();
         var currentIds = current.Select(d => d.Id).ToList();
-        var arrivals = (await db.SettlementRuns.AsNoTracking().Where(r => r.DestinationId != null && currentIds.Contains(r.DestinationId))
-                .Select(r => new { r.DestinationId, r.ArrivedAt, r.ArrivalState }).ToListAsync(cancellationToken))
-            .GroupBy(r => r.DestinationId!)
-            .ToDictionary(g => g.Key, g => (Last: g.Max(r => r.ArrivedAt), Overdue: g.Any(r => r.ArrivalState == ArrivalState.Overdue)));
+        // When a transfer last arrived at each address in use is asked of the index that ends with it, one
+        // look for an address: the transfers to an address are kept for good and are not read for this.
+        IQueryable<SettlementRunData> arrived = db.SettlementRuns.AsNoTracking().Where(r => r.ArrivedAt != null);
+        var lastArrivals = await db.SettlementDestinations.AsNoTracking().Where(d => currentIds.Contains(d.Id))
+            .Select(d => new { d.Id, Last = arrived.Where(r => r.DestinationId == d.Id).Max(r => r.ArrivedAt) })
+            .ToDictionaryAsync(d => d.Id, d => d.Last, cancellationToken);
+        var overdue = (await db.SettlementRuns.AsNoTracking()
+                .Where(r => r.DestinationId != null && currentIds.Contains(r.DestinationId) &&
+                            (r.ArrivalState == ArrivalState.Waiting || r.ArrivalState == ArrivalState.Overdue))
+                .Select(r => new { r.DestinationId, r.ArrivalState }).ToListAsync(cancellationToken))
+            .Where(r => r.ArrivalState == ArrivalState.Overdue).Select(r => r.DestinationId!).ToHashSet(StringComparer.Ordinal);
+        var arrivals = currentIds.ToDictionary(id => id, id => (Last: lastArrivals.GetValueOrDefault(id), Overdue: overdue.Contains(id)));
         string MainLabel(string id) => byId.TryGetValue(id, out var main) ? main.Label : "a main account no longer on this store";
         string MainExchange(string id) => byId.TryGetValue(id, out var main) ? ExchangeName(main.Exchange) : "the exchange";
         ForwardTarget? TargetOf(SettlementRunData run) =>
@@ -340,6 +433,7 @@ public sealed class SettlementOverview(
         }
 
         var openRows = open.Select(Row).ToList();
+        var awaitedRows = awaited.Select(Row).ToList();
         var endedRows = ended.Select(Row).ToList();
 
         // The proof amount a confirmation starts with, as the decision would take it.
@@ -391,8 +485,8 @@ public sealed class SettlementOverview(
             }))
             // An overdue arrival needs a person until they say that it arrived or replace the address;
             // after that the run's own page still says that the transfer was not seen.
-            .Concat(openRows.Concat(endedRows).Where(r => r.CanConfirmArrival && r.ArrivalSentence is not null &&
-                                                          open.Concat(ended).First(x => x.Id == r.Id) is { ArrivalState: ArrivalState.Overdue } run &&
+            .Concat(openRows.Concat(awaitedRows).Where(r => r.CanConfirmArrival && r.ArrivalSentence is not null &&
+                                                          open.Concat(awaited).First(x => x.Id == r.Id) is { ArrivalState: ArrivalState.Overdue } run &&
                                                           run.DestinationId is not null && destinationsById.TryGetValue(run.DestinationId, out var to) &&
                                                           to.ReplacedAt is null)
                 .Select(r => new NeedsYouRowViewModel
@@ -419,8 +513,9 @@ public sealed class SettlementOverview(
             }))
             .ToList();
 
-        // A store that never sent a payout from an exchange account sees nothing new here.
-        var payouts = await PayoutPages.ReadListAsync(db, storeId, cancellationToken);
+        // A store that never sent a payout from an exchange account sees nothing new here. The payout
+        // withdrawals have a page of their own: this one names the first that need a person and counts the rest.
+        var payouts = await PayoutPages.ReadShortListAsync(db, storeId, cancellationToken);
         needsYou.AddRange(payouts.NeedsYou.Select(w => new NeedsYouRowViewModel
         {
             Kind = NeedsYouKind.Payout,
@@ -450,7 +545,11 @@ public sealed class SettlementOverview(
             Pools = poolRows,
             NotFinalDeposits = notFinal,
             OpenRuns = openRows,
+            AwaitedRuns = awaitedRows,
             History = endedRows,
+            Filter = filter,
+            Pager = pager,
+            MorePayoutsNeedYou = payouts.NeedsYouMore,
             Payouts = payouts.Any ? payouts : null,
             Forward = settings.Forward,
             ConfirmsAddresses = settings.ConfirmsAddresses,

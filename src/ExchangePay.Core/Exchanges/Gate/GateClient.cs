@@ -138,7 +138,62 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
         catch (ExchangeApiException ex) when (!IsTransient(ex))
         {
         }
-        return ParseAssetNetworks(currencies, withdrawStatus, Chains);
+        return await WithWithdrawPrecisionAsync(ParseAssetNetworks(currencies, withdrawStatus, Chains), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Adds how many decimals a withdrawal may carry. Neither catalogue call says it: Gate tells it in a
+    /// public list that covers one asset per call, so it is asked for the assets the caller works with and
+    /// for no other. Without the figure an amount is planned with more decimals than the network takes, and
+    /// <see cref="WithdrawAsync"/> then refuses it. A read that fails in a way that may pass fails the
+    /// catalogue, as it does for the fees: a catalogue that has lost the figure would be worse than the one
+    /// before it. A read Gate turns down leaves the asset without the figure.
+    /// </summary>
+    private async Task<IReadOnlyList<AssetNetwork>> WithWithdrawPrecisionAsync(IReadOnlyList<AssetNetwork> networks, CancellationToken cancellationToken)
+    {
+        if (Options.Assets is not { Count: > 0 } named)
+            return networks;
+        var listed = networks.Select(n => n.Asset).ToHashSet(StringComparer.Ordinal);
+        var decimals = new Dictionary<string, IReadOnlyDictionary<string, int>>(StringComparer.Ordinal);
+        foreach (var asset in named.Select(a => a.Trim().ToUpperInvariant()).Distinct(StringComparer.Ordinal).Where(listed.Contains))
+        {
+            try
+            {
+                decimals[asset] = ParseWithdrawDecimals(await CurrencyChainsAsync(asset, cancellationToken).ConfigureAwait(false));
+            }
+            catch (ExchangeApiException ex) when (!IsTransient(ex))
+            {
+            }
+        }
+        return networks
+            .Select(n => decimals.TryGetValue(n.Asset, out var byChain) && byChain.TryGetValue(n.Chain, out var places)
+                ? n with { WithdrawPrecision = places }
+                : n)
+            .ToArray();
+    }
+
+    /// <summary>The public list of an asset's networks, the one place that tells the decimals of a withdrawal.</summary>
+    private async Task<JsonElement> CurrencyChainsAsync(string currency, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, MakeUri($"{ApiPrefix}/wallet/currency_chains?currency={Uri.EscapeDataString(currency)}"));
+        request.Headers.Add("Accept", "application/json");
+        return await SendAsync(request, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The decimals a withdrawal may have, by network code. A network whose figure cannot be read as a
+    /// number is left out: nothing is known about it then.
+    /// </summary>
+    internal static IReadOnlyDictionary<string, int> ParseWithdrawDecimals(JsonElement chains)
+    {
+        var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in chains.Items())
+        {
+            if (c.Str("chain") is { Length: > 0 } chain
+                && int.TryParse(c.Str("decimal"), NumberStyles.None, CultureInfo.InvariantCulture, out var decimals) && decimals <= 18)
+                result.TryAdd(chain, decimals);
+        }
+        return result;
     }
 
     internal static IReadOnlyList<AssetNetwork> ParseAssetNetworks(JsonElement currencies, JsonElement withdrawStatus, ChainMap chains)
@@ -484,7 +539,7 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
         // Before the public read below, which needs no key and would go out all the same.
         RequireKeyThatCanBeSent();
         var currency = request.Asset.ToUpperInvariant();
-        var amount = await ToWithdrawPrecisionAsync(currency, request.Chain, request.Amount, cancellationToken).ConfigureAwait(false);
+        await RequireWithdrawPrecisionAsync(currency, request.Chain, request.Amount, cancellationToken).ConfigureAwait(false);
         var body = new JsonObject
         {
             // The client id travels as Gate's own "withdraw_order_id", which the withdrawal list can be asked
@@ -492,7 +547,7 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
             // counts on a refusal, and the caller looks a withdrawal up before it ever sends one again.
             ["withdraw_order_id"] = request.ClientId,
             ["currency"] = currency,
-            ["amount"] = amount.Inv(),
+            ["amount"] = request.Amount.Inv(),
             ["address"] = request.Address,
             ["chain"] = request.Chain
         };
@@ -548,25 +603,25 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
         !ex.OutcomeUnknown && ex.Code?.ToUpperInvariant() is "REPEATED_CREATION" or "DUPLICATE_REQUEST" or "ORDER_EXISTS";
 
     /// <summary>
-    /// Cuts the amount to the decimals Gate accepts on that network. The catalogue cannot carry this figure:
-    /// Gate tells it per asset only, in a public call that is made here, right before the withdrawal. What is
-    /// cut off stays on the account. When the read fails in a way that may pass (a fault on Gate's side, a
-    /// rate limit, a dropped connection) the withdrawal is not sent, so nothing can have moved: that is
-    /// reported as a refusal, not as an open outcome.
+    /// Refuses an amount that has more decimals than Gate takes on that network. The amount is never cut
+    /// here: the caller books what it asked for, so what leaves the account has to be that amount or
+    /// nothing. The figure is read right before the withdrawal, in the public call the catalogue reads it
+    /// from, because the catalogue only carries it for the assets it was asked about and may be older than
+    /// a change on Gate's side. When the read fails in a way that may pass (a fault on Gate's side, a rate
+    /// limit, a dropped connection) the withdrawal is not sent, so nothing can have moved: that is reported
+    /// as a refusal, not as an open outcome.
     /// </summary>
-    private async Task<decimal> ToWithdrawPrecisionAsync(string currency, string chain, decimal amount, CancellationToken cancellationToken)
+    private async Task RequireWithdrawPrecisionAsync(string currency, string chain, decimal amount, CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, MakeUri($"{ApiPrefix}/wallet/currency_chains?currency={Uri.EscapeDataString(currency)}"));
-        request.Headers.Add("Accept", "application/json");
         JsonElement chains;
         try
         {
-            chains = await SendAsync(request, cancellationToken).ConfigureAwait(false);
+            chains = await CurrencyChainsAsync(currency, cancellationToken).ConfigureAwait(false);
         }
         catch (ExchangeApiException ex) when (!IsTransient(ex))
         {
             // Without the figure the amount goes out as asked for, and Gate has the last word on it.
-            return amount;
+            return;
         }
         catch (ExchangeApiException ex)
         {
@@ -577,13 +632,9 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
             // The type and nothing else: a transport error's text is not written for the merchant.
             throw new ExchangeApiException(Exchange, null, null, $"Nothing was sent, a read before the withdrawal failed ({ex.GetType().Name}).");
         }
-        foreach (var c in chains.Items())
-        {
-            if (string.Equals(c.Str("chain"), chain, StringComparison.OrdinalIgnoreCase)
-                && int.TryParse(c.Str("decimal"), NumberStyles.None, CultureInfo.InvariantCulture, out var decimals) && decimals <= 18)
-                return Math.Round(amount, decimals, MidpointRounding.ToZero);
-        }
-        return amount;
+        if (ParseWithdrawDecimals(chains).TryGetValue(chain, out var decimals) && Math.Round(amount, decimals, MidpointRounding.ToZero) != amount)
+            throw new ExchangeApiException(Exchange, null, null,
+                $"Nothing was sent: Gate takes {currency} on {chain} with at most {decimals.Inv()} decimals, and {amount.Inv()} has more. The amount is not cut on the way out, so that what leaves the account is what was asked for.");
     }
 
     /// <summary>

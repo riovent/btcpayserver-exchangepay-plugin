@@ -1,3 +1,4 @@
+using System.Globalization;
 using BTCPayServer.Plugins.ExchangePay.Data;
 
 namespace BTCPayServer.Plugins.ExchangePay.Models;
@@ -18,7 +19,19 @@ public sealed class SettlementPageViewModel
     /// <summary>The store's deposits counted since the ledger started that are not final after 14 days.</summary>
     public int NotFinalDeposits { get; init; }
     public IReadOnlyList<RunRowViewModel> OpenRuns { get; init; } = [];
+    /// <summary>
+    /// The transfers that left and whose arrival at the main account is still awaited. They are shown
+    /// whatever page and filter the ended runs have, because "It arrived" is decided from their line.
+    /// </summary>
+    public IReadOnlyList<RunRowViewModel> AwaitedRuns { get; init; } = [];
+    /// <summary>The page of the ended runs that was asked for, the newest first, without the awaited ones.</summary>
     public IReadOnlyList<RunRowViewModel> History { get; init; } = [];
+    /// <summary>What the ended runs were narrowed to.</summary>
+    public RunFilterViewModel Filter { get; init; } = new();
+    /// <summary>Where in the ended runs the page is.</summary>
+    public ListPagerViewModel? Pager { get; init; }
+    /// <summary>How many payout withdrawals need a person beyond the ones "Needs you" lists.</summary>
+    public int MorePayoutsNeedYou { get; init; }
     /// <summary>The store's payout withdrawals; empty for a store that never sent a payout from an exchange account.</summary>
     public PayoutWithdrawalsViewModel? Payouts { get; init; }
     /// <summary>What a decision taken on this page came to, when it needs a second form (the balance check of a pause).</summary>
@@ -233,4 +246,182 @@ public sealed class StepFollowUpViewModel
     public bool FailedAtExchange { get; init; }
     public decimal? BalanceBefore { get; init; }
     public decimal? BalanceNow { get; init; }
+}
+
+/// <summary>
+/// Where a list that is shown a page at a time is, and what the links to its other pages carry. The page
+/// is asked for in the address, so nothing in it is believed: a size the list does not offer is the
+/// default, and a start before the first row is the first row.
+/// </summary>
+public sealed class ListPagerViewModel
+{
+    /// <summary>The sizes of a page a reader can choose, as BTCPay Server's own lists offer them.</summary>
+    public static readonly IReadOnlyList<int> Sizes = [50, 100, 250, 500];
+    public const int DefaultSize = 50;
+    /// <summary>
+    /// How many rows back a list pages, and how far it counts. A page further back costs the database
+    /// every row before it, so beyond this the reader narrows the filters instead.
+    /// </summary>
+    public const int Reach = 10_000;
+
+    public static int SizeOf(int count) => Sizes.Contains(count) ? count : DefaultSize;
+
+    public static int StartOf(int skip) => Math.Clamp(skip, 0, Reach);
+
+    public required string Controller { get; init; }
+    public required string Action { get; init; }
+    public required string StoreId { get; init; }
+    /// <summary>The part of the page the list is in, so that a link leaves the browser there.</summary>
+    public string? Fragment { get; init; }
+    /// <summary>How many rows come before this page.</summary>
+    public int Skip { get; init; }
+    /// <summary>How many rows a page holds.</summary>
+    public int Count { get; init; } = DefaultSize;
+    /// <summary>How many rows this page shows.</summary>
+    public int Shown { get; init; }
+    /// <summary>How many rows the list has, counted no further than <see cref="Reach"/>.</summary>
+    public int Total { get; init; }
+    /// <summary>The list has more rows than were counted.</summary>
+    public bool TotalIsMore { get; init; }
+    /// <summary>There are rows after this page.</summary>
+    public bool HasNext { get; init; }
+    /// <summary>What the address carries besides the page: the filters that are set.</summary>
+    public IReadOnlyDictionary<string, string> Query { get; init; } = new Dictionary<string, string>();
+
+    /// <summary>The page was asked for beyond the last row.</summary>
+    public bool BeyondEnd => Skip > 0 && Shown == 0;
+
+    /// <summary>The next page would start further back than the list pages.</summary>
+    public bool AtReach => HasNext && Skip + Count > Reach;
+
+    /// <summary>What the address of a page of this list carries, the store aside.</summary>
+    public Dictionary<string, string> Values(int skip, int count)
+    {
+        var values = new Dictionary<string, string>(Query, StringComparer.Ordinal);
+        if (skip > 0)
+            values["skip"] = skip.ToString(CultureInfo.InvariantCulture);
+        if (count != DefaultSize)
+            values["count"] = count.ToString(CultureInfo.InvariantCulture);
+        return values;
+    }
+
+    /// <summary>What the address of the list without its filters carries: the size of a page and nothing else.</summary>
+    public Dictionary<string, string> Cleared()
+    {
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (Count != DefaultSize)
+            values["count"] = Count.ToString(CultureInfo.InvariantCulture);
+        return values;
+    }
+}
+
+/// <summary>
+/// A range of days a list is narrowed to, as the address carried it and as it was understood. A day is a
+/// day of the time zone the page shows its times in, which the browser sends along; without one it is a
+/// day of UTC. A day that cannot be read narrows nothing and is told beside its field.
+/// </summary>
+public sealed class DayRangeViewModel
+{
+    public const string NotADayText = "This is not a day. Write it as 2026-01-31.";
+    public const string BeforeFirstDayText = "This day is before the first day.";
+    private const string DayFormat = "yyyy-MM-dd";
+
+    /// <summary>The first day, as it was typed.</summary>
+    public string From { get; private init; } = "";
+    /// <summary>The last day, as it was typed.</summary>
+    public string To { get; private init; } = "";
+    public string? FromError { get; private init; }
+    public string? ToError { get; private init; }
+    /// <summary>The time zone the days were taken in, by its name.</summary>
+    public string TimeZone { get; private init; } = "UTC";
+    /// <summary>The address named the time zone, so the form carries it on as it is.</summary>
+    public bool TimeZoneGiven { get; private init; }
+    /// <summary>The first moment of the first day; null when no first day narrows the list.</summary>
+    public DateTimeOffset? Since { get; private init; }
+    /// <summary>The first moment after the last day; null when no last day narrows the list.</summary>
+    public DateTimeOffset? Before { get; private init; }
+
+    public bool Narrows => Since is not null || Before is not null;
+    public bool Asked => From.Length > 0 || To.Length > 0;
+
+    public static DayRangeViewModel Read(string? from, string? to, string? timeZone)
+    {
+        var zone = TimeZoneInfo.Utc;
+        var given = false;
+        // A name the server does not know is no zone: the days are then days of UTC, and the page says so.
+        if (timeZone?.Trim() is { Length: > 0 and <= 64 } name && TimeZoneInfo.TryFindSystemTimeZoneById(name, out var found))
+        {
+            zone = found;
+            given = true;
+        }
+
+        from = from?.Trim() ?? "";
+        to = to?.Trim() ?? "";
+        var first = Day(from);
+        var last = Day(to);
+        var fromError = from.Length > 0 && first is null ? NotADayText : null;
+        var toError = to.Length > 0 && last is null ? NotADayText : first is not null && last is not null && last < first ? BeforeFirstDayText : null;
+        if (toError is not null)
+            last = null;
+        return new DayRangeViewModel
+        {
+            From = Cut(from),
+            To = Cut(to),
+            FromError = fromError,
+            ToError = toError,
+            TimeZone = given ? zone.Id : "UTC",
+            TimeZoneGiven = given,
+            Since = first is { } f ? StartOf(f, zone) : null,
+            Before = last is { } l && l < DateOnly.MaxValue ? StartOf(l.AddDays(1), zone) : null
+        };
+    }
+
+    private static DateOnly? Day(string text) =>
+        DateOnly.TryParseExact(text, DayFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var day) ? day : null;
+
+    // What cannot be a day is shown again so that it can be corrected, but not at any length.
+    private static string Cut(string text) => text.Length <= 32 ? text : text[..32];
+
+    private static DateTimeOffset StartOf(DateOnly day, TimeZoneInfo zone)
+    {
+        var local = day.ToDateTime(TimeOnly.MinValue, DateTimeKind.Unspecified);
+        // Where the clocks are put forward at midnight the day starts at the first time that exists.
+        for (var i = 0; i < 4 && zone.IsInvalidTime(local); i++)
+            local = local.AddMinutes(30);
+        try
+        {
+            return new DateTimeOffset(local, zone.GetUtcOffset(local)).ToUniversalTime();
+        }
+        catch (ArgumentException)
+        {
+            // The first and the last day a date can name have no start in every zone.
+            return new DateTimeOffset(DateTime.SpecifyKind(local, DateTimeKind.Utc));
+        }
+    }
+}
+
+/// <summary>
+/// What the address of the page "Settlement" asked of the ended runs: the filters and the page. Nothing in
+/// it is believed; what cannot be read narrows nothing.
+/// </summary>
+public sealed record RunListQuery(string? Account = null, string? Kind = null, string? State = null,
+    string? From = null, string? To = null, string? TimeZone = null, int Skip = 0, int Count = 0);
+
+/// <summary>What the ended runs of the page "Settlement" are narrowed to.</summary>
+public sealed class RunFilterViewModel
+{
+    /// <summary>The exchange accounts of the store a reader can choose from.</summary>
+    public IReadOnlyList<KeyValuePair<string, string>> Accounts { get; init; } = [];
+    /// <summary>The id of the account whose runs are shown; null for every account.</summary>
+    public string? Account { get; init; }
+    public SettlementRunKind? Kind { get; init; }
+    /// <summary>The state the runs ended in; null for every one.</summary>
+    public SettlementRunState? State { get; init; }
+    /// <summary>The days the runs ended on.</summary>
+    public DayRangeViewModel Days { get; init; } = DayRangeViewModel.Read(null, null, null);
+
+    /// <summary>Something narrows the list.</summary>
+    public bool Active => Account is not null || Kind is not null || State is not null || Days.Narrows;
+    /// <summary>The form is shown with what was typed, also when none of it could be used.</summary>
+    public bool Asked => Active || Days.Asked;
 }

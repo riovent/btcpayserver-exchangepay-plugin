@@ -83,6 +83,14 @@ public sealed record ExchangeDescriptor
     /// adds the ones of this list it still wants. Null when one catalogue read covers every asset.
     /// </summary>
     public IReadOnlyList<string>? CatalogueAssets { get; init; }
+    /// <summary>
+    /// True when one catalogue read covers every asset but leaves out how many decimals a withdrawal may
+    /// carry, which the exchange tells one asset per call. The catalogue then carries
+    /// <see cref="AssetNetwork.WithdrawPrecision"/> for the assets the caller names in
+    /// <see cref="ExchangeConnectionOptions.Assets"/> and for no other. Naming assets does not narrow the
+    /// catalogue of such an exchange.
+    /// </summary>
+    public bool WithdrawPrecisionByAsset { get; init; }
     /// <summary>Maps the exchange's network codes to canonical network ids.</summary>
     public required ChainMap Chains { get; init; }
 

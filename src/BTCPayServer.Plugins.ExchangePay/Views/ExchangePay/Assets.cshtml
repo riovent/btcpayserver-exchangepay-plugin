@@ -1,9 +1,14 @@
+@using BTCPayServer.Plugins.ExchangePay.Controllers
 @model AssetsViewModel
 @{
     ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Assets and networks"]).SetCategory(WellKnownCategories.Store));
 }
 
-<form method="post" asp-action="Assets" asp-route-storeId="@Model.StoreId" autocomplete="off" id="AssetsForm">
+@*
+    The form that saves says which list it was sent from, so that the same list comes back after it. The
+    values of the list come first in the tag: set after the store, they would take its place.
+*@
+<form method="post" asp-action="Assets" asp-all-route-data="@Model.Route()" asp-route-storeId="@Model.StoreId" autocomplete="off" id="AssetsForm">
     <div class="sticky-header align-items-start">
         <div class="d-flex flex-column gap-1 flex-grow-1">
             <h2 class="mb-0">@ViewData["Title"]</h2>
@@ -31,7 +36,7 @@
             <a asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@Model.StoreId" class="alert-link" text-translate="true">Look at the accounts</a>
         </div>
     }
-    else if (Model.Assets.Count == 0)
+    else if (Model.All == 0)
     {
         <div class="alert alert-warning" role="alert" id="NothingOffered">
             <span text-translate="true">The accounts that can receive reported no asset this server has a payment method for. "Refresh" on the accounts page reads them again.</span>
@@ -39,8 +44,51 @@
         </div>
     }
 
+    @if (Model.All > 0)
+    {
+        @*
+            The fields that narrow the list stand inside the form that saves, where the list is, and belong
+            to the form at the end of the page that only reads: what that one sends is the address of the
+            narrowed list, from its first page.
+        *@
+        <div class="row g-3 align-items-end mb-4" id="AssetFilterFields">
+            <div class="col-12 col-sm-6 col-lg-4">
+                <label for="FilterSearch" class="form-label" text-translate="true">Search</label>
+                <input type="search" form="AssetFilter" id="FilterSearch" name="searchText" value="@Model.SearchText" maxlength="@UIExchangePayAssetsController.MaxSearchLength" class="form-control" placeholder="@StringLocalizer["A part of the code or of the name"]" />
+            </div>
+            <div class="col-12 col-sm-6 col-lg-3">
+                <label for="FilterState" class="form-label" text-translate="true">Show</label>
+                <select form="AssetFilter" id="FilterState" name="state" class="form-select">
+                    <option value="" text-translate="true">Every asset</option>
+                    <option value="@AssetStates.Accepted" selected="@(Model.State == AssetStates.Accepted)" text-translate="true">Accepted</option>
+                    <option value="@AssetStates.NotAccepted" selected="@(Model.State == AssetStates.NotAccepted)" text-translate="true">Not accepted</option>
+                    <option value="@AssetStates.Attention" selected="@(Model.State == AssetStates.Attention)" text-translate="true">Accepted, but not payable</option>
+                </select>
+            </div>
+            <div class="col-12 col-lg-auto d-flex flex-wrap align-items-center gap-3">
+                <button type="submit" form="AssetFilter" id="FilterSubmit" class="btn btn-secondary" text-translate="true">Filter</button>
+                @if (Model.Filtered)
+                {
+                    <a asp-action="Assets" asp-all-route-data="@Model.Route(filters: false, page: false)" asp-route-storeId="@Model.StoreId" id="ClearFilters" text-translate="true">Clear filters</a>
+                }
+            </div>
+        </div>
+    }
+
+    @if (Model.All > 0 && Model.Assets.Count == 0)
+    {
+        <p class="text-secondary" id="NoAssetMatches">
+            <span text-translate="true">No asset matches the filters.</span>
+            <a asp-action="Assets" asp-all-route-data="@Model.Route(filters: false, page: false)" asp-route-storeId="@Model.StoreId" id="ClearFiltersEmpty" text-translate="true">Clear filters</a>
+        </p>
+    }
+
     @if (Model.Assets.Count > 0)
     {
+        @if (Model.Assets.Count < Model.All)
+        {
+            <p class="text-secondary" id="ShownOfAll">@StringLocalizer["Assets shown here: {0} of {1}. \"Save\" saves the ticks of the assets shown here; every other asset stays as it is. Save before you move to another page or change the filters.", Model.Assets.Count, Model.All]</p>
+        }
         <div class="table-responsive-md">
             <table class="table table-hover mb-0">
                 <thead>
@@ -107,8 +155,17 @@
                 </tbody>
             </table>
         </div>
+        <div id="AssetPages"><vc:pager view-model="Model" /></div>
         <p class="text-secondary mt-3 mb-2" text-translate="true">New invoices offer every asset you tick, on every network your accounts take it on unless you choose networks for it. An asset you untick is not offered on new invoices any more; an invoice that already offers it can still be paid with it.</p>
         <p class="text-secondary mb-0" text-translate="true">The list holds what the accounts that can receive reported when they were last read. The server reads them again by itself about every half hour; "Refresh" on the accounts page does it at once.</p>
+    }
+</form>
+
+@* A form that only reads. Its fields stand above the list, inside the form that saves. *@
+<form method="get" asp-action="Assets" asp-route-storeId="@Model.StoreId" id="AssetFilter">
+    @if (Model.Count != AssetsViewModel.CountDefault)
+    {
+        <input type="hidden" name="count" value="@Model.Count" />
     }
 </form>
 

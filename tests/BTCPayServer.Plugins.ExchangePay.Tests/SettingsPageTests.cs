@@ -214,4 +214,33 @@ public sealed class SettingsPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal(MatchMode.ReservedAddress, kept.Mode);
         Assert.Equal(before.Address, kept.Address);
     }
+
+    [Fact]
+    public async Task The_number_of_waiting_invoices_counts_each_invoice_of_this_store_once_while_it_holds_a_claim()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await host.SaveSettingsAsync(Store, s => s.Mode = MatchMode.ExactAmount);
+        await host.SaveSettingsAsync(Other, s => s.Mode = MatchMode.ExactAmount);
+        await host.AddAccountAsync(Store, uid: "shared-settings", configure: e => e.Offer("USDT", "tron", "TRX").Offer("USDC", "tron", "TRX"));
+        await host.AddAccountAsync(Other, uid: "shared-settings");
+        for (var i = 1; i <= 7; i++)
+            await host.ReserveAsync(Store, $"inv-{i}", amount: 10m + i);
+        // One invoice also holds a claim for a second asset, one gave its claim back, and two belong to another store.
+        await host.ReserveAsync(Store, "inv-1", "USDC", amount: 5m);
+        await host.Reservations.ReleaseAsync((await host.AllReservationsAsync()).Single(r => r.InvoiceId == "inv-7").Id);
+        await host.ReserveAsync(Other, "inv-theirs-1", amount: 31m);
+        await host.ReserveAsync(Other, "inv-theirs-2", amount: 32m);
+        // Seven claims of six invoices.
+        Assert.Equal(7, (await host.Reservations.ListActiveAsync(Store)).Count);
+
+        Assert.Equal(6, await host.Reservations.CountWaitingInvoicesAsync(Store));
+        Assert.Equal(2, await host.Reservations.CountWaitingInvoicesAsync(Other));
+        Assert.Equal(0, await host.Reservations.CountWaitingInvoicesAsync("store-without-invoices"));
+        var controller = Controller(host);
+        var result = await controller.Settings();
+        Assert.Equal(6, Pages.Model<StoreSettingsViewModel>(result).WaitingInvoices);
+        var page = await ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePaySettingsController.Settings), result);
+        Assert.Contains("6 invoice(s) hold an account right now.", page.Text);
+        Assert.Equal(2, Pages.Model<StoreSettingsViewModel>(await Controller(host, Other).Settings()).WaitingInvoices);
+    }
 }

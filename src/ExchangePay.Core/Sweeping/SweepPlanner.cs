@@ -19,9 +19,30 @@ public sealed record SweepPolicy
     public decimal MaxFeePercent { get; init; } = 1m;
 }
 
+/// <summary>Which limit kept a sweep from being planned.</summary>
+public enum SweepRefusal
+{
+    None,
+    /// <summary>The limits themselves are wrong, or no route was given.</summary>
+    Other,
+    /// <summary>The fee takes all that is there.</summary>
+    NothingLeft,
+    /// <summary>Less than the merchant's own minimum.</summary>
+    BelowMinimum,
+    /// <summary>Less than the exchange withdraws on the network.</summary>
+    BelowWithdrawMinimum,
+    /// <summary>Less than the main account credits on the network.</summary>
+    BelowDepositMinimum,
+    /// <summary>The fee is a larger share of the amount than the merchant allows.</summary>
+    FeeShare
+}
+
 public sealed record SweepDecision(bool ShouldSweep, decimal Amount, SweepRoute? Route, string Reason)
 {
-    public static SweepDecision Skip(string reason) => new(false, 0m, null, reason);
+    /// <summary>The limit that refused the last route that was tried. None when a sweep is planned.</summary>
+    public SweepRefusal Refusal { get; init; }
+
+    public static SweepDecision Skip(string reason, SweepRefusal refusal = SweepRefusal.Other) => new(false, 0m, null, reason) { Refusal = refusal };
 }
 
 /// <summary>Chooses the cheapest route and the amount of a sweep. Pure, so every limit can be tested.</summary>
@@ -66,6 +87,7 @@ public static class SweepPlanner
         if (routes.Count == 0)
             return SweepDecision.Skip("The two accounts share no network with a known withdrawal fee for this asset.");
         string? lastReason = null;
+        var last = SweepRefusal.Other;
         foreach (var route in routes)
         {
             var amount = available - policy.KeepAmount - route.Fee;
@@ -73,32 +95,37 @@ public static class SweepPlanner
             if (amount <= 0)
             {
                 lastReason = Invariant($"Nothing is left to send after the amount to keep and the fee of {route.Fee}.");
+                last = SweepRefusal.NothingLeft;
                 continue;
             }
             if (amount < policy.MinAmount)
             {
                 lastReason = Invariant($"{amount} is below the sweep minimum of {policy.MinAmount}.");
+                last = SweepRefusal.BelowMinimum;
                 continue;
             }
             if (route.Source.WithdrawMin is { } min && amount < min)
             {
                 lastReason = Invariant($"{amount} is below the exchange's withdrawal minimum of {min} on {route.Source.Chain}.");
+                last = SweepRefusal.BelowWithdrawMinimum;
                 continue;
             }
             // The fee may come out of the amount, so what arrives can be the amount minus the fee.
             if (route.Destination.MinDeposit is { } minDeposit && amount - route.Fee < minDeposit)
             {
                 lastReason = Invariant($"What would arrive is below the main account's deposit minimum of {minDeposit} on {route.Destination.Chain}.");
+                last = SweepRefusal.BelowDepositMinimum;
                 continue;
             }
             if (route.Fee > 0 && route.Fee > amount * policy.MaxFeePercent / 100m)
             {
                 lastReason = Invariant($"The fee of {route.Fee} on {route.Source.Chain} is more than {policy.MaxFeePercent}% of {amount}.");
+                last = SweepRefusal.FeeShare;
                 continue;
             }
             return new SweepDecision(true, amount, route, Invariant($"Send {amount} over {route.Source.Chain}, fee {route.Fee}."));
         }
-        return SweepDecision.Skip(lastReason ?? "No route passes the limits.");
+        return SweepDecision.Skip(lastReason ?? "No route passes the limits.", last);
     }
 
     /// <summary>

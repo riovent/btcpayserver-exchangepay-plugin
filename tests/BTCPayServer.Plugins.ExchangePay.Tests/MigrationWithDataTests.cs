@@ -20,6 +20,7 @@ public sealed class MigrationWithDataTests(MigrationWithDataTests.DatabaseOfTheF
     private const string Second = "20261214000000_SettlementAndPayouts";
     private const string Third = "20261214120000_SettlementLedgerSweep";
     private const string Fourth = "20261215000000_StepPriceBeforeSend";
+    private const string Fifth = "20261216100000_ListPages";
 
     /// <summary>A database as the first version left it: only its one migration was applied.</summary>
     public sealed class DatabaseOfTheFirstVersion : TestDatabase
@@ -33,7 +34,7 @@ public sealed class MigrationWithDataTests(MigrationWithDataTests.DatabaseOfTheF
         await using (var db = database.CreateContext())
         {
             Assert.Equal([First], await db.Database.GetAppliedMigrationsAsync());
-            Assert.Equal([Second, Third, Fourth], await db.Database.GetPendingMigrationsAsync());
+            Assert.Equal([Second, Third, Fourth, Fifth], await db.Database.GetPendingMigrationsAsync());
         }
         Assert.Equal(0L, await database.ScalarAsync<long>(
             $"SELECT count(*) FROM information_schema.tables WHERE table_schema = '{Schema}' AND table_name = 'SettlementPools'"));
@@ -88,7 +89,7 @@ public sealed class MigrationWithDataTests(MigrationWithDataTests.DatabaseOfTheF
 
         await using (var db = database.CreateContext())
         {
-            Assert.Equal([First, Second, Third, Fourth], await db.Database.GetAppliedMigrationsAsync());
+            Assert.Equal([First, Second, Third, Fourth, Fifth], await db.Database.GetAppliedMigrationsAsync());
             Assert.Empty(await db.Database.GetPendingMigrationsAsync());
             Assert.False(db.Database.HasPendingModelChanges());
 

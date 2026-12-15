@@ -107,6 +107,11 @@ A store can have up to 50 accounts, also several at one exchange. Their order on
 matters: by default an invoice is given the first free account from the top. Change the order by
 dragging a row or with the arrows.
 
+The list can be searched by label or exchange name and narrowed to the main account or the accounts
+that receive payments, and to the accounts that are enabled, disabled or whose key the exchange
+refused. The number in front of an account is its place among all of them. In a narrowed list an
+account changes places with the accounts shown only; the others keep their places.
+
 #### What the key needs
 
 Give the key what the table names and nothing else. For an account that only receives, leave
@@ -152,6 +157,11 @@ take it, the smallest deposit the exchange credits, and whether payers have to a
 
 Unticking an asset stops offering it on new invoices; an invoice that already offers it can still
 be paid with it. "Remove" deletes the asset's settings from the store.
+
+The list shows 50 assets on a page, or 100, 250 or 500. It can be searched by an asset's code or
+name and narrowed to the accepted assets, the ones not accepted, and the ones that are accepted
+but cannot be paid with right now. "Save" saves the ticks of the assets shown on the page; every
+other asset stays as it is, so save before you move to another page or change the filters.
 
 Kraken has to be asked about each asset on its own. Its list therefore holds its most used assets
 and the ones the store has settings for. "An asset that is not on the list" asks Kraken about one
@@ -207,7 +217,8 @@ gets no address. Where the asset is offered on several networks, the payer picks
 "All accounts are busy for USDT right now. Please try again in a moment or pick another asset."
 Where it is offered on one network only, the checkout shows no address for the asset and says
 nothing more; the reason is in the invoice's log. The Overview page shows how many accounts are in
-use and which of the two a payer meets.
+use and which of the two a payer meets. Per account it names the first five invoices that wait
+there and counts the rest.
 
 **How long an account is held.** An account is not free the moment its invoice ends, because a
 payment may still be on its way.
@@ -225,8 +236,11 @@ invoice holds the account then, it goes to the invoice that held the account las
 ## How a payment is found
 
 1. The payer picks the asset in the checkout and is asked "Which network will you send USDT on?".
-   After the pick the checkout shows the address, the amount and, where the network needs one, the
-   memo or tag. The payer can change the network until a payment was received.
+   Each network is one large button. With more than six networks the list has a search field above
+   it and scrolls within the checkout instead of growing; typing a part of a network's name
+   narrows it. After the pick the checkout shows the address, the amount and, where the network
+   needs one, the memo or tag. The payer can change the network until a payment was received; the
+   network in use is marked, and in a long list it stands first.
 2. While an invoice waits on an account, the server reads the account's deposit history with the
    account's key. It does so every 15 seconds unless the setting says otherwise, and never more
    often than the plugin allows for that exchange.
@@ -280,6 +294,14 @@ on the Deposits page does that for one account, one asset and the last 24 hours,
 The page has four more lists: "Set aside", "With an invoice", "Waiting for their payment" and
 "Waiting for the exchange".
 
+Every list shows 50 deposits on a page, or 100, 250 or 500, the newest first. A list can be
+narrowed by account, by asset, by the deposit's state at the exchange and by the days on which the
+server first read the deposit; the two days are whole days in your browser's time zone. "Find by
+id" finds a deposit by the whole id of its invoice or by the whole id the exchange gave the
+deposit, and says which list holds it. A transaction id is not searched for. "With an invoice" and
+"Set aside" grow without end, so the page counts them only when you search; without a search it
+moves through them page by page.
+
 ## Settlement
 
 Settlement is what the plugin can do with payments after they arrived: sell them for one asset,
@@ -303,10 +325,12 @@ account).
   cannot KuCoin TR, Bybit EU, Gate TR and WhiteBIT's EU and TR sites.
 - **"This account may withdraw"**, in the section "Sending to the main account". What was settled
   leaves the account by withdrawal, only to an address the plugin read from the main account with
-  that account's own key. "Networks for transfers" decides the network. With no choice a transfer
-  uses any network both accounts have, the lowest fee first, by the fees the exchange reports when
-  the transfer is planned. To keep to one network, or to your own order, list up to six networks; a
-  transfer then uses the first one both accounts have. Coinbase and Bitstamp accounts cannot withdraw through the plugin, and neither can
+  that account's own key. "Networks for transfers" decides the network. With no choice every
+  transfer goes over the network with the lowest fee of all the networks both accounts have, by the
+  fees the exchange reports when the transfer is planned, and over no other: when that network does
+  not take the amount, the transfer waits and the Settlement page says why. To keep to one network,
+  or to your own order, list up to six networks; a transfer then uses the first one both accounts
+  have, whatever its fee. Coinbase and Bitstamp accounts cannot withdraw through the plugin, and neither can
   accounts on OKX Europe, KuCoin TR and WhiteBIT's EU and TR sites.
 
 Switching one of the two on asks the exchange again what the key may do. For selling, a key that
@@ -385,8 +409,12 @@ withdrawal fee apply and are the store's.
   "Confirm the address". The first transfer to a confirmed address is a small "Proof transfer" of
   the amount the page names, ordinary transfers follow once it has been seen among the main
   account's deposits, and an address the exchange changed waits for you again.
-- **Runs** lists the sales and transfers that are open and the last 50 that ended. Each run has a
-  page with its steps, its figures and what was asked of the exchange.
+- **Runs** lists the sales and transfers that are open, the transfers that were sent and whose
+  arrival is awaited, and the ones that ended. The ended runs are shown 50 on a page, or 100, 250
+  or 500, the newest first. They can be narrowed by account, by kind (sales, or transfers to the
+  main account), by how they ended (done, failed, cancelled) and by days, which are whole days in
+  your browser's time zone. The pages reach 10,000 runs back; narrow the list to see older ones.
+  Each run has a page with its steps, its figures and what was asked of the exchange.
 
 Only the people who may change the store's settings see these pages and decide there.
 
@@ -423,7 +451,11 @@ exactly the payout's amount. The exchange's withdrawal fee is the store's and le
 with it.
 
 **Following a payout.** Each withdrawal has a page of its own, linked from the payout in BTCPay
-Server, and "Payout withdrawals" lists them all. The payout is in progress while the withdrawal is
+Server, and "Payout withdrawals" lists them all: first the ones that need you, then the ones that
+have not ended, then the ended ones, 50 on a page or 100, 250 or 500, the newest first. The ended
+ones can be narrowed by state, asset and days, and the id of a payout finds that payout's
+withdrawals in any state. The Settlement page shows the first ten of each and links to the full
+list. The payout is in progress while the withdrawal is
 on its way, and completed, with the transaction id, when the exchange reports the withdrawal as
 done. When the exchange refuses the withdrawal, the payout is back among those awaiting payment,
 and the withdrawal's page has the exchange's sentence. When the exchange

@@ -105,8 +105,7 @@ public sealed class UIExchangePaySettingsController(
             .Select(a => new MainAccountOption(a.Id, a.Label, a.ExchangeName, a.Enabled))
             .ToList();
         var perNetwork = ExchangeRegistry.All.Where(d => d.NetworkKnownForEveryDeposit).ToList();
-        var waiting = (await reservations.ListActiveAsync(StoreId, HttpContext.RequestAborted))
-            .Select(r => r.InvoiceId).Distinct(StringComparer.Ordinal).Count();
+        var waiting = await reservations.CountWaitingInvoicesAsync(StoreId, HttpContext.RequestAborted);
         return new StoreSettingsViewModel
         {
             StoreId = StoreId,

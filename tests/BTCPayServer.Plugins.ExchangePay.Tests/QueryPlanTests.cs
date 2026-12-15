@@ -31,10 +31,13 @@ public sealed class QueryPlanTests(QueryPlanTests.Database database) : IClassFix
 
     /// <summary>How PostgreSQL runs what each part of the pass sent.</summary>
     /// <param name="Lists">The deposits page, by the list it showed.</param>
+    /// <param name="Narrowed">The deposits page with a filter, by the list and the filter (<see cref="Narrowed"/>).</param>
     /// <param name="Deposit">The page of one deposit, by the deposit's id at the exchange.</param>
     internal sealed record Recorded(
         IReadOnlyList<QueryPlan> Overview,
+        IReadOnlyList<QueryPlan> Settings,
         IReadOnlyDictionary<string, IReadOnlyList<QueryPlan>> Lists,
+        IReadOnlyDictionary<(string List, string By), IReadOnlyList<QueryPlan>> Narrowed,
         IReadOnlyDictionary<string, IReadOnlyList<QueryPlan>> Deposit,
         IReadOnlyList<QueryPlan> Periodic,
         IReadOnlyList<QueryPlan> Invoice);
@@ -178,6 +181,40 @@ public sealed class QueryPlanTests(QueryPlanTests.Database database) : IClassFix
             p.ToString()));
     }
 
+    [Fact]
+    public async Task What_the_overview_says_about_claims_is_counted_among_the_held_ones_and_only_a_few_invoices_come_to_the_page()
+    {
+        var plans = (await RecordedAsync()).Overview.Where(p => p.Touches("Reservations")).ToArray();
+
+        // The kinds of claims with their numbers, the invoices of each asset, and the few invoices the page names.
+        var kinds = Assert.Single(plans, p => p.Statement.Text.Contains("max(r0.\"AmountSlot\")"));
+        var invoices = Assert.Single(plans, p => p.Statement.Text.Contains("count(DISTINCT r.\"InvoiceId\")"));
+        var named = Assert.Single(plans, p => p.Statement.Text.Contains("ROW_NUMBER()"));
+        Assert.Contains("row <= " + OverviewService.MaxHeldListed, named.Statement.Text);
+        foreach (var plan in new[] { kinds, invoices, named })
+        {
+            Assert.False(plan.ReadsAllOf("Reservations"), plan.ToString());
+            // Read out of the index that holds the claims that are held now and no other reservation.
+            Assert.All(plan.Steps.Where(s => s.Table == "Reservations"), s => Assert.Equal(ExchangePayDbContext.ClaimExclusion, s.Index));
+        }
+        // No statement brings a row for each claim: each one counts, or is cut to a few rows for an account.
+        Assert.All(plans, p => Assert.True(p.Statement.Text.Contains("GROUP BY") || p.Statement.Text.Contains("ROW_NUMBER()"), p.ToString()));
+    }
+
+    [Fact]
+    public async Task The_settings_page_has_the_database_count_the_invoices_that_wait_among_the_held_claims()
+    {
+        var plans = (await RecordedAsync()).Settings;
+
+        // One invoice waits, among twenty thousand that once did: the page asks for the number and gets a number.
+        var waiting = Assert.Single(plans, p => p.Touches("Reservations"));
+        Assert.StartsWith("SELECT count(*)", waiting.Statement.Text);
+        Assert.Contains("DISTINCT", waiting.Statement.Text);
+        Assert.False(waiting.ReadsAllOf("Reservations"), waiting.ToString());
+        Assert.Contains(waiting.Steps, s => s.Table == "Reservations" && s.Index is not null);
+        Assert.DoesNotContain(plans, p => p.Touches("Deposits"));
+    }
+
     [Theory]
     [InlineData(DepositLists.Open, ExchangePayDbContext.UndecidedIndex)]
     [InlineData(DepositLists.Unwritten, ExchangePayDbContext.PaymentOwedIndex)]
@@ -257,6 +294,146 @@ public sealed class QueryPlanTests(QueryPlanTests.Database database) : IClassFix
         Assert.True(candidates.Uses("IX_Reservations_StoreId_Asset_From"), candidates.ToString());
     }
 
+    // ---- The deposits page, narrowed ------------------------------------------------------------
+
+    /// <summary>What the deposits page is narrowed to in turn. The searches are last.</summary>
+    private static readonly string[] Narrowings =
+        ["account", "asset", "state", "state not final", "days", "everything", "invoice", "deposit", "nothing"];
+    private static bool IsSearch(string by) => by is "invoice" or "deposit" or "nothing";
+    private static readonly string[] GrowingLists = [DepositLists.Credited, DepositLists.Aside];
+
+    private static bool IsCount(QueryPlan plan) => plan.Statement.Text.StartsWith("SELECT count(*)", StringComparison.Ordinal);
+
+    /// <summary>A statement that looks for an id: the narrowed list, its count, and the look into the other lists.</summary>
+    private static bool IsSearchForAnId(QueryPlan plan) => plan.Touches("Deposits") && plan.Statement.Text.Contains("d.\"DepositId\" =");
+
+    /// <summary>
+    /// The statements that count a whole list, as the page sends them when nothing narrows it. A narrowed
+    /// count is another statement, however it ends, and is held to the rule of every other statement.
+    /// </summary>
+    private static HashSet<string> CountsOfWholeLists(Recorded recorded) =>
+        recorded.Lists.Values.SelectMany(plans => plans).Where(IsCountOfAWholeList).Select(p => p.Statement.Text).ToHashSet(StringComparer.Ordinal);
+
+    [Fact]
+    public async Task Narrowed_the_deposits_page_goes_through_all_deposits_for_the_counts_of_whole_lists_only()
+    {
+        var recorded = await RecordedAsync();
+        var whole = CountsOfWholeLists(recorded);
+
+        Assert.Equal(2, whole.Count);
+        Assert.Equal(DepositLists.All.Count * Narrowings.Length, recorded.Narrowed.Count);
+        foreach (var ((list, by), plans) in recorded.Narrowed)
+        {
+            // The page of rows was read. An id that the list does not have is looked for in the other lists too.
+            Assert.InRange(plans.Count(IsListOfDeposits), 1, IsSearch(by) ? 2 : 1);
+            Assert.Equal(2, plans.Count(p => whole.Contains(p.Statement.Text)));
+            foreach (var plan in plans)
+            {
+                Assert.False(plan.ReadsAllOf("Reservations"), $"{list} by {by} goes through every reservation: " + plan);
+                if (plan.ReadsAllOf("Deposits"))
+                    Assert.True(whole.Contains(plan.Statement.Text), $"{list} by {by} goes through every deposit: " + plan);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(DepositLists.Open, ExchangePayDbContext.UndecidedIndex)]
+    [InlineData(DepositLists.Unwritten, ExchangePayDbContext.PaymentOwedIndex)]
+    [InlineData(DepositLists.Unfinished, ExchangePayDbContext.UnfinishedIndex)]
+    public async Task Narrowed_a_list_of_deposits_that_wait_is_read_and_counted_among_those_only(string list, string index)
+    {
+        var recorded = await RecordedAsync();
+        var whole = CountsOfWholeLists(recorded);
+
+        // A deposit that waits for its payment is final at the exchange, so no index is needed to find
+        // none that is not final: that one case is left to the rule that no statement reads every deposit.
+        foreach (var by in Narrowings.Where(by => !IsSearch(by) && !(list == DepositLists.Unwritten && by == "state not final")))
+        {
+            var plans = recorded.Narrowed[(list, by)];
+            var rows = Assert.Single(plans, IsListOfDeposits);
+            Assert.True(rows.Uses(index), $"{list} by {by}: " + rows);
+            // Five numbers for the tabs, and the number of deposits that match: counted in the same index.
+            var counts = plans.Where(IsCount).ToArray();
+            Assert.Equal(6, counts.Length);
+            var matching = Assert.Single(counts, c => !whole.Contains(c.Statement.Text) && c.Statement.Parameters.Count > 1);
+            Assert.True(matching.Uses(index), $"{list} by {by}: " + matching);
+        }
+    }
+
+    [Fact]
+    public async Task The_two_lists_that_only_grow_are_counted_narrowed_only_for_a_search()
+    {
+        var recorded = await RecordedAsync();
+        var whole = CountsOfWholeLists(recorded);
+
+        foreach (var list in GrowingLists)
+        {
+            foreach (var by in Narrowings)
+            {
+                var counts = recorded.Narrowed[(list, by)].Where(IsCount).ToArray();
+                // The five numbers of the tabs are always there. A sixth is the number of deposits found.
+                Assert.Equal(IsSearch(by) ? 6 : 5, counts.Length);
+                Assert.Equal(2, counts.Count(c => whole.Contains(c.Statement.Text)));
+                Assert.Equal(IsSearch(by) ? 1 : 0, counts.Count(IsSearchForAnId));
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Narrowed_a_page_of_a_list_that_only_grows_is_read_through_an_index_and_never_sorted_out_of_all_deposits()
+    {
+        var narrowed = (await RecordedAsync()).Narrowed;
+
+        foreach (var list in GrowingLists)
+        {
+            foreach (var by in Narrowings.Where(by => !IsSearch(by)))
+            {
+                var rows = Assert.Single(narrowed[(list, by)], IsListOfDeposits);
+                Assert.False(rows.ReadsAllOf("Deposits"), $"{list} by {by}: " + rows);
+                Assert.Contains(rows.Steps, s => s.Index is { } index && index.StartsWith("IX_Deposits_", StringComparison.Ordinal));
+            }
+        }
+        // With an invoice, the newest come first out of the index of when they were first read, and the
+        // read stops when the page is full. This holds for a filter that many deposits pass.
+        foreach (var by in new[] { "account", "asset", "state", "days", "everything" })
+        {
+            var rows = Assert.Single(narrowed[(DepositLists.Credited, by)], IsListOfDeposits);
+            Assert.True(rows.Uses("IX_Deposits_FirstSeen"), $"credited by {by}: " + rows);
+        }
+        // A state the exchange has not finished is in the index that holds only such deposits.
+        var unfinished = Assert.Single(narrowed[(DepositLists.Credited, "state not final")], IsListOfDeposits);
+        Assert.True(unfinished.Uses(ExchangePayDbContext.UnfinishedIndex), unfinished.ToString());
+    }
+
+    [Fact]
+    public async Task A_search_for_an_id_is_a_look_into_the_index_of_invoices_and_one_into_the_index_of_the_exchanges_ids()
+    {
+        var narrowed = (await RecordedAsync()).Narrowed;
+
+        foreach (var list in DepositLists.All)
+        {
+            foreach (var by in Narrowings.Where(IsSearch))
+            {
+                var searches = narrowed[(list, by)].Where(IsSearchForAnId).ToArray();
+                // The page of rows and their number; where the list has nothing for the id, also the look into the other lists.
+                Assert.InRange(searches.Length, 2, 3);
+                Assert.Equal(searches.Length - 1, searches.Count(IsListOfDeposits));
+                if (by == "nothing")
+                    Assert.Equal(3, searches.Length);
+                Assert.All(searches, search =>
+                {
+                    Assert.True(search.Uses("IX_Deposits_InvoiceId"), $"{list} by {by}: " + search);
+                    Assert.True(search.Uses("IX_Deposits_AccountKey_DepositId"), $"{list} by {by}: " + search);
+                    Assert.False(search.ReadsAllOf("Deposits"), $"{list} by {by}: " + search);
+                    Assert.DoesNotContain(search.Steps, s => s.Index == "IX_Deposits_FirstSeen");
+                });
+            }
+        }
+        // The invoice and the deposit of the history are among the deposits with an invoice, and are found there at once.
+        Assert.Equal(2, narrowed[(DepositLists.Credited, "invoice")].Count(IsSearchForAnId));
+        Assert.Equal(2, narrowed[(DepositLists.Credited, "deposit")].Count(IsSearchForAnId));
+    }
+
     private static void AssertNoneReadsAll(IReadOnlyList<QueryPlan> plans)
     {
         foreach (var plan in plans)
@@ -315,12 +492,41 @@ public sealed class QueryPlanTests(QueryPlanTests.Database database) : IClassFix
             await Pages.Arm(new UIExchangePayOverviewController(host.Overview, host.Accounts, host.Settings, host.RateCheck, host.Assets,
                 ExchangePayDefaultRules.Build(host.Assets.All, []), ExchangePayDefaultRules.Others.None,
                 host.Logs.For<UIExchangePayOverviewController>(), new PlainLocalizer()), Store).Overview()));
+        var settings = await SentByAsync(async () => Assert.Equal(1, Pages.Model<StoreSettingsViewModel>(
+            await Pages.Arm(new UIExchangePaySettingsController(host.Settings, host.Accounts, host.Reservations, host.Get<SettlementLedger>(),
+                host.Assets, new PlainLocalizer()), Store).Settings()).WaitingInvoices));
         var lists = new Dictionary<string, IReadOnlyList<QueryPlan>>(StringComparer.Ordinal);
         foreach (var list in new[] { DepositLists.Open, DepositLists.Aside, DepositLists.Credited, DepositLists.Unwritten, DepositLists.Unfinished })
         {
             lists[list] = await SentByAsync(async () =>
                 // Not a page of nothing: every list has a deposit to show.
                 Assert.NotEmpty(Pages.Model<DepositsViewModel>(await DepositsPage().Deposits(list)).Deposits));
+        }
+        // Each list narrowed in turn: by the store's account, on which half of the history is, by an asset
+        // and a state that many of its deposits have, by a state that few have, by a week of the history,
+        // by all of these together, and by an id: of an invoice, of a deposit, and one that nothing has.
+        var narrowed = new Dictionary<(string, string), IReadOnlyList<QueryPlan>>();
+        var accountId = (await host.Accounts.ListAsync(Store)).Single().Id;
+        var from = host.Now.AddDays(-30).ToString(DepositsViewModel.DayFormat, CultureInfo.InvariantCulture);
+        var to = host.Now.AddDays(-24).ToString(DepositsViewModel.DayFormat, CultureInfo.InvariantCulture);
+        foreach (var list in DepositLists.All)
+        {
+            foreach (var by in Narrowings)
+            {
+                narrowed[(list, by)] = await SentByAsync(async () =>
+                {
+                    var model = Pages.Model<DepositsViewModel>(await DepositsPage().Deposits(list,
+                        account: by is "account" or "everything" ? accountId : null,
+                        asset: by is "asset" or "everything" ? "USDT" : null,
+                        state: by is "state" or "everything" ? "settled" : by == "state not final" ? "processing" : null,
+                        from: by is "days" or "everything" ? from : null,
+                        to: by is "days" or "everything" ? to : null,
+                        searchText: by switch { "invoice" => "history-inv500", "deposit" => "history-dep500", "nothing" => "no-such-id", _ => null },
+                        timezone: "Europe/Berlin"));
+                    Assert.True(model.Filtered);
+                    Assert.Empty(model.FilterProblems);
+                });
+            }
         }
         var deposit = new Dictionary<string, IReadOnlyList<QueryPlan>>(StringComparer.Ordinal);
         foreach (var id in new[] { "d-stray", "d-unfinished", "d-paid" })
@@ -360,7 +566,7 @@ public sealed class QueryPlanTests(QueryPlanTests.Database database) : IClassFix
             await host.Reservations.ReleaseAsync(reservation.Id);
         });
 
-        return new Recorded(overview, lists, deposit, periodic, invoice);
+        return new Recorded(overview, settings, lists, narrowed, deposit, periodic, invoice);
     }
 
     /// <summary>

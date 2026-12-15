@@ -155,9 +155,15 @@ public sealed class UIExchangePayPayoutsController(
 
     // ---- The withdrawals ------------------------------------------------------------------------------
 
+    /// <summary>
+    /// The list. What narrows the ended withdrawals and which page is shown comes in the address, so that
+    /// a link, the browser's "back" and the page loading itself again show the same list. None of it is needed.
+    /// </summary>
     [HttpGet("payouts/withdrawals")]
-    public async Task<IActionResult> Withdrawals() =>
-        Page("PayoutWithdrawals", await pages.ReadListAsync(StoreId, HttpContext.RequestAborted));
+    public async Task<IActionResult> Withdrawals(string? state = null, string? asset = null, string? payout = null,
+        string? from = null, string? to = null, string? tz = null, string? show = null, int skip = 0, int count = 0) =>
+        Page("PayoutWithdrawals", await pages.ReadListAsync(StoreId, new PayoutListQuery(state, asset, payout, from, to, tz, show, skip, count),
+            HttpContext.RequestAborted));
 
     [HttpGet("payouts/withdrawals/{rowId}")]
     public async Task<IActionResult> Withdrawal(string rowId) =>

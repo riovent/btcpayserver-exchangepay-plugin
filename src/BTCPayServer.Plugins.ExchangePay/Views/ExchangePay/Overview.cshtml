@@ -675,10 +675,11 @@ else
                                         }
                                     </td>
                                     <td>
-                                        @if (held.Own.Count > 0)
+                                        @if (held.OwnCount > 0)
                                         {
-                                            <details open="@(held.Own.Count <= 5)">
-                                                <summary>@StringLocalizer["{0} invoice(s) of this store", held.Own.Count]</summary>
+                                            @* The number is of all of them; the list names the ones that have waited longest. *@
+                                            <details open>
+                                                <summary>@StringLocalizer["{0} invoice(s) of this store", held.OwnCount]</summary>
                                                 <ul class="list-unstyled mb-0">
                                                     @foreach (var claim in held.Own)
                                                     {
@@ -693,6 +694,10 @@ else
                                                                 <span class="text-secondary" data-sensitive>@StringLocalizer["for exactly {0} {1}", Amount(amount), asset.Asset]</span>
                                                             }
                                                         </li>
+                                                    }
+                                                    @if (held.OwnCount > held.Own.Count)
+                                                    {
+                                                        <li class="text-secondary" data-more-invoices="@(held.OwnCount - held.Own.Count)">@StringLocalizer["and {0} more that asked later", held.OwnCount - held.Own.Count]</li>
                                                     }
                                                 </ul>
                                             </details>

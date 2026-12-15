@@ -137,11 +137,18 @@ public enum HeldAccountLimit
 
 /// <summary>What is held on one account for one asset right now.</summary>
 /// <param name="AccountId">Null when the claims are on an account the store no longer has.</param>
-/// <param name="Own">The claims of this store's invoices.</param>
+/// <param name="Own">
+/// The claims of this store's invoices, the ones held longest first: at most
+/// <see cref="OverviewService.MaxHeldListed"/> of them, however many there are.
+/// </param>
 /// <param name="OtherStore">Another store that connected the same exchange account holds a claim. Nothing more is known here.</param>
 /// <param name="Limit">Why no new invoice is sent to the account, when none is.</param>
 public sealed record AccountLoad(string? AccountId, string Label, string ExchangeName, IReadOnlyList<HeldClaim> Own, bool OtherStore,
-    HeldAccountLimit Limit = HeldAccountLimit.None);
+    HeldAccountLimit Limit = HeldAccountLimit.None)
+{
+    /// <summary>How many claims this store's invoices hold on the account for the asset: all of them, counted.</summary>
+    public int OwnCount { get; init; }
+}
 
 /// <summary>How busy the store's accounts are for one asset.</summary>
 public sealed record AssetLoad
@@ -194,6 +201,11 @@ public sealed class OverviewService(
 {
     /// <summary>How many unfinished deposits the page lists. The count beside the list is always the whole number.</summary>
     public const int MaxUnfinishedListed = 20;
+    /// <summary>
+    /// How many of its invoices the page names for one account and one asset. A busy store has hundreds
+    /// of invoices open at once; the number beside the names is always the whole number.
+    /// </summary>
+    public const int MaxHeldListed = 5;
 
     // ---- Deposits --------------------------------------------------------------------------------
 
@@ -309,22 +321,43 @@ public sealed class OverviewService(
     {
         ArgumentNullException.ThrowIfNull(settings);
         var keys = accounts.Select(a => a.AccountKey).Distinct(StringComparer.Ordinal).ToArray();
-        List<ReservationData> active;
+        List<HeldShape> shapes;
+        Dictionary<string, int> invoices;
+        List<ListedClaim> listed;
         await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
         {
             // A claim is on the exchange account, whichever store's invoice holds it: the same rows the
             // reservation service looks at before it hands out an account. And the store's own claims on an
             // account it has since removed are still its claims.
-            active = await db.Reservations.AsNoTracking()
+            // What the page says about them depends on what kinds of claims there are and how many, not on
+            // each of them, so the database counts them by kind: the answer is as long as the store has
+            // accounts, assets and networks, however many invoices are open.
+            shapes = await db.Reservations.AsNoTracking()
                 .Where(r => r.Active && (keys.Contains(r.AccountKey) || r.StoreId == storeId))
+                .GroupBy(r => new { r.AccountKey, r.Asset, r.ClaimNetworkId, EveryAmount = r.ClaimAmount == null, Own = r.StoreId == storeId, r.Mode })
+                .Select(g => new HeldShape(g.Key.AccountKey, g.Key.Asset, g.Key.ClaimNetworkId, g.Key.EveryAmount, g.Key.Own, g.Key.Mode,
+                    g.Count(), g.Max(r => r.AmountSlot)))
+                .ToListAsync(cancellationToken);
+            invoices = (await db.Reservations.AsNoTracking()
+                    .Where(r => r.Active && r.StoreId == storeId)
+                    .GroupBy(r => r.Asset)
+                    .Select(g => new { Asset = g.Key, Invoices = g.Select(r => r.InvoiceId).Distinct().Count() })
+                    .ToListAsync(cancellationToken))
+                .ToDictionary(x => x.Asset, x => x.Invoices, StringComparer.OrdinalIgnoreCase);
+            // The invoices the page names: for each account and asset the few that have held their claim longest.
+            var own = db.Reservations.AsNoTracking().Where(r => r.Active && r.StoreId == storeId);
+            listed = await own.Select(r => new { r.AccountKey, r.Asset }).Distinct()
+                .SelectMany(on => own.Where(r => r.AccountKey == on.AccountKey && r.Asset == on.Asset)
+                    .OrderBy(r => r.CreatedAt).ThenBy(r => r.Id).Take(MaxHeldListed))
                 .OrderBy(r => r.CreatedAt).ThenBy(r => r.Id)
+                .Select(r => new ListedClaim(r.AccountKey, r.Asset, r.InvoiceId, r.ClaimNetworkId, r.NetworkId, r.Chain, r.ClaimAmount))
                 .ToListAsync(cancellationToken);
         }
 
         var byKey = ByKey(accounts);
         var receiving = accounts.Where(a => a.CanReceive).ToArray();
         var shown = assets.Where(a => a.Accepted).Select(a => a.Asset.Code)
-            .Concat(active.Where(r => r.StoreId == storeId).Select(r => r.Asset))
+            .Concat(shapes.Where(c => c.Own).Select(c => c.Asset))
             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
         var result = new List<AssetLoad>();
@@ -333,7 +366,7 @@ public sealed class OverviewService(
                      .Concat(shown.Where(c => !assets.Any(a => string.Equals(a.Asset.Code, c, StringComparison.OrdinalIgnoreCase)))))
         {
             var asset = assets.FirstOrDefault(a => string.Equals(a.Asset.Code, code, StringComparison.OrdinalIgnoreCase));
-            var claims = active.Where(r => string.Equals(r.Asset, code, StringComparison.OrdinalIgnoreCase)).ToArray();
+            var claims = shapes.Where(c => string.Equals(c.Asset, code, StringComparison.OrdinalIgnoreCase)).ToArray();
             var payable = asset is { Accepted: true } ? asset.Payable : [];
             // One exchange account connected twice is still one account a payer can be sent to.
             var takers = receiving
@@ -349,19 +382,18 @@ public sealed class OverviewService(
                     busy.Add(network.Name);
             }
 
-            var own = claims.Where(r => r.StoreId == storeId).ToArray();
-            var exact = own.Where(r => r.Mode == MatchMode.ExactAmount).ToArray();
+            var exact = claims.Where(c => c.Own && c.Mode == MatchMode.ExactAmount).ToArray();
             result.Add(new AssetLoad
             {
                 Asset = code,
                 Accounts = takers.Length,
-                Waiting = takers.Count(a => claims.Any(r => r.AccountKey == a.AccountKey)),
-                Invoices = own.Select(r => r.InvoiceId).Distinct(StringComparer.Ordinal).Count(),
+                Waiting = takers.Count(a => claims.Any(c => c.AccountKey == a.AccountKey)),
+                Invoices = invoices.GetValueOrDefault(code),
                 BusyNetworks = busy,
                 Full = payable.Count > 0 && takers.Length > 0 && busy.Count == payable.Count,
                 SeveralNetworks = payable.Count > 1,
-                HighestStep = exact.Length > 0 ? exact.Max(r => r.AmountSlot) + 1 : null,
-                Held = claims.GroupBy(r => r.AccountKey, StringComparer.Ordinal)
+                HighestStep = exact.Length > 0 ? exact.Max(c => c.HighestSlot) + 1 : null,
+                Held = claims.GroupBy(c => c.AccountKey, StringComparer.Ordinal)
                     .Select(group =>
                     {
                         byKey.TryGetValue(group.Key, out var account);
@@ -370,13 +402,16 @@ public sealed class OverviewService(
                             account?.Id,
                             account?.Label ?? "",
                             account?.ExchangeName ?? ExchangeRegistry.Find(exchangeId)?.DisplayName ?? exchangeId,
-                            group.Where(r => r.StoreId == storeId)
+                            listed.Where(r => r.AccountKey == group.Key && string.Equals(r.Asset, code, StringComparison.OrdinalIgnoreCase))
                                 .Select(r => new HeldClaim(r.InvoiceId,
                                     r.ClaimNetworkId is null ? null : NetworkCatalog.DisplayName(r.NetworkId, r.Chain),
                                     r.ClaimAmount))
                                 .ToArray(),
-                            group.Any(r => r.StoreId != storeId),
-                            takers.Any(a => a.AccountKey == group.Key) ? HeldAccountLimit.None : Limit(accounts, group.Key)));
+                            group.Any(c => !c.Own),
+                            takers.Any(a => a.AccountKey == group.Key) ? HeldAccountLimit.None : Limit(accounts, group.Key))
+                        {
+                            OwnCount = group.Where(c => c.Own).Sum(c => c.Count)
+                        });
                     })
                     .OrderBy(x => x.Account is null ? int.MaxValue : x.Account.Priority)
                     .ThenBy(x => x.Load.Label, StringComparer.OrdinalIgnoreCase)
@@ -386,6 +421,20 @@ public sealed class OverviewService(
         }
         return new LoadOverview(settings.Mode, settings.LockScope, settings.MaxAmountSlots, result);
     }
+
+    /// <summary>
+    /// The active claims of one kind on one exchange account for one asset, counted by the database.
+    /// </summary>
+    /// <param name="ClaimNetworkId">The network the claims are for. Null: every network.</param>
+    /// <param name="EveryAmount">True when the claims are for every amount, false when each is for one amount.</param>
+    /// <param name="Own">True for the claims of this store's invoices.</param>
+    /// <param name="HighestSlot">The highest amount step among them, counted from 0.</param>
+    private sealed record HeldShape(string AccountKey, string Asset, string? ClaimNetworkId, bool EveryAmount, bool Own, MatchMode Mode,
+        int Count, int HighestSlot);
+
+    /// <summary>A claim of one of the store's invoices that the page names.</summary>
+    private sealed record ListedClaim(string AccountKey, string Asset, string InvoiceId, string? ClaimNetworkId, string NetworkId, string Chain,
+        decimal? ClaimAmount);
 
     /// <summary>
     /// Why no new invoice is sent to an exchange account that is not among the ones that take the asset. One
@@ -409,7 +458,7 @@ public sealed class OverviewService(
     /// from taking one more invoice; which amount the next invoice asks for is not known here.
     /// </summary>
     private static bool IsFree(AccountView account, string asset, string networkId, ExchangePayStoreSettings settings,
-        IReadOnlyCollection<ReservationData> claims)
+        IReadOnlyCollection<HeldShape> claims)
     {
         var candidate = new SlotCandidate
         {
@@ -419,10 +468,10 @@ public sealed class OverviewService(
         };
         var wanted = Claim.Create(account.AccountKey, asset, networkId, MatchMode.ReservedAddress,
             SlotAllocator.EffectiveScope(candidate, settings.LockScope), null);
-        var held = claims.Select(r => r.ToClaim());
-        if (settings.Mode == MatchMode.ExactAmount)
-            held = held.Where(c => c.Amount is null);
-        return !held.Any(wanted.Overlaps);
+        // The wanted claim is for every amount, so a held claim for one amount stands in its way whatever
+        // that amount is: the kind of the claims is all that is asked of them here.
+        var held = settings.Mode == MatchMode.ExactAmount ? claims.Where(c => c.EveryAmount) : claims;
+        return !held.Any(c => wanted.Overlaps(new Claim { AccountKey = c.AccountKey, Asset = c.Asset, NetworkId = c.ClaimNetworkId }));
     }
 
     /// <summary>The store's accounts by exchange account. Connected twice, the first in the store's order stands for it.</summary>

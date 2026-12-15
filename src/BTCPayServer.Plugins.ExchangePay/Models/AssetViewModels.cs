@@ -1,15 +1,47 @@
 using System.Globalization;
+using BTCPayServer.Models;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using ExchangePay.Core.Catalog;
 
 namespace BTCPayServer.Plugins.ExchangePay.Models;
 
-/// <summary>The list of assets a store can accept.</summary>
-public sealed class AssetsViewModel
+/// <summary>What the list of assets can be narrowed to by the state of an asset.</summary>
+public static class AssetStates
+{
+    public const string Accepted = "accepted";
+    public const string NotAccepted = "off";
+    /// <summary>Accepted without a network a payer can pay on, or with settings that cannot be read.</summary>
+    public const string Attention = "attention";
+
+    public static readonly IReadOnlyList<string> All = [Accepted, NotAccepted, Attention];
+
+    /// <summary>The state an address names, or null when it names none.</summary>
+    public static string? Find(string? value) =>
+        All.FirstOrDefault(state => string.Equals(state, value?.Trim(), StringComparison.OrdinalIgnoreCase));
+
+    public static bool Matches(string state, AssetRowViewModel asset) => state switch
+    {
+        Accepted => asset.Accepted,
+        NotAccepted => !asset.Accepted,
+        Attention => asset.NeedsAttention,
+        _ => true
+    };
+}
+
+/// <summary>
+/// The list of assets a store can accept: one page of it, narrowed to what the address asks for. The page
+/// and its size are BTCPay Server's own (<see cref="BasePagingViewModel"/>), so its pager moves through the list.
+/// </summary>
+public sealed class AssetsViewModel : BasePagingViewModel
 {
     public required string StoreId { get; init; }
+    /// <summary>The assets of the page that is shown.</summary>
     public List<AssetRowViewModel> Assets { get; init; } = [];
+    /// <summary>How many assets the list holds, whatever it is narrowed to.</summary>
+    public int All { get; init; }
+    /// <summary>One of <see cref="AssetStates"/>, or null.</summary>
+    public string? State { get; init; }
     /// <summary>Every account connected to the store.</summary>
     public int Accounts { get; init; }
     /// <summary>The accounts payers can be sent to right now.</summary>
@@ -21,6 +53,30 @@ public sealed class AssetsViewModel
     public List<string> AskedOneByOne { get; init; } = [];
     /// <summary>The assets that are not on the list and can be asked about. Empty when the list is complete.</summary>
     public List<OtherAssetViewModel> OtherAssets { get; init; } = [];
+
+    public override int CurrentPageCount => Assets.Count;
+
+    public bool Filtered => !string.IsNullOrEmpty(SearchText) || State is not null;
+
+    /// <summary>
+    /// The address values of the list as it is shown. Without <paramref name="page"/> it starts at the
+    /// first page, and without <paramref name="filters"/> nothing narrows it; the page size stays.
+    /// </summary>
+    public Dictionary<string, string> Route(bool filters = true, bool page = true)
+    {
+        var route = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (page && Skip > 0)
+            route["skip"] = Skip.ToString(CultureInfo.InvariantCulture);
+        if (Count != CountDefault)
+            route["count"] = Count.ToString(CultureInfo.InvariantCulture);
+        if (!filters)
+            return route;
+        if (!string.IsNullOrEmpty(SearchText))
+            route["searchText"] = SearchText;
+        if (State is not null)
+            route["state"] = State;
+        return route;
+    }
 }
 
 /// <summary>An asset of this server that the store's list does not hold.</summary>
@@ -39,6 +95,12 @@ public sealed class AssetRowViewModel
     /// another one the ones accepting it would offer.
     /// </summary>
     public List<string> Networks { get; init; } = [];
+
+    /// <summary>
+    /// True when a payer who picks the asset gets no address: it is accepted and no account takes it on a
+    /// network the store allows, or its settings cannot be read.
+    /// </summary>
+    public bool NeedsAttention => Unreadable || (Accepted && Networks.Count == 0);
 
     public static AssetRowViewModel From(StoreAsset asset) => new()
     {

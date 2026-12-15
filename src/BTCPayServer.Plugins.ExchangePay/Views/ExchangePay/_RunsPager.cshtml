@@ -1,0 +1,71 @@
+@model ListPagerViewModel
+@*
+    The pager of a list that is a part of a page. It looks and reads like BTCPay Server's own pager, which
+    builds its links from the address of the page and so cannot leave the browser at the part the list is
+    in: this one links to that part, and carries the list's filters in every link.
+*@
+@{
+    var id = Model.Fragment ?? "List";
+    Dictionary<string, string> To(int skip, int count)
+    {
+        var values = Model.Values(skip, count);
+        values["storeId"] = Model.StoreId;
+        return values;
+    }
+    // The sizes the list fills, the one in use, and always the usual one, so that a larger size can be left again.
+    var sizes = ListPagerViewModel.Sizes
+        .Where(size => size == ListPagerViewModel.DefaultSize || Model.TotalIsMore || Model.Total >= size || Model.Count == size).ToList();
+}
+@if (Model.Skip > 0 || Model.HasNext || Model.Total >= ListPagerViewModel.Sizes[0] || Model.Count != ListPagerViewModel.DefaultSize)
+{
+    <nav aria-label="@StringLocalizer["Pages of this list"]" class="d-flex flex-wrap gap-3 justify-content-between" id="@(id)Pager">
+        <ul class="pagination me-auto">
+            @if (Model.Skip > 0)
+            {
+                <li class="page-item">
+                    <a class="page-link" tabindex="-1" rel="prev" id="@(id)Prev" asp-controller="@Model.Controller" asp-action="@Model.Action"
+                       asp-all-route-data="@To(Math.Max(0, Model.Skip - Model.Count), Model.Count)" asp-fragment="@Model.Fragment" text-translate="true">Prev</a>
+                </li>
+            }
+            <li class="page-item disabled">
+                <span class="page-link @(Model.Skip == 0 ? "ps-0" : null)" id="@(id)Range">
+                    @if (Model.Shown == 0)
+                    {
+                        @(Model.TotalIsMore ? StringLocalizer["Total: more than {0}", Model.Total] : StringLocalizer["Total: {0}", Model.Total])
+                    }
+                    else if (Model.TotalIsMore)
+                    {
+                        @StringLocalizer["{0} – {1}, Total: more than {2}", Model.Skip + 1, Model.Skip + Model.Shown, Model.Total]
+                    }
+                    else
+                    {
+                        @StringLocalizer["{0} – {1}, Total: {2}", Model.Skip + 1, Model.Skip + Model.Shown, Model.Total]
+                    }
+                </span>
+            </li>
+            @if (Model.HasNext && !Model.AtReach)
+            {
+                <li class="page-item">
+                    <a class="page-link" rel="next" id="@(id)Next" asp-controller="@Model.Controller" asp-action="@Model.Action"
+                       asp-all-route-data="@To(Model.Skip + Model.Count, Model.Count)" asp-fragment="@Model.Fragment" text-translate="true">Next</a>
+                </li>
+            }
+        </ul>
+        <ul class="pagination ms-auto" id="@(id)Sizes">
+            <li class="page-item disabled">
+                <span class="page-link" text-translate="true">Page Size</span>
+            </li>
+            @foreach (var size in sizes)
+            {
+                <li class="page-item @(Model.Count == size ? "active" : null)">
+                    <a class="page-link" asp-controller="@Model.Controller" asp-action="@Model.Action"
+                       asp-all-route-data="@To(Model.Skip, size)" asp-fragment="@Model.Fragment">@size</a>
+                </li>
+            }
+        </ul>
+    </nav>
+    @if (Model.AtReach)
+    {
+        <p class="text-secondary" id="@(id)Reach">@StringLocalizer["This list is paged through its newest {0} rows. Narrow it with the filters to see older ones.", ListPagerViewModel.Reach + Model.Count]</p>
+    }
+}

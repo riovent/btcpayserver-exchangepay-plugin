@@ -2217,6 +2217,100 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
     }
 
     [Fact]
+    public async Task Of_many_invoices_on_an_account_the_page_names_the_ones_that_asked_first_and_counts_them_all()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await host.SaveSettingsAsync(Store, s => s.Mode = MatchMode.ExactAmount);
+        var account = await host.AddAccountAsync(Store, label: "Busy account",
+            configure: e => e.Offer("USDT", "tron", "TRX").Offer("USDC", "tron", "TRX"));
+        var store = Accepting("USDT", "USDC");
+        const int invoices = OverviewService.MaxHeldListed + 3;
+        for (var i = 1; i <= invoices; i++)
+        {
+            host.Advance(TimeSpan.FromSeconds(1));
+            await host.ReserveAsync(Store, $"inv-{i:D2}", amount: 10m + i);
+        }
+        // Fewer for another asset, one of them by an invoice that also asked for the first.
+        host.Advance(TimeSpan.FromSeconds(1));
+        await host.ReserveAsync(Store, "inv-01", "USDC", amount: 7m);
+        host.Advance(TimeSpan.FromSeconds(1));
+        await host.ReserveAsync(Store, "inv-usdc", "USDC", amount: 8m);
+
+        var model = await OpenAsync(host, store);
+
+        var usdt = LoadOf(model, "USDT");
+        Assert.Equal((1, 1, invoices), (usdt.Accounts, usdt.Waiting, usdt.Invoices));
+        var held = Assert.Single(usdt.Held);
+        Assert.Equal(account.Id, held.AccountId);
+        // All of them are counted; the ones that have waited longest are named, in the order they asked.
+        Assert.Equal(invoices, held.OwnCount);
+        Assert.Equal(
+            Enumerable.Range(1, OverviewService.MaxHeldListed).Select(i => new HeldClaim($"inv-{i:D2}", null, 10m + i)).ToArray(),
+            held.Own);
+        // What is said about the asset comes from all of them, named or not.
+        Assert.Equal(1, usdt.HighestStep);
+        var usdc = LoadOf(model, "USDC");
+        Assert.Equal((1, 1, 2), (usdc.Accounts, usdc.Waiting, usdc.Invoices));
+        var heldUsdc = Assert.Single(usdc.Held);
+        Assert.Equal(2, heldUsdc.OwnCount);
+        Assert.Equal([new HeldClaim("inv-01", null, 7m), new HeldClaim("inv-usdc", null, 8m)], heldUsdc.Own);
+
+        var page = await RenderAsync(host, store);
+        var row = page.Part($"#Held-USDT tr[data-account-id='{account.Id}']");
+        Assert.Equal($"{invoices} invoice(s) of this store", row.TextOf("summary"));
+        Assert.Equal(OverviewService.MaxHeldListed, row.Count("li a"));
+        Assert.Equal(Enumerable.Range(1, OverviewService.MaxHeldListed).Select(i => $"inv-{i:D2}").ToArray(), row.TextsOf("li a"));
+        Assert.Equal("and 3 more that asked later", row.TextOf("[data-more-invoices]"));
+        Assert.Equal("3", row.Attribute("[data-more-invoices]", "data-more-invoices"));
+        Assert.NotNull(row.Attribute("details", "open"));
+        var rowUsdc = page.Part($"#Held-USDC tr[data-account-id='{account.Id}']");
+        Assert.Equal("2 invoice(s) of this store", rowUsdc.TextOf("summary"));
+        Assert.False(rowUsdc.Has("[data-more-invoices]"));
+        Assert.Empty(page.DeadEnds);
+
+        // One invoice ends: the next one moves up, and the number follows.
+        await host.Reservations.ReleaseAsync((await host.AllReservationsAsync()).Single(r => r.InvoiceId == "inv-02" && r.Asset == "USDT").Id);
+        var after = Assert.Single(LoadOf(await OpenAsync(host, store), "USDT").Held);
+        Assert.Equal(invoices - 1, after.OwnCount);
+        Assert.Equal(["inv-01", "inv-03", "inv-04", "inv-05", "inv-06"], after.Own.Select(c => c.InvoiceId).ToArray());
+    }
+
+    [Fact]
+    public async Task The_invoices_of_each_account_are_counted_and_named_apart_and_another_store_s_are_neither()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await host.SaveSettingsAsync(Store, s => s.Mode = MatchMode.ExactAmount);
+        await host.SaveSettingsAsync(Other, s => s.Mode = MatchMode.ExactAmount);
+        var first = await host.AddAccountAsync(Store, uid: "shared-overview-many", label: "First");
+        await host.AddAccountAsync(Other, uid: "shared-overview-many", label: "Theirs");
+        var store = Accepting("USDT");
+        // The other store fills the shared exchange account with more invoices than the page would name.
+        for (var i = 1; i <= OverviewService.MaxHeldListed + 4; i++)
+            await host.ReserveAsync(Other, $"theirs-{i:D2}", amount: 100m + i);
+        for (var i = 1; i <= 14; i++)
+        {
+            // From the eighth invoice on the store sends payers to a second account first.
+            if (i == 8)
+                await host.Accounts.ReorderAsync(Store, [(await host.AddAccountAsync(Store, label: "Second")).Id, first.Id]);
+            host.Advance(TimeSpan.FromSeconds(1));
+            await host.ReserveAsync(Store, $"inv-{i:D2}", amount: 10m + i);
+        }
+        var second = (await host.Accounts.ListAsync(Store)).Single(a => a.Label == "Second");
+
+        var usdt = LoadOf(await OpenAsync(host, store), "USDT");
+
+        Assert.Equal(14, usdt.Invoices);
+        Assert.Equal([second.Id, first.Id], usdt.Held.Select(h => h.AccountId).ToArray());
+        Assert.Equal([7, 7], usdt.Held.Select(h => h.OwnCount).ToArray());
+        Assert.Equal(["inv-08", "inv-09", "inv-10", "inv-11", "inv-12"], usdt.Held[0].Own.Select(c => c.InvoiceId).ToArray());
+        Assert.Equal(["inv-01", "inv-02", "inv-03", "inv-04", "inv-05"], usdt.Held[1].Own.Select(c => c.InvoiceId).ToArray());
+        Assert.Equal([false, true], usdt.Held.Select(h => h.OtherStore).ToArray());
+        var page = await RenderAsync(host, store);
+        Assert.DoesNotContain("theirs-", page.Text);
+        Assert.Equal("In use by another store", page.TextOf($"#Held-USDT tr[data-account-id='{first.Id}'] [data-other-store]"));
+    }
+
+    [Fact]
     public async Task A_claim_another_store_holds_on_a_shared_exchange_account_counts_and_tells_nothing_about_that_store()
     {
         await using var host = await TestHost.CreateAsync(database);

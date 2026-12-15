@@ -1,3 +1,4 @@
+using BTCPayServer.Models;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using ExchangePay.Core;
@@ -6,6 +7,23 @@ using ExchangePay.Core.Exchanges;
 using ExchangePay.Core.Matching;
 
 namespace BTCPayServer.Plugins.ExchangePay.Models;
+
+/// <summary>What the lists of the plugin's pages share with BTCPay Server's pager.</summary>
+public static class ListPaging
+{
+    /// <summary>The page sizes BTCPay Server's pager offers.</summary>
+    public static readonly IReadOnlyList<int> Sizes = [BasePagingViewModel.CountDefault, 100, 250, 500];
+
+    /// <summary>The page size an address asks for. A size the pager does not offer counts as the first.</summary>
+    public static int SizeOf(int count) => Sizes.Contains(count) ? count : BasePagingViewModel.CountDefault;
+
+    /// <summary>
+    /// Where the page starts in a list of a known length. A page behind the end would show nothing and no
+    /// way on, so the last page is shown instead.
+    /// </summary>
+    public static int Start(int skip, int count, int total) =>
+        total <= 0 ? 0 : skip >= total ? (total - 1) / count * count : Math.Max(0, skip);
+}
 
 /// <summary>Which deposits the list shows.</summary>
 public static class DepositLists
@@ -39,6 +57,16 @@ public static class DepositLists
 
     /// <summary>True for the lists of deposits that still wait for something the server does by itself for a while.</summary>
     public static bool Waiting(string list) => list is Unwritten or Unfinished;
+
+    /// <summary>Every list, in the order the page names them.</summary>
+    public static readonly IReadOnlyList<string> All = [Open, Aside, Credited, Unwritten, Unfinished];
+
+    /// <summary>
+    /// The one of <see cref="Open"/>, <see cref="Aside"/> and <see cref="Credited"/> a deposit is in. The
+    /// two other lists are parts of <see cref="Credited"/>.
+    /// </summary>
+    public static string Of(DepositData deposit) =>
+        deposit.InvoiceId is not null ? Credited : deposit.SetAsideAt is not null ? Aside : Open;
 }
 
 /// <summary>A deposit as the pages show it.</summary>
@@ -140,16 +168,26 @@ public sealed class DepositRowViewModel
 /// <summary>An account whose history a person can have read.</summary>
 public sealed record LookAccountViewModel(string Id, string Label, string ExchangeName);
 
-public sealed class DepositsViewModel
+/// <summary>An exchange account of the store that the list of deposits can be narrowed to.</summary>
+public sealed record DepositFilterAccountViewModel(string Id, string Label, string ExchangeName);
+
+/// <summary>
+/// The lists of deposits, one page of one of them, and what the page is narrowed to. The page and its
+/// size are BTCPay Server's own (<see cref="BasePagingViewModel"/>), so its pager moves through the list.
+/// </summary>
+public sealed class DepositsViewModel : BasePagingViewModel
 {
-    public const int PageSize = 50;
+    public static IReadOnlyList<int> PageSizes => ListPaging.Sizes;
     /// <summary>The periods a person can have read, in days.</summary>
     public static readonly IReadOnlyList<int> Periods = [1, 3, 7, 30];
+    /// <summary>How the address and the form write a day.</summary>
+    public const string DayFormat = "yyyy-MM-dd";
 
     public required string StoreId { get; init; }
     /// <summary>One of <see cref="DepositLists"/>.</summary>
     public required string Show { get; init; }
     public List<DepositRowViewModel> Deposits { get; init; } = [];
+    // The five counts are of the whole lists, whatever the page is narrowed to: they say where work waits.
     public int OpenCount { get; init; }
     public int AsideCount { get; init; }
     public int CreditedCount { get; init; }
@@ -157,17 +195,8 @@ public sealed class DepositsViewModel
     public int UnwrittenCount { get; init; }
     /// <summary>How many of the deposits with an invoice wait for a read of their account.</summary>
     public int UnfinishedCount { get; init; }
-    public int Skip { get; init; }
 
-    /// <summary>The number of deposits in the list that is shown, over all its pages.</summary>
-    public int Total => Show switch
-    {
-        DepositLists.Aside => AsideCount,
-        DepositLists.Credited => CreditedCount,
-        DepositLists.Unwritten => UnwrittenCount,
-        DepositLists.Unfinished => UnfinishedCount,
-        _ => OpenCount
-    };
+    public override int CurrentPageCount => Deposits.Count;
 
     /// <summary>
     /// True for the two lists whose rows say what the server still does by itself about the deposit
@@ -175,10 +204,63 @@ public sealed class DepositsViewModel
     /// </summary>
     public bool SaysWhatTheServerDoes => DepositLists.Waiting(Show);
 
-    public bool HasNewer => Skip > 0;
-    public bool HasOlder => Skip + Deposits.Count < Total;
-    public int NewerSkip => Math.Max(0, Skip - PageSize);
-    public int OlderSkip => Skip + PageSize;
+    // ---- What the list is narrowed to. Null: not narrowed by this. --------------------------------
+
+    /// <summary>The id of one of <see cref="FilterAccounts"/>.</summary>
+    public string? Account { get; init; }
+    public string? Asset { get; init; }
+    public DepositState? State { get; init; }
+    /// <summary>The first and the last day of "First read", as the form writes them (<see cref="DayFormat"/>).</summary>
+    public string? From { get; init; }
+    public string? To { get; init; }
+    /// <summary>The time zone the two days were read in. Null while no day narrows the list.</summary>
+    public string? TimeZone { get; init; }
+
+    public List<DepositFilterAccountViewModel> FilterAccounts { get; init; } = [];
+    public List<string> FilterAssets { get; init; } = [];
+    /// <summary>What the address asked for and the page could not use, each said in a sentence.</summary>
+    public List<string> FilterProblems { get; init; } = [];
+    /// <summary>
+    /// The lists in which the searched id was found, when the list that is shown has no deposit for it.
+    /// A deposit is in one of "To decide", "Set aside" and "With an invoice".
+    /// </summary>
+    public List<string> FoundIn { get; init; } = [];
+
+    public bool Filtered => Account is not null || Asset is not null || State is not null || From is not null || To is not null ||
+                            !string.IsNullOrEmpty(SearchText);
+
+    /// <summary>
+    /// The address values of a list with everything the page is narrowed to, from its first page: moving
+    /// to another list keeps the filters and the page size.
+    /// </summary>
+    public Dictionary<string, string> RouteOf(string list, bool filters = true)
+    {
+        var route = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (list != DepositLists.Open)
+            route["show"] = list;
+        if (Count != CountDefault)
+            route["count"] = Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (!filters)
+            return route;
+        if (Account is not null)
+            route["account"] = Account;
+        if (Asset is not null)
+            route["asset"] = Asset;
+        if (State is { } state)
+            route["state"] = StateValue(state);
+        if (From is not null)
+            route["from"] = From;
+        if (To is not null)
+            route["to"] = To;
+        if (TimeZone is not null)
+            route["timezone"] = TimeZone;
+        if (!string.IsNullOrEmpty(SearchText))
+            route["searchText"] = SearchText;
+        return route;
+    }
+
+    /// <summary>How the address and the form name a state.</summary>
+    public static string StateValue(DepositState state) => state.ToString().ToLowerInvariant();
 
     /// <summary>The store's accounts whose key works. Empty: nothing can be read.</summary>
     public List<LookAccountViewModel> LookAccounts { get; init; } = [];

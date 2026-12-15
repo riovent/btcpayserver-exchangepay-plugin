@@ -16,8 +16,19 @@ namespace BTCPayServer.Plugins.ExchangePay.Services;
 public sealed record DepositFilter
 {
     public string? AccountId { get; init; }
+    /// <summary>
+    /// Only deposits on this exchange account, through whichever of the store's account rows they were
+    /// first read. A page names an account by this, because it shows a deposit's account by it.
+    /// </summary>
+    public string? AccountKey { get; init; }
     public string? Asset { get; init; }
     public string? InvoiceId { get; init; }
+    /// <summary>
+    /// Only the deposits this text names: the deposits of the invoice with exactly this id, and the deposit
+    /// with exactly this id at the exchange on one of the store's accounts. Exact because each of the two
+    /// is then one look into an index, however many deposits there are; a part of an id is not searched for.
+    /// </summary>
+    public string? Search { get; init; }
     public AttributionKind? Attribution { get; init; }
     /// <summary>True: only deposits that belong to an invoice. False: only deposits nobody owns.</summary>
     public bool? Owned { get; init; }
@@ -111,6 +122,11 @@ public sealed class DepositService(
     SettlementLedger ledger)
 {
     public const int MaxPageSize = 200;
+    /// <summary>
+    /// The largest page of a list of deposits (<see cref="ListAsync"/>). A caller may ask for one deposit
+    /// more than its page holds: that one tells it that another page follows, without counting the list.
+    /// </summary>
+    public const int MaxListPageSize = 500;
     private const int MaxTextLength = 512;
 
     // Whatever decides about a deposit or writes its payment runs one at a time per exchange account. A
@@ -932,18 +948,31 @@ public sealed class DepositService(
     {
         filter ??= new DepositFilter();
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var query = Filter(Visible(db, storeId), filter);
+        var query = Filter(Visible(db, storeId), filter, await SearchedAccountsAsync(db, storeId, filter, cancellationToken));
         return await query
             .OrderByDescending(d => d.FirstSeen).ThenBy(d => d.Id)
-            .Skip(Math.Max(0, filter.Skip)).Take(Math.Clamp(filter.Take, 1, MaxPageSize))
+            .Skip(Math.Max(0, filter.Skip)).Take(Math.Clamp(filter.Take, 1, MaxListPageSize + 1))
             .ToListAsync(cancellationToken);
     }
 
     public async Task<int> CountAsync(string storeId, DepositFilter? filter = null, CancellationToken cancellationToken = default)
     {
+        filter ??= new DepositFilter();
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        return await Filter(Visible(db, storeId), filter ?? new DepositFilter()).CountAsync(cancellationToken);
+        return await Filter(Visible(db, storeId), filter, await SearchedAccountsAsync(db, storeId, filter, cancellationToken))
+            .CountAsync(cancellationToken);
     }
+
+    /// <summary>
+    /// The store's exchange accounts, read only for a search (<see cref="DepositFilter.Search"/>): the
+    /// exchange's id of a deposit is unique within its account and indexed together with it, so the search
+    /// names the accounts it looks in.
+    /// </summary>
+    private static async Task<string[]> SearchedAccountsAsync(ExchangePayDbContext db, string storeId, DepositFilter filter,
+        CancellationToken cancellationToken) =>
+        string.IsNullOrEmpty(filter.Search)
+            ? []
+            : await db.Accounts.AsNoTracking().Where(a => a.StoreId == storeId).Select(a => a.AccountKey).Distinct().ToArrayAsync(cancellationToken);
 
     /// <summary>
     /// Deposits on the store's accounts that no invoice owns and no person set aside: the list a person
@@ -965,10 +994,21 @@ public sealed class DepositService(
             .Where(d => d.StoreId == storeId || (d.StoreId == null && keys.Contains(d.AccountKey)));
     }
 
-    private static IQueryable<DepositData> Filter(IQueryable<DepositData> query, DepositFilter filter)
+    /// <param name="searchedAccounts">The exchange accounts a search looks in (<see cref="SearchedAccountsAsync"/>).</param>
+    private static IQueryable<DepositData> Filter(IQueryable<DepositData> query, DepositFilter filter, string[]? searchedAccounts = null)
     {
         if (filter.AccountId is { } accountId)
             query = query.Where(d => d.AccountId == accountId);
+        if (filter.AccountKey is { } accountKey)
+            query = query.Where(d => d.AccountKey == accountKey);
+        if (!string.IsNullOrEmpty(filter.Search))
+        {
+            var text = filter.Search;
+            var keys = searchedAccounts ?? [];
+            // Both sides are equalities on the first columns of an index (the invoice id; the account
+            // with the exchange's id), so PostgreSQL looks both up and reads no other deposit.
+            query = query.Where(d => d.InvoiceId == text || (keys.Contains(d.AccountKey) && d.DepositId == text));
+        }
         if (filter.Asset is { } asset)
         {
             asset = asset.ToUpperInvariant();

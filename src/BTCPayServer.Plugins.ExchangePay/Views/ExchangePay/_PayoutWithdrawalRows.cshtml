@@ -9,14 +9,36 @@
         PayoutWithdrawalState.Unknown => "bg-warning",
         _ => "bg-secondary"
     };
-
-    async Task Rows(IReadOnlyList<PayoutWithdrawalRowViewModel> rows, string id)
+    var filter = Model.Filter;
+    // One switch between a date and "how long ago" turns every time on a page. As a part of the page
+    // "Settlement" this list leaves it to the runs above it.
+    var switchShown = Model.Short;
+    Dictionary<string, string> OfStore(Dictionary<string, string> values)
     {
+        values["storeId"] = Model.StoreId;
+        return values;
+    }
+
+    async Task Rows(IReadOnlyList<PayoutWithdrawalRowViewModel> rows, string id, bool ended)
+    {
+        var withSwitch = !switchShown;
+        switchShown = true;
         <div class="table-responsive">
             <table class="table table-hover" id="@id">
                 <thead>
                 <tr>
-                    <th class="date-col" text-translate="true">Started</th>
+                    @if (withSwitch)
+                    {
+                        <vc:date-column column-name="@StringLocalizer["Started"].Value" />
+                    }
+                    else
+                    {
+                        <th class="date-col" text-translate="true">Started</th>
+                    }
+                    @if (ended)
+                    {
+                        <th class="date-col" text-translate="true">Ended</th>
+                    }
                     <th text-translate="true">Account</th>
                     <th text-translate="true">State</th>
                     <th text-translate="true">What it says</th>
@@ -30,6 +52,10 @@
                             <a permission="@Policies.CanManagePayouts" asp-controller="UIExchangePayPayouts" asp-action="Withdrawal" asp-route-storeId="@Model.StoreId" asp-route-rowId="@row.Id">@row.CreatedAt.ToBrowserDate()</a>
                             <span not-permission="@Policies.CanManagePayouts">@row.CreatedAt.ToBrowserDate()</span>
                         </td>
+                        @if (ended)
+                        {
+                            <td class="date-col text-nowrap">@(row.FinishedAt is { } finished ? finished.ToBrowserDate() : "")</td>
+                        }
                         <td>@row.AccountLabel</td>
                         <td><span class="badge @StateClass(row.State)">@StringLocalizer[PayoutPages.StateText(row.State)]</span></td>
                         <td>
@@ -46,12 +72,129 @@
         </div>
     }
 }
-@if (Model.Open.Count > 0)
+@if (Model.ShowsOpen && Model.Pager is { } openPager)
 {
-    await Rows(Model.Open, "PayoutsOpen");
+    <div id="@PayoutPages.OpenFragment">
+        <h5 class="mt-3 mb-2" text-translate="true">Not ended</h5>
+        <p>
+            <a asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-route-storeId="@Model.StoreId" id="PayoutsBackToEnded" text-translate="true">Back to the ended withdrawals</a>
+        </p>
+        @if (Model.Open.Count > 0)
+        {
+            await Rows(Model.Open, "PayoutsOpen", false);
+        }
+        else if (openPager.Skip > 0 && openPager.Total > 0)
+        {
+            <p class="text-secondary" id="PayoutsOpenBeyond">
+                <span text-translate="true">There is no withdrawal this far back.</span>
+                <a asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-all-route-data="@OfStore(openPager.Values(0, openPager.Count))" asp-fragment="@PayoutPages.OpenFragment" text-translate="true">Back to the first page</a>
+            </p>
+        }
+        else
+        {
+            <p class="text-secondary" id="PayoutsOpenEmpty" text-translate="true">Every withdrawal has ended.</p>
+        }
+        <partial name="/Views/ExchangePay/_RunsPager.cshtml" model="openPager" />
+    </div>
 }
-@if (Model.Ended.Count > 0)
+else
 {
-    <h5 class="mt-3 mb-2" text-translate="true">Ended</h5>
-    await Rows(Model.Ended, "PayoutsEnded");
+    @if (Model.Open.Count > 0)
+    {
+        <div id="@PayoutPages.OpenFragment">
+            @{ await Rows(Model.Open, "PayoutsOpen", false); }
+            @if (Model.OpenMore > 0)
+            {
+                <p class="text-secondary" id="PayoutsOpenMore">
+                    @StringLocalizer["{0} more have not ended. These are the oldest.", Model.OpenMore]
+                    <a permission="@Policies.CanManagePayouts" asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-route-storeId="@Model.StoreId" asp-route-show="@PayoutPages.OpenList" asp-fragment="@PayoutPages.OpenFragment" text-translate="true">Page through all of them</a>
+                </p>
+            }
+        </div>
+    }
+    @if (Model.Pager is { } pager && (Model.Ended.Count > 0 || (!Model.Short && (filter.Asked || pager.Skip > 0))))
+    {
+        <div id="@PayoutPages.EndedFragment">
+            @if (filter.Payout is null)
+            {
+                <h5 class="mt-3 mb-2" text-translate="true">Ended</h5>
+            }
+            else
+            {
+                <h5 class="mt-3 mb-2" text-translate="true">Withdrawals of this payout</h5>
+            }
+            @if (!Model.Short)
+            {
+                <form method="get" asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-route-storeId="@Model.StoreId" asp-fragment="@PayoutPages.EndedFragment" id="PayoutsFilter" class="d-flex flex-wrap align-items-end gap-3 mb-3">
+                    <div>
+                        <label for="PayoutsState" class="form-label" text-translate="true">State</label>
+                        <select id="PayoutsState" name="state" class="form-select w-auto">
+                            <option value="" text-translate="true">Every state</option>
+                            @foreach (var state in PayoutPages.EndStates)
+                            {
+                                <option value="@state" selected="@(filter.State == state)">@StringLocalizer[PayoutPages.StateText(state)]</option>
+                            }
+                        </select>
+                    </div>
+                    <div>
+                        <label for="PayoutsAsset" class="form-label" text-translate="true">Asset</label>
+                        <select id="PayoutsAsset" name="asset" class="form-select w-auto">
+                            <option value="" text-translate="true">Every asset</option>
+                            @foreach (var asset in filter.Assets)
+                            {
+                                <option value="@asset" selected="@(asset == filter.Asset)">@asset</option>
+                            }
+                        </select>
+                    </div>
+                    <partial name="/Views/ExchangePay/_RunsDays.cshtml" model="@(("Payouts", filter.Days))" />
+                    <div>
+                        <label for="PayoutsPayout" class="form-label" text-translate="true">Payout id</label>
+                        <input type="text" id="PayoutsPayout" name="payout" value="@filter.Payout" class="form-control w-auto" maxlength="128" autocomplete="off" />
+                    </div>
+                    @if (pager.Count != ListPagerViewModel.DefaultSize)
+                    {
+                        <input type="hidden" name="count" value="@pager.Count" />
+                    }
+                    <div class="d-flex align-items-center gap-3">
+                        <button type="submit" class="btn btn-secondary" id="PayoutsFilterSubmit" text-translate="true">Filter</button>
+                        @if (filter.Asked)
+                        {
+                            <a asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-all-route-data="@OfStore(pager.Cleared())" asp-fragment="@PayoutPages.EndedFragment" id="PayoutsClear" text-translate="true">Clear filters</a>
+                        }
+                    </div>
+                    <div class="form-text w-100 mt-0" text-translate="true">The payout id is looked for exactly as it is written, and finds the payout's withdrawals whether or not they have ended.</div>
+                </form>
+            }
+            @if (Model.Ended.Count > 0)
+            {
+                await Rows(Model.Ended, "PayoutsEnded", true);
+            }
+            else if (pager.Skip > 0 && (pager.Total > 0 || !filter.Asked))
+            {
+                <p class="text-secondary" id="PayoutsBeyond">
+                    <span text-translate="true">There is no withdrawal this far back.</span>
+                    <a asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-all-route-data="@OfStore(pager.Values(0, pager.Count))" asp-fragment="@PayoutPages.EndedFragment" text-translate="true">Back to the first page</a>
+                </p>
+            }
+            else
+            {
+                <p class="text-secondary" id="PayoutsEmpty">
+                    <span text-translate="true">No withdrawal matches these filters.</span>
+                    <a asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-all-route-data="@OfStore(pager.Cleared())" asp-fragment="@PayoutPages.EndedFragment" text-translate="true">Clear filters</a>
+                </p>
+            }
+            @if (!Model.Short)
+            {
+                <partial name="/Views/ExchangePay/_RunsPager.cshtml" model="pager" />
+            }
+        </div>
+    }
+    @if (Model.Short)
+    {
+        <p id="PayoutsAll">
+            <span class="text-secondary" text-translate="true">These are the first of each list.</span>
+            <a permission="@Policies.CanManagePayouts" asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-route-storeId="@Model.StoreId" text-translate="true">All payout withdrawals</a>
+            <span not-permission="@Policies.CanManagePayouts" class="text-secondary" text-translate="true">The whole list is for a person who may manage payouts.</span>
+        </p>
+    }
 }

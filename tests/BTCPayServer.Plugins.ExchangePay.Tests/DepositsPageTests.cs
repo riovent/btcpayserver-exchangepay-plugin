@@ -100,8 +100,8 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal(DepositLists.Open, model.Show);
         Assert.Empty(model.Deposits);
         Assert.Equal((0, 0, 0), (model.OpenCount, model.AsideCount, model.CreditedCount));
-        Assert.False(model.HasNewer);
-        Assert.False(model.HasOlder);
+        Assert.Equal((0, 0), (model.Skip, model.Total));
+        Assert.False(model.Filtered);
         Assert.Empty(model.LookAccounts);
         Assert.Empty(model.LookAssets);
         Assert.False(model.CanLook);
@@ -197,7 +197,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
     {
         await using var host = await TestHost.CreateAsync(database);
         var account = await host.AddAccountAsync(Store);
-        const int count = DepositsViewModel.PageSize + 3;
+        const int count = DepositsViewModel.CountDefault + 3;
         for (var i = 1; i <= count; i++)
         {
             host.Advance(TimeSpan.FromMinutes(1));
@@ -205,22 +205,819 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         }
 
         var first = await ListAsync(host);
-        var second = await ListAsync(host, skip: DepositsViewModel.PageSize);
+        var second = await ListAsync(host, skip: DepositsViewModel.CountDefault);
         var negative = await ListAsync(host, skip: -20);
+        var behind = await ListAsync(host, skip: 5000);
 
-        Assert.Equal(DepositsViewModel.PageSize, first.Deposits.Count);
+        Assert.Equal(DepositsViewModel.CountDefault, first.Deposits.Count);
         Assert.Equal($"dep-{count:D3}", first.Deposits[0].ExchangeDepositId);
-        Assert.False(first.HasNewer);
-        Assert.True(first.HasOlder);
-        Assert.Equal(DepositsViewModel.PageSize, first.OlderSkip);
-        Assert.Equal(count, first.Total);
+        Assert.Equal((0, DepositsViewModel.CountDefault, count), (first.Skip, first.Count, first.Total));
         Assert.Equal(3, second.Deposits.Count);
         Assert.Equal("dep-001", second.Deposits[^1].ExchangeDepositId);
-        Assert.True(second.HasNewer);
-        Assert.False(second.HasOlder);
-        Assert.Equal(0, second.NewerSkip);
+        Assert.Equal((DepositsViewModel.CountDefault, count), (second.Skip, second.Total));
         Assert.Equal(0, negative.Skip);
         Assert.Empty(first.Deposits.Select(d => d.Id).Intersect(second.Deposits.Select(d => d.Id)));
+        // A page behind the end would be a page of nothing with no way on: the last page is shown instead.
+        Assert.Equal(DepositsViewModel.CountDefault, behind.Skip);
+        Assert.Equal(second.Deposits.Select(d => d.Id), behind.Deposits.Select(d => d.Id));
+    }
+
+    // ---- Pages, page sizes and what a list is narrowed to ------------------------------------------
+
+    /// <summary>
+    /// Deposits put into the database as reads would have left them, one a minute up to now and the last
+    /// one newest: a long list is there at once. Without <paramref name="each"/> they wait for a decision.
+    /// </summary>
+    private static async Task<List<DepositData>> SeedAsync(TestHost host, TestAccount account, int count, string prefix = "seed",
+        Action<int, DepositData>? each = null)
+    {
+        var rows = new List<DepositData>();
+        for (var i = 1; i <= count; i++)
+        {
+            var at = host.Now.AddMinutes(i - count);
+            var row = new DepositData
+            {
+                Id = $"row-{prefix}-{i:D4}",
+                AccountId = account.Id,
+                AccountKey = account.AccountKey,
+                DepositId = $"{prefix}-{i:D4}",
+                Asset = "USDT",
+                NetworkId = "tron",
+                Chain = "TRX",
+                Amount = 10m + i,
+                State = DepositState.Settled,
+                RawStatus = "ok",
+                TxId = $"tx-{prefix}-{i:D4}",
+                Timestamp = at,
+                FirstSeen = at,
+                LastSeen = at,
+                Attribution = AttributionKind.Unmatched,
+                Reason = "Nobody waited."
+            };
+            each?.Invoke(i, row);
+            rows.Add(row);
+        }
+        await using var db = host.Database.CreateContext();
+        db.Deposits.AddRange(rows);
+        await db.SaveChangesAsync();
+        return rows;
+    }
+
+    /// <summary>Makes a seeded deposit one that belongs to an invoice of the store, with its payment written.</summary>
+    private static void Credit(DepositData row, string invoiceId, string store = Store)
+    {
+        row.StoreId = store;
+        row.InvoiceId = invoiceId;
+        row.PaymentMethodId = row.Asset + "-EXCHANGEPAY";
+        row.Attribution = AttributionKind.Matched;
+        row.Reason = null;
+        row.PaymentId = row.AccountKey + ":" + row.DepositId;
+        row.PaymentStatus = nameof(RecordedPaymentStatus.Settled);
+    }
+
+    /// <summary>
+    /// Opens the list at an address, the way a browser would: the values of the address reach the action
+    /// as MVC binds them, and the request carries the address, from which the pager makes its links.
+    /// </summary>
+    private static async Task<(DepositsViewModel Model, RenderedView Page)> BrowseAsync(TestHost host, string query = "", string store = Store,
+        StoreData? data = null)
+    {
+        var controller = Controller(host, store, data);
+        controller.Request.Path = $"/plugins/{store}/exchangepay/deposits";
+        controller.Request.QueryString = new Microsoft.AspNetCore.Http.QueryString(query.Length == 0 ? "" : "?" + query);
+        var values = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(query);
+        // Of a value the address holds twice the first one counts, as for MVC.
+        string? Text(string name) => values.TryGetValue(name, out var value) ? value[0] : null;
+        // A number that is not one leaves the parameter at its default, as model binding does.
+        int Number(string name, int otherwise) => int.TryParse(Text(name), out var number) ? number : otherwise;
+        var result = await controller.Deposits(Text("show"), Number("skip", 0), Number("count", DepositsViewModel.CountDefault),
+            Text("account"), Text("asset"), Text("state"), Text("from"), Text("to"), Text("searchText"), Text("timezone"));
+        var page = await ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePayDepositsController.Deposits), result);
+        Assert.Empty(page.DeadEnds);
+        return (Pages.Model<DepositsViewModel>(result), page);
+    }
+
+    /// <summary>The values of the address a link of the page leads to. The page itself must be the list.</summary>
+    private static Dictionary<string, string> LinkOf(RenderedView page, string selector)
+    {
+        var href = page.Attribute(selector, "href");
+        Assert.NotNull(href);
+        var address = new Uri(new Uri(Pages.Root), href);
+        Assert.Equal($"/plugins/{Store}/exchangepay/deposits", address.AbsolutePath);
+        return Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(address.Query)
+            .ToDictionary(pair => pair.Key, pair => pair.Value.ToString(), StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static string[] Ids(DepositsViewModel model) => model.Deposits.Select(d => d.ExchangeDepositId).ToArray();
+
+    private const string Next = "#DepositPages a.page-link:contains('Next')";
+    private const string Prev = "#DepositPages a.page-link:contains('Prev')";
+    private static string Size(int size) => $"#DepositPages ul.pagination.ms-auto a.page-link:contains('{size}')";
+
+    [Fact]
+    public async Task The_page_size_is_one_of_the_pager_s_sizes_and_any_other_counts_as_the_first()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store);
+        await SeedAsync(host, account, 520);
+
+        foreach (var size in DepositsViewModel.PageSizes)
+        {
+            var (model, _) = await BrowseAsync(host, $"count={size}");
+            Assert.Equal((size, size, 520), (model.Count, model.Deposits.Count, model.Total));
+        }
+        foreach (var other in new[] { "0", "-50", "7", "51", "501", "100000", "many", "" })
+        {
+            var (model, _) = await BrowseAsync(host, $"count={other}");
+            Assert.Equal((DepositsViewModel.CountDefault, DepositsViewModel.CountDefault), (model.Count, model.Deposits.Count));
+        }
+        // The last page of the largest size holds what is left.
+        var (last, _) = await BrowseAsync(host, "count=500&skip=500");
+        Assert.Equal(20, last.Deposits.Count);
+        Assert.Equal("seed-0001", last.Deposits[^1].ExchangeDepositId);
+    }
+
+    [Fact]
+    public async Task The_pager_moves_forwards_and_backwards_and_changes_the_page_size()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store);
+        await SeedAsync(host, account, 230);
+
+        var (first, firstPage) = await BrowseAsync(host);
+        Assert.Equal("seed-0230", Ids(first)[0]);
+        Assert.False(firstPage.Has(Prev));
+        Assert.Contains("1 – 50, Total: 230", firstPage.TextOf("#DepositPages"));
+        var next = LinkOf(firstPage, Next);
+        Assert.Equal(("50", "50"), (next["skip"], next["count"]));
+
+        var (second, secondPage) = await BrowseAsync(host, "skip=50&count=50");
+        Assert.Equal("seed-0180", Ids(second)[0]);
+        Assert.Equal("0", LinkOf(secondPage, Prev)["skip"]);
+        Assert.Equal("100", LinkOf(secondPage, Next)["skip"]);
+
+        // A larger page starts where the smaller one stood, and the pager steps by its size from there.
+        var larger = LinkOf(secondPage, Size(100));
+        Assert.Equal(("50", "100"), (larger["skip"], larger["count"]));
+        var (third, thirdPage) = await BrowseAsync(host, "skip=50&count=100");
+        Assert.Equal((100, "seed-0180", "seed-0081"), (third.Deposits.Count, Ids(third)[0], Ids(third)[^1]));
+        Assert.Equal(("150", "100"), (LinkOf(thirdPage, Next)["skip"], LinkOf(thirdPage, Next)["count"]));
+        Assert.Equal("0", LinkOf(thirdPage, Prev)["skip"]);
+
+        var (last, lastPage) = await BrowseAsync(host, "skip=150&count=100");
+        Assert.Equal((80, "seed-0001"), (last.Deposits.Count, Ids(last)[^1]));
+        Assert.False(lastPage.Has(Next));
+        Assert.Equal("50", LinkOf(lastPage, Prev)["skip"]);
+        // Only the sizes that the list fills are offered.
+        Assert.True(lastPage.Has(Size(100)));
+        Assert.False(lastPage.Has(Size(250)));
+    }
+
+    [Fact]
+    public async Task A_list_that_fits_one_page_shows_no_pager()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store);
+        await SeedAsync(host, account, DepositsViewModel.CountDefault);
+
+        var (model, page) = await BrowseAsync(host);
+
+        Assert.Equal(DepositsViewModel.CountDefault, model.Deposits.Count);
+        Assert.Equal(0, page.Count("#DepositPages a"));
+        // Nothing is narrowed, so the number of the list is the one on its tab.
+        Assert.False(page.Has("#FilteredTotal"));
+        Assert.False(page.Has("#ClearFilters"));
+    }
+
+    /// <summary>
+    /// Three accounts' worth of deposits over three days: two accounts of the store, two assets, every
+    /// state, every list. The newest is first in each list.
+    /// </summary>
+    private static async Task<(TestAccount First, TestAccount Second)> MixedAsync(TestHost host)
+    {
+        var first = await host.AddAccountAsync(Store, label: "First");
+        var second = await host.AddAccountAsync(Store, label: "Second", exchange: "kraken");
+        var elsewhere = await host.AddAccountAsync(Other, label: "Elsewhere");
+        var noon = host.Now;
+        DepositData Row(TestAccount account, string id, int daysAgo, string asset = "USDT", DepositState state = DepositState.Settled,
+            string? rowId = null) => new()
+        {
+            Id = rowId ?? "row-" + id,
+            AccountId = account.Id,
+            AccountKey = account.AccountKey,
+            DepositId = id,
+            Asset = asset,
+            NetworkId = "tron",
+            Chain = "TRX",
+            Amount = 25m,
+            State = state,
+            RawStatus = "ok",
+            TxId = "tx-" + id,
+            Timestamp = noon.AddDays(-daysAgo),
+            FirstSeen = noon.AddDays(-daysAgo),
+            LastSeen = noon,
+            Attribution = AttributionKind.Unmatched,
+            Reason = "Nobody waited."
+        };
+        DepositData Owned(DepositData row, string invoiceId, string store = Store)
+        {
+            Credit(row, invoiceId, store);
+            // A deposit the exchange has not finished has a payment that does not count yet.
+            if (row.State is not (DepositState.Settled or DepositState.Failed))
+                row.PaymentStatus = nameof(RecordedPaymentStatus.Processing);
+            else if (row.State == DepositState.Failed)
+                row.PaymentStatus = nameof(RecordedPaymentStatus.Unaccounted);
+            return row;
+        }
+        DepositData Aside(DepositData row)
+        {
+            row.SetAsideAt = noon;
+            return row;
+        }
+        DepositData Unpaid(DepositData row)
+        {
+            row.PaymentId = null;
+            row.PaymentStatus = null;
+            return row;
+        }
+
+        await using var db = host.Database.CreateContext();
+        db.Deposits.AddRange(
+            // To decide.
+            Row(first, "open-1", 0),
+            Row(first, "open-2", 1, "USDC"),
+            Row(second, "open-3", 2),
+            Row(second, "open-4", 2, state: DepositState.Held),
+            Row(first, "open-5", 3, state: DepositState.Failed),
+            // Set aside.
+            Aside(Row(first, "aside-1", 0)),
+            Aside(Row(second, "aside-2", 1, "USDC")),
+            Aside(Row(second, "aside-3", 2, state: DepositState.Failed)),
+            // With an invoice.
+            Owned(Row(first, "paid-1", 0), "inv-1"),
+            Owned(Row(first, "paid-2", 1, "USDC"), "inv-2"),
+            Owned(Row(second, "paid-3", 1), "inv-2"),
+            Owned(Row(second, "paid-4", 2, state: DepositState.Failed), "inv-4"),
+            Owned(Row(second, "paid-5", 3, "USDC", DepositState.Processing), "inv-5"),
+            Owned(Row(first, "paid-6", 3, state: DepositState.Pending), "inv-6"),
+            Unpaid(Owned(Row(first, "paid-7", 0, "USDC"), "inv-7")),
+            Unpaid(Owned(Row(second, "paid-8", 2), "inv-8")),
+            // Another store's, one of them with the ids this store searches for.
+            Owned(Row(elsewhere, "paid-1", 0, rowId: "other-paid-1"), "inv-other", Other),
+            Row(elsewhere, "open-1", 0, rowId: "other-open-1"));
+        await db.SaveChangesAsync();
+        return (first, second);
+    }
+
+    [Fact]
+    public async Task Each_filter_narrows_each_list_by_itself()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var (first, second) = await MixedAsync(host);
+        async Task<string[]> ShownAsync(string query) => Ids((await BrowseAsync(host, query)).Model);
+
+        // Nothing narrowed: what each list holds, newest first and by id where two are of one moment.
+        Assert.Equal(["open-1", "open-2", "open-3", "open-4", "open-5"], await ShownAsync(""));
+        Assert.Equal(["aside-1", "aside-2", "aside-3"], await ShownAsync("show=aside"));
+        Assert.Equal(["paid-1", "paid-7", "paid-2", "paid-3", "paid-4", "paid-8", "paid-5", "paid-6"], await ShownAsync("show=credited"));
+        Assert.Equal(["paid-7", "paid-8"], await ShownAsync("show=unwritten"));
+        Assert.Equal(["paid-5", "paid-6"], await ShownAsync("show=unfinished"));
+
+        // The account.
+        Assert.Equal(["open-1", "open-2", "open-5"], await ShownAsync($"account={first.Id}"));
+        Assert.Equal(["open-3", "open-4"], await ShownAsync($"account={second.Id}"));
+        Assert.Equal(["aside-2", "aside-3"], await ShownAsync($"show=aside&account={second.Id}"));
+        Assert.Equal(["paid-1", "paid-7", "paid-2", "paid-6"], await ShownAsync($"show=credited&account={first.Id}"));
+        Assert.Equal(["paid-8"], await ShownAsync($"show=unwritten&account={second.Id}"));
+        Assert.Equal(["paid-6"], await ShownAsync($"show=unfinished&account={first.Id}"));
+
+        // The asset, however it is written.
+        Assert.Equal(["open-2"], await ShownAsync("asset=USDC"));
+        Assert.Equal(["open-2"], await ShownAsync("asset=usdc"));
+        Assert.Equal(["aside-1", "aside-3"], await ShownAsync("show=aside&asset=USDT"));
+        Assert.Equal(["paid-7", "paid-2", "paid-5"], await ShownAsync("show=credited&asset=USDC"));
+        Assert.Equal(["paid-7"], await ShownAsync("show=unwritten&asset=USDC"));
+        Assert.Equal(["paid-6"], await ShownAsync("show=unfinished&asset=USDT"));
+
+        // What the exchange said last.
+        Assert.Equal(["open-4"], await ShownAsync("state=held"));
+        Assert.Equal(["open-5"], await ShownAsync("state=failed"));
+        Assert.Equal(["open-1", "open-2", "open-3"], await ShownAsync("state=Settled"));
+        Assert.Equal(["aside-3"], await ShownAsync("show=aside&state=failed"));
+        Assert.Equal(["paid-4"], await ShownAsync("show=credited&state=failed"));
+        Assert.Equal(["paid-5"], await ShownAsync("show=credited&state=processing"));
+        Assert.Equal(["paid-6"], await ShownAsync("show=credited&state=pending"));
+        Assert.Equal(["paid-7", "paid-8"], await ShownAsync("show=unwritten&state=settled"));
+        Assert.Equal(["paid-5"], await ShownAsync("show=unfinished&state=processing"));
+        Assert.Empty(await ShownAsync("show=unfinished&state=settled"));
+    }
+
+    [Fact]
+    public async Task The_two_days_of_first_read_are_whole_days_in_the_time_zone_of_the_page()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store);
+        // One deposit an hour, from the first hour of March 9 to the last hour of March 11, in UTC.
+        var start = new DateTimeOffset(2026, 3, 9, 0, 30, 0, TimeSpan.Zero);
+        host.Time.Now = start.AddHours(71);
+        await using (var db = host.Database.CreateContext())
+        {
+            db.Deposits.AddRange(Enumerable.Range(0, 72).Select(hour => new DepositData
+            {
+                Id = $"row-hour-{hour:D2}",
+                AccountId = account.Id,
+                AccountKey = account.AccountKey,
+                DepositId = $"hour-{hour:D2}",
+                Asset = "USDT",
+                Amount = 5m,
+                State = DepositState.Settled,
+                RawStatus = "ok",
+                Timestamp = start.AddHours(hour),
+                FirstSeen = start.AddHours(hour),
+                LastSeen = start.AddHours(hour),
+                Attribution = AttributionKind.Unmatched,
+                Reason = "Nobody waited."
+            }));
+            await db.SaveChangesAsync();
+        }
+        async Task<(string Newest, string Oldest, int Count, DepositsViewModel Model, RenderedView Page)> ShownAsync(string query)
+        {
+            var (model, page) = await BrowseAsync(host, query + "&count=100");
+            return (Ids(model)[0], Ids(model)[^1], model.Deposits.Count, model, page);
+        }
+
+        // No zone came with the address: the days are days of UTC, and the page says so.
+        var utc = await ShownAsync("from=2026-03-10&to=2026-03-10");
+        Assert.Equal(("hour-47", "hour-24", 24), (utc.Newest, utc.Oldest, utc.Count));
+        Assert.Equal("UTC", utc.Model.TimeZone);
+        Assert.Equal("UTC", utc.Page.TextOf("#FilterZone"));
+        Assert.Equal(24, utc.Model.Total);
+
+        // Tokyo is nine hours ahead: its March 10 starts at 15:00 UTC on March 9.
+        var tokyo = await ShownAsync("from=2026-03-10&to=2026-03-10&timezone=Asia%2FTokyo");
+        Assert.Equal(("hour-38", "hour-15", 24), (tokyo.Newest, tokyo.Oldest, tokyo.Count));
+        Assert.Equal("Asia/Tokyo", tokyo.Model.TimeZone);
+        Assert.Equal("Asia/Tokyo", tokyo.Page.TextOf("#FilterZone"));
+
+        // New York is four hours behind in these days, after its clocks went forward on March 8.
+        var newYork = await ShownAsync("from=2026-03-10&to=2026-03-10&timezone=America%2FNew_York");
+        Assert.Equal(("hour-51", "hour-28", 24), (newYork.Newest, newYork.Oldest, newYork.Count));
+
+        // One side alone, and both days of a range count.
+        var since = await ShownAsync("from=2026-03-11");
+        Assert.Equal(("hour-71", "hour-48", 24), (since.Newest, since.Oldest, since.Count));
+        var until = await ShownAsync("to=2026-03-09");
+        Assert.Equal(("hour-23", "hour-00", 24), (until.Newest, until.Oldest, until.Count));
+        var range = await ShownAsync("from=2026-03-09&to=2026-03-10");
+        Assert.Equal(("hour-47", "hour-00", 48), (range.Newest, range.Oldest, range.Count));
+
+        // A zone nobody knows is not a reason to fail: the days are read in UTC, and the page says UTC.
+        var unknown = await ShownAsync("from=2026-03-10&to=2026-03-10&timezone=Mars%2FOlympus");
+        Assert.Equal(("hour-47", "hour-24", "UTC"), (unknown.Newest, unknown.Oldest, unknown.Model.TimeZone));
+
+        // The form keeps the days as they were entered, and leaves the zone to the browser each time.
+        Assert.Equal("2026-03-10", tokyo.Page.Attribute("#FilterFrom", "value"));
+        Assert.Equal("2026-03-10", tokyo.Page.Attribute("#FilterTo", "value"));
+        Assert.Equal("timezone", tokyo.Page.Attribute("#FilterTimeZone", "name"));
+        Assert.True(string.IsNullOrEmpty(tokyo.Page.Attribute("#FilterTimeZone", "value")));
+        Assert.NotNull(tokyo.Page.Attribute("#FilterTimeZone", "timezone"));
+    }
+
+    [Fact]
+    public async Task While_no_day_narrows_the_list_the_browser_names_the_zone_and_without_scripts_it_is_utc()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await host.AddAccountAsync(Store);
+
+        var (model, page) = await BrowseAsync(host, "timezone=Asia%2FTokyo");
+
+        // A zone alone narrows nothing and is not carried on.
+        Assert.Null(model.TimeZone);
+        Assert.False(model.Filtered);
+        Assert.Equal(1, page.Count("#FilterZone span[timezone]"));
+        Assert.Equal("", page.TextOf("#FilterZone span[timezone]"));
+        Assert.Equal("UTC", page.TextOf("#FilterZone noscript"));
+        Assert.False(LinkOf(page, "#ListAside").ContainsKey("timezone"));
+    }
+
+    [Theory]
+    [InlineData("Europe/Berlin", 2026, 3, 29, "2026-03-28T23:00:00Z")]
+    [InlineData("Europe/Berlin", 2026, 3, 30, "2026-03-29T22:00:00Z")]
+    [InlineData("UTC", 2026, 3, 29, "2026-03-29T00:00:00Z")]
+    // In 2019 Havana put its clocks forward at midnight: March 10 started at what would have been 00:00 and was 01:00.
+    [InlineData("America/Havana", 2019, 3, 10, "2019-03-10T05:00:00Z")]
+    [InlineData("America/Havana", 2019, 3, 11, "2019-03-11T04:00:00Z")]
+    // And back from 01:00 to midnight: November 3 had two midnights and started at the first.
+    [InlineData("America/Havana", 2019, 11, 3, "2019-11-03T04:00:00Z")]
+    [InlineData("America/Havana", 2019, 11, 4, "2019-11-04T05:00:00Z")]
+    public void A_day_starts_at_its_first_moment_in_the_zone_also_where_the_clocks_change_at_midnight(string zone, int year, int month, int day, string expected)
+    {
+        var start = UIExchangePayDepositsController.StartOfDay(new DateOnly(year, month, day), TimeZoneInfo.FindSystemTimeZoneById(zone));
+
+        Assert.Equal(DateTimeOffset.Parse(expected, System.Globalization.CultureInfo.InvariantCulture), start);
+    }
+
+    [Fact]
+    public async Task A_search_finds_the_deposits_of_an_invoice_and_a_deposit_by_the_exchange_s_id_only_when_exact()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await MixedAsync(host);
+        async Task<string[]> ShownAsync(string query) => Ids((await BrowseAsync(host, query)).Model);
+
+        // An invoice's id finds every deposit of the invoice, in the lists that hold deposits of invoices.
+        Assert.Equal(["paid-2", "paid-3"], await ShownAsync("show=credited&searchText=inv-2"));
+        Assert.Equal(["paid-8"], await ShownAsync("show=unwritten&searchText=inv-8"));
+        Assert.Equal(["paid-5"], await ShownAsync("show=unfinished&searchText=inv-5"));
+        // The exchange's id finds the deposit, in the list it is in. The other store's deposit of the same id is not this store's.
+        Assert.Equal(["open-1"], await ShownAsync("searchText=open-1"));
+        Assert.Equal(["aside-2"], await ShownAsync("show=aside&searchText=aside-2"));
+        Assert.Equal(["paid-1"], await ShownAsync("show=credited&searchText=paid-1"));
+        Assert.Equal(["paid-1"], await ShownAsync("show=credited&searchText=%20paid-1%20"));
+        // Not a part of an id, not another case, not a transaction's id, not another store's invoice.
+        Assert.Empty(await ShownAsync("show=credited&searchText=inv-"));
+        Assert.Empty(await ShownAsync("show=credited&searchText=paid"));
+        Assert.Empty(await ShownAsync("show=credited&searchText=INV-2"));
+        Assert.Empty(await ShownAsync("show=credited&searchText=tx-paid-1"));
+        Assert.Empty(await ShownAsync("show=credited&searchText=inv-other"));
+        Assert.Empty(await ShownAsync("show=credited&searchText=%25"));
+        Assert.Empty(await ShownAsync("show=credited&searchText=_nv-2"));
+
+        // The other store finds its own deposits by the same ids, and none of this store's.
+        var theirs = (await BrowseAsync(host, "show=credited&searchText=paid-1", Other)).Model;
+        Assert.Equal(["inv-other"], theirs.Deposits.Select(d => d.InvoiceId).ToArray());
+        Assert.Empty((await BrowseAsync(host, "show=credited&searchText=inv-2", Other)).Model.Deposits);
+    }
+
+    [Fact]
+    public async Task A_search_that_finds_nothing_in_the_list_says_in_which_list_the_deposit_is()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await MixedAsync(host);
+
+        // Searched under "To decide", the deposit of an invoice is under "With an invoice".
+        var (model, page) = await BrowseAsync(host, "searchText=paid-3&asset=USDT");
+        Assert.Empty(model.Deposits);
+        Assert.Equal([DepositLists.Credited], model.FoundIn);
+        Assert.Equal("With an invoice", page.TextOf("#FoundIn a"));
+        var found = LinkOf(page, "#FoundIn a");
+        // The link searches for the id alone: another filter could hide the deposit there too.
+        Assert.Equal(("credited", "paid-3"), (found["show"], found["searchText"]));
+        Assert.False(found.ContainsKey("asset"));
+        Assert.Equal(["paid-3"], Ids((await BrowseAsync(host, "show=credited&searchText=paid-3")).Model));
+
+        // From one of the two lists of waiting deposits the way is the same.
+        Assert.Equal([DepositLists.Credited], (await BrowseAsync(host, "show=unwritten&searchText=inv-1")).Model.FoundIn);
+        Assert.Equal([DepositLists.Open], (await BrowseAsync(host, "show=credited&searchText=open-3")).Model.FoundIn);
+        var aside = await BrowseAsync(host, "show=credited&searchText=aside-1");
+        Assert.Equal([DepositLists.Aside], aside.Model.FoundIn);
+        Assert.Equal("Set aside", aside.Page.TextOf("#FoundIn a"));
+        var open = await BrowseAsync(host, "show=aside&searchText=open-3");
+        Assert.Equal("To decide", open.Page.TextOf("#FoundIn a"));
+        Assert.False(LinkOf(open.Page, "#FoundIn a").ContainsKey("show"));
+
+        // Found in the list that is shown, and hidden there by another filter: the same list, without that filter.
+        var hidden = await BrowseAsync(host, "show=credited&searchText=paid-3&asset=USDC");
+        Assert.Empty(hidden.Model.Deposits);
+        Assert.Equal([DepositLists.Credited], hidden.Model.FoundIn);
+
+        // Nowhere: the page says only that nothing matches.
+        var nowhere = await BrowseAsync(host, "searchText=no-such-id");
+        Assert.Empty(nowhere.Model.FoundIn);
+        Assert.False(nowhere.Page.Has("#FoundIn"));
+        Assert.Equal("No deposit in this list matches the filters. Clear filters", nowhere.Page.TextOf("#NoDeposits"));
+        // And nothing of another store is pointed to.
+        Assert.Empty((await BrowseAsync(host, "searchText=inv-other")).Model.FoundIn);
+    }
+
+    [Fact]
+    public async Task Filters_work_together_and_the_lists_keep_their_whole_numbers()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var (first, second) = await MixedAsync(host);
+
+        var (model, page) = await BrowseAsync(host,
+            $"show=credited&account={second.Id}&asset=USDT&state=settled&from=2026-02-27&to=2026-02-28&timezone=UTC");
+
+        // Of the second account's settled USDT deposits with an invoice, the ones first read on those two days.
+        Assert.Equal(["paid-3", "paid-8"], Ids(model));
+        Assert.True(model.Filtered);
+        Assert.Equal((second.Id, "USDT", DepositState.Settled, "2026-02-27", "2026-02-28", "UTC"),
+            (model.Account, model.Asset, model.State, model.From, model.To, model.TimeZone));
+        // The tabs count the whole lists, narrowed or not.
+        Assert.Equal((5, 3, 8, 2, 2), (model.OpenCount, model.AsideCount, model.CreditedCount, model.UnwrittenCount, model.UnfinishedCount));
+        Assert.Equal("With an invoice (8)", page.TextOf("#ListCredited"));
+        Assert.Equal("To decide (5)", page.TextOf("#ListOpen"));
+        // The list ends on this page, so the page knows how many match without counting.
+        Assert.Equal(2, model.Total);
+        Assert.Equal("Deposits in this list that match the filters: 2", page.TextOf("#FilteredTotal"));
+
+        // One more filter, and one that excludes everything.
+        Assert.Equal(["paid-8"], Ids((await BrowseAsync(host,
+            $"show=credited&account={second.Id}&asset=USDT&state=settled&from=2026-02-27&to=2026-02-27&timezone=UTC")).Model));
+        Assert.Equal(["paid-3"], Ids((await BrowseAsync(host, $"show=credited&account={second.Id}&searchText=inv-2")).Model));
+        Assert.Empty((await BrowseAsync(host, $"show=credited&account={first.Id}&searchText=paid-3")).Model.Deposits);
+    }
+
+    [Fact]
+    public async Task The_filter_bar_shows_what_the_list_is_narrowed_to_and_sends_it_with_the_list_and_the_page_size()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var (first, second) = await MixedAsync(host);
+
+        var (plain, plainPage) = await BrowseAsync(host, data: Accepting("USDT"));
+
+        var form = plainPage.Part("#DepositFilter");
+        Assert.Equal("get", form.Attribute("method"));
+        Assert.Equal($"/plugins/{Store}/exchangepay/deposits", form.Attribute("action"));
+        // A form that only reads carries no token, and nothing the address does not need.
+        Assert.Equal(["timezone"], form.Parts("input[type=hidden]").Select(i => i.Attribute("name")).ToArray());
+        Assert.Equal(["account", "asset", "state", "from", "to", "searchText"],
+            form.Parts("select, input:not([type=hidden])").Select(i => i.Attribute("name")).ToArray());
+        Assert.Equal(["Every account", "First (Binance)", "Second (Kraken)"], form.TextsOf("#FilterAccount option"));
+        Assert.Equal(["", first.Id, second.Id], form.Parts("#FilterAccount option").Select(o => o.Attribute("value")).ToArray());
+        // The assets the store takes, and the ones the page shows a deposit of.
+        Assert.Equal("Every asset", form.TextsOf("#FilterAsset option")[0]);
+        Assert.Equal(["USDC", "USDT"], form.TextsOf("#FilterAsset option").Skip(1).Order().ToArray());
+        Assert.Equal(["", "pending", "processing", "settled", "failed", "held"],
+            form.Parts("#FilterState option").Select(o => o.Attribute("value")).ToArray());
+        Assert.Equal(["Every state", "Not credited by the exchange yet", "Credited, not final yet", "Received", "Rejected or returned", "Held by the exchange"],
+            form.TextsOf("#FilterState option"));
+        Assert.Equal(0, form.Count("option[selected]"));
+        Assert.Equal("date", form.Attribute("#FilterFrom", "type"));
+        Assert.Equal("date", form.Attribute("#FilterTo", "type"));
+        Assert.Contains("id", form.Attribute("#FilterSearch", "placeholder"));
+        Assert.Equal("submit", form.Attribute("#FilterSubmit", "type"));
+        Assert.False(plain.Filtered);
+        Assert.False(plainPage.Has("#ClearFilters"));
+        Assert.Equal(0, plainPage.Count("[data-filter-problem]"));
+
+        var (model, page) = await BrowseAsync(host,
+            $"show=aside&count=100&account={second.Id}&asset=usdc&state=SETTLED&from=2026-02-01&to=2026-03-01&searchText=aside-2&timezone=Europe%2FBerlin");
+
+        form = page.Part("#DepositFilter");
+        Assert.Equal(["aside-2"], Ids(model));
+        Assert.Equal(["show=aside", "count=100", "timezone="],
+            form.Parts("input[type=hidden]").Select(i => i.Attribute("name") + "=" + i.Attribute("value")).ToArray());
+        Assert.Equal(second.Id, form.Attribute("#FilterAccount option[selected]", "value"));
+        Assert.Equal("USDC", form.Attribute("#FilterAsset option[selected]", "value"));
+        Assert.Equal("settled", form.Attribute("#FilterState option[selected]", "value"));
+        Assert.Equal("2026-02-01", form.Attribute("#FilterFrom", "value"));
+        Assert.Equal("2026-03-01", form.Attribute("#FilterTo", "value"));
+        Assert.Equal("aside-2", form.Attribute("#FilterSearch", "value"));
+        Assert.Equal("Europe/Berlin", page.TextOf("#FilterZone"));
+        // Clearing keeps the list and the page size, and nothing else.
+        var clear = LinkOf(page, "#ClearFilters");
+        Assert.Equal(["count=100", "show=aside"], clear.Select(pair => pair.Key + "=" + pair.Value).Order().ToArray());
+    }
+
+    [Fact]
+    public async Task The_lists_the_pager_and_the_page_sizes_carry_the_filters_and_each_other()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store);
+        await SeedAsync(host, account, 260, each: (i, row) => row.Asset = i % 2 == 0 ? "USDT" : "USDC");
+        await SeedAsync(host, account, 130, "aside", (i, row) => row.SetAsideAt = row.FirstSeen);
+        const string filters = "asset=USDT&state=settled&from=2026-02-01&to=2026-03-01&timezone=Europe%2FBerlin";
+        var expected = new Dictionary<string, string>
+        {
+            ["account"] = account.Id, ["asset"] = "USDT", ["state"] = "settled", ["from"] = "2026-02-01", ["to"] = "2026-03-01",
+            ["timezone"] = "Europe/Berlin"
+        };
+        void Carries(Dictionary<string, string> link, params (string Name, string Value)[] more)
+        {
+            var wanted = expected.Concat(more.Select(m => KeyValuePair.Create(m.Name, m.Value)))
+                .Select(pair => pair.Key + "=" + pair.Value).Order().ToArray();
+            Assert.Equal(wanted, link.Select(pair => pair.Key + "=" + pair.Value).Order().ToArray());
+        }
+
+        var (model, page) = await BrowseAsync(host, $"account={account.Id}&{filters}&count=100&skip=0&asset=USDC&bogus=1");
+
+        // 130 of the 260 are USDT; the list of deposits to decide is counted narrowed.
+        Assert.Equal((100, 130), (model.Deposits.Count, model.Total));
+        Assert.All(model.Deposits, d => Assert.Equal("USDT", d.Asset));
+        // Another list: the filters and the page size, from the first page.
+        Carries(LinkOf(page, "#ListAside"), ("show", "aside"), ("count", "100"));
+        Carries(LinkOf(page, "#ListCredited"), ("show", "credited"), ("count", "100"));
+        Carries(LinkOf(page, "#ListOpen"), ("count", "100"));
+        // The next page and another page size: everything else stays. What the address held beside it stays in the address.
+        var next = LinkOf(page, Next);
+        Assert.Equal("1", next["bogus"]);
+        next.Remove("bogus");
+        Carries(next, ("count", "100"), ("skip", "100"));
+        var size = LinkOf(page, Size(50));
+        size.Remove("bogus");
+        Carries(size, ("count", "50"), ("skip", "0"));
+
+        // On the next page of another list, back and forth.
+        var (aside, asidePage) = await BrowseAsync(host, $"show=aside&account={account.Id}&{filters}&skip=50");
+        Assert.Equal((50, 50), (aside.Skip, aside.Deposits.Count));
+        Assert.All(aside.Deposits, d => Assert.NotNull(d.SetAsideAt));
+        Carries(LinkOf(asidePage, Prev), ("show", "aside"), ("count", "50"), ("skip", "0"));
+        Carries(LinkOf(asidePage, Next), ("show", "aside"), ("count", "50"), ("skip", "100"));
+        Carries(LinkOf(asidePage, "#ListOpen"));
+
+        // The form leads to the first page of the same list with the same size.
+        var (_, sized) = await BrowseAsync(host, $"show=aside&count=250&skip=100&{filters}");
+        Assert.Equal(["show=aside", "count=250", "timezone="],
+            sized.Parts("#DepositFilter input[type=hidden]").Select(i => i.Attribute("name") + "=" + i.Attribute("value")).ToArray());
+    }
+
+    [Fact]
+    public async Task A_narrowed_list_is_counted_where_that_is_cheap_and_paged_without_a_number_where_it_is_not()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store);
+        await SeedAsync(host, account, 120, "open", (i, row) => row.Asset = i % 2 == 0 ? "USDT" : "USDC");
+        await SeedAsync(host, account, 240, "paid", (i, row) =>
+        {
+            row.Asset = i % 2 == 0 ? "USDT" : "USDC";
+            Credit(row, $"inv-{i:D4}");
+        });
+        await SeedAsync(host, account, 240, "aside", (i, row) =>
+        {
+            row.Asset = i % 2 == 0 ? "USDT" : "USDC";
+            row.SetAsideAt = row.FirstSeen;
+        });
+
+        // The deposits that wait are few: narrowed, they are counted, and the pager says how many there are.
+        var (open, openPage) = await BrowseAsync(host, "asset=USDT");
+        Assert.Equal((50, 60), (open.Deposits.Count, open.Total));
+        Assert.Equal("Deposits in this list that match the filters: 60", openPage.TextOf("#FilteredTotal"));
+        Assert.Contains("1 – 50, Total: 60", openPage.TextOf("#DepositPages"));
+        Assert.Equal("50", LinkOf(openPage, Next)["skip"]);
+
+        foreach (var list in new[] { DepositLists.Credited, DepositLists.Aside })
+        {
+            var prefix = list == DepositLists.Credited ? "paid" : "aside";
+            // The two lists that only grow are not counted narrowed: the page knows that more follow, not how many.
+            var (first, firstPage) = await BrowseAsync(host, $"show={list}&asset=USDT");
+            Assert.Equal(50, first.Deposits.Count);
+            Assert.Null(first.Total);
+            Assert.Equal($"{prefix}-0240", Ids(first)[0]);
+            Assert.False(firstPage.Has("#FilteredTotal"));
+            Assert.Contains("1 – 50", firstPage.TextOf("#DepositPages"));
+            Assert.DoesNotContain("Total", firstPage.TextOf("#DepositPages"));
+            Assert.Equal("50", LinkOf(firstPage, Next)["skip"]);
+            Assert.False(firstPage.Has(Prev));
+            // The whole list is still counted on its tab.
+            Assert.Equal(240, list == DepositLists.Credited ? first.CreditedCount : first.AsideCount);
+
+            // The page on which the list ends knows the number: what came before, and what it shows.
+            var (last, lastPage) = await BrowseAsync(host, $"show={list}&asset=USDT&skip=100");
+            Assert.Equal((20, 120), (last.Deposits.Count, last.Total));
+            Assert.Equal($"{prefix}-0002", Ids(last)[^1]);
+            Assert.False(lastPage.Has(Next));
+            Assert.Equal("50", LinkOf(lastPage, Prev)["skip"]);
+            Assert.Equal("Deposits in this list that match the filters: 120", lastPage.TextOf("#FilteredTotal"));
+
+            // A page that the list exactly fills is not the end as far as the page can tell without counting: it is,
+            // when the one deposit more that it asked for did not come.
+            var (full, fullPage) = await BrowseAsync(host, $"show={list}&asset=USDT&skip=70");
+            Assert.Equal((50, 120), (full.Deposits.Count, full.Total));
+            Assert.False(fullPage.Has(Next));
+
+            // Behind the end of a list that was not counted there is nothing to show, and a way back.
+            var (behind, behindPage) = await BrowseAsync(host, $"show={list}&asset=USDT&skip=500");
+            Assert.Empty(behind.Deposits);
+            Assert.Null(behind.Total);
+            Assert.Equal("The list ends before this page. Back to the first page", behindPage.TextOf("#NoDeposits"));
+            var back = LinkOf(behindPage, "#FirstPage");
+            Assert.Equal((list, "USDT"), (back["show"], back["asset"]));
+            Assert.False(back.ContainsKey("skip"));
+
+            // A search is two looks into an index, so its result is counted in these lists too.
+            var (searched, _) = await BrowseAsync(host, $"show={list}&searchText={prefix}-0100");
+            Assert.Equal((1, 1), (searched.Deposits.Count, searched.Total));
+        }
+
+        // Counted, a narrowed list is never opened behind its end.
+        var (clamped, _) = await BrowseAsync(host, "asset=USDT&skip=500");
+        Assert.Equal((50, 10), (clamped.Skip, clamped.Deposits.Count));
+    }
+
+    [Theory]
+    [InlineData("account=no-such-account")]
+    [InlineData("asset=NOSUCH")]
+    [InlineData("asset=%27%3B%20DROP%20TABLE%20x%3B--")]
+    [InlineData("state=paid")]
+    [InlineData("state=2")]
+    [InlineData("state=-1")]
+    [InlineData("state=Settled%2CFailed")]
+    [InlineData("account=&asset=&state=&from=&to=&searchText=&timezone=")]
+    [InlineData("searchText=%20%20")]
+    [InlineData("show=nonsense&skip=many&count=lots")]
+    [InlineData("timezone=x")]
+    public async Task A_value_the_page_does_not_know_is_left_out_and_the_whole_list_is_shown(string query)
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await MixedAsync(host);
+
+        var (model, page) = await BrowseAsync(host, query);
+
+        Assert.Equal(["open-1", "open-2", "open-3", "open-4", "open-5"], Ids(model));
+        Assert.False(model.Filtered);
+        Assert.False(page.Has("#ClearFilters"));
+        Assert.Equal(0, page.Count("[data-filter-problem]"));
+        Assert.Equal(0, page.Count("#DepositFilter option[selected]"));
+        // What was left out is not handed on to another list.
+        Assert.Empty(LinkOf(page, "#ListCredited").Keys.Except(["show"]));
+    }
+
+    [Fact]
+    public async Task An_account_of_another_store_narrows_nothing()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await MixedAsync(host);
+        var theirs = (await host.Accounts.ListAsync(Other)).Single();
+
+        var (model, page) = await BrowseAsync(host, $"account={theirs.Id}");
+
+        Assert.Equal(5, model.Deposits.Count);
+        Assert.Null(model.Account);
+        Assert.DoesNotContain("Elsewhere", page.Text);
+    }
+
+    [Fact]
+    public async Task What_a_person_typed_and_the_page_cannot_use_is_said_and_never_fails_the_page()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await MixedAsync(host);
+
+        // A day that is none: said, left out, and the other day still counts.
+        var (day, dayPage) = await BrowseAsync(host, "from=yesterday&to=2026-02-28&timezone=UTC");
+        Assert.Equal(["open-2", "open-3", "open-4", "open-5"], Ids(day));
+        Assert.Equal((null, "2026-02-28"), (day.From, day.To));
+        Assert.Equal(["\"yesterday\" is not a day, so the list is not narrowed by it. A day is written like 2026-01-31."],
+            dayPage.TextsOf("[data-filter-problem]"));
+        Assert.Equal("", dayPage.Attribute("#FilterFrom", "value") ?? "");
+        foreach (var none in new[] { "2026-02-30", "2026-13-01", "28.02.2026", "02/28/2026", "2026-02-28T10:00", "0", "<script>" })
+        {
+            var (model, page) = await BrowseAsync(host, "to=" + Uri.EscapeDataString(none));
+            Assert.Equal(5, model.Deposits.Count);
+            Assert.False(model.Filtered);
+            Assert.Equal(1, page.Count("[data-filter-problem]"));
+        }
+        // What was typed is shown as text, and no more of it than fits a line.
+        var (_, hostile) = await BrowseAsync(host, "from=" + Uri.EscapeDataString("<script>alert(1)</script>" + new string('x', 500)));
+        Assert.DoesNotContain("<script>alert", hostile.Html);
+        Assert.True(hostile.TextOf("[data-filter-problem]").Length < 200);
+
+        // The first day after the last: no deposit can match, and the page says why.
+        var (crossed, crossedPage) = await BrowseAsync(host, "from=2026-03-01&to=2026-02-01");
+        Assert.Empty(crossed.Deposits);
+        Assert.Equal(["The first day is after the last day, so no deposit can match."], crossedPage.TextsOf("[data-filter-problem]"));
+        Assert.True(crossedPage.Has("#ClearFiltersEmpty"));
+
+        // The ends of the calendar, in a zone ahead of UTC and in one behind it.
+        foreach (var query in new[]
+                 {
+                     "from=0001-01-01&timezone=Asia%2FTokyo", "to=0001-01-01&timezone=Asia%2FTokyo", "from=9999-12-31&timezone=America%2FNew_York",
+                     "to=9999-12-31&timezone=America%2FNew_York", "from=0001-01-01&to=9999-12-31", "from=0001-01-01&to=9999-12-31&timezone=Asia%2FTokyo"
+                 })
+        {
+            var (model, page) = await BrowseAsync(host, query);
+            Assert.True(page.Has("#DepositFilter"));
+            Assert.True(model.Deposits.Count is 0 or 5);
+        }
+
+        // A text longer than any id is not searched for.
+        var (longText, longPage) = await BrowseAsync(host, "searchText=" + new string('a', UIExchangePayDepositsController.MaxSearchLength + 1));
+        Assert.Equal(5, longText.Deposits.Count);
+        Assert.False(longText.Filtered);
+        Assert.Equal(["The text to search for is longer than any id, so the list is not searched for it."], longPage.TextsOf("[data-filter-problem]"));
+        var (longest, _) = await BrowseAsync(host, "searchText=" + new string('a', UIExchangePayDepositsController.MaxSearchLength));
+        Assert.True(longest.Filtered);
+        Assert.Empty(longest.Deposits);
+    }
+
+    [Fact]
+    public async Task An_empty_list_says_whether_it_is_empty_or_only_narrowed_to_nothing()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var (first, _) = await MixedAsync(host);
+
+        // Narrowed to nothing: said so, with the way out. The filters stay in the form.
+        foreach (var list in DepositLists.All)
+        {
+            var (model, page) = await BrowseAsync(host, $"show={list}&asset=USDC&state=held&account={first.Id}");
+            Assert.Empty(model.Deposits);
+            Assert.Equal(0, model.Total);
+            Assert.False(page.Has("#DepositRows"));
+            Assert.Equal("No deposit in this list matches the filters. Clear filters", page.TextOf("#NoDeposits"));
+            var clear = LinkOf(page, "#ClearFiltersEmpty");
+            Assert.Equal(list == DepositLists.Open ? [] : ["show"], clear.Keys.ToArray());
+            Assert.Equal("USDC", page.Attribute("#FilterAsset option[selected]", "value"));
+            Assert.Equal(0, page.Count("#DepositPages a"));
+        }
+
+        // Empty by itself: what the list would hold, and nothing to clear.
+        await using (var db = host.Database.CreateContext())
+            await db.Deposits.Where(d => d.SetAsideAt != null).ExecuteDeleteAsync();
+        var (empty, emptyPage) = await BrowseAsync(host, "show=aside");
+        Assert.Empty(empty.Deposits);
+        Assert.Equal("No deposit was set aside.", emptyPage.TextOf("#NoDeposits"));
+        Assert.False(emptyPage.Has("#ClearFiltersEmpty"));
+        Assert.True(emptyPage.Has("#DepositFilter"));
     }
 
     // ---- Reading an account on request ----------------------------------------------------------------

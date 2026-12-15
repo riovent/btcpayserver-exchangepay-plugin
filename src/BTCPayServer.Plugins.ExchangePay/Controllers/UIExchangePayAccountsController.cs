@@ -1,5 +1,6 @@
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Abstractions.Models;
+using BTCPayServer.Models;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Models;
@@ -8,6 +9,7 @@ using ExchangePay.Core;
 using ExchangePay.Core.Catalog;
 using ExchangePay.Core.Exchanges;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Localization;
 
 namespace BTCPayServer.Plugins.ExchangePay.Controllers;
@@ -20,42 +22,135 @@ public sealed class UIExchangePayAccountsController(
     IStringLocalizer stringLocalizer)
     : ExchangePayStoreController(stringLocalizer)
 {
+    /// <summary>The longest text the list is searched for. A longer one is cut: no label is that long.</summary>
+    public const int MaxSearchLength = 100;
+
+    /// <summary>
+    /// The store's accounts in the store's order, one page of them, narrowed to what the address asks for.
+    /// A store has few accounts, so the list is narrowed here and not by the database. A value the page
+    /// does not know narrows nothing.
+    /// </summary>
     [HttpGet("accounts")]
-    public async Task<IActionResult> Accounts()
+    public async Task<IActionResult> Accounts(int skip = 0, int count = BasePagingViewModel.CountDefault, string? searchText = null,
+        string? role = null, string? state = null)
     {
-        var list = await accounts.ListAsync(StoreId, HttpContext.RequestAborted);
-        return Page("Accounts", new AccountsViewModel
-        {
-            StoreId = StoreId,
-            Accounts = list.Select(AccountRowViewModel.From).ToList()
-        });
+        var all = await accounts.ListAsync(StoreId, HttpContext.RequestAborted);
+        var list = Read(skip, count, searchText, role, state);
+        var shown = list.Of(all);
+        skip = ListPaging.Start(list.Skip, list.Count, shown.Count);
+        var places = all.Select((account, index) => (account.Id, index)).ToDictionary(a => a.Id, a => a.index + 1, StringComparer.Ordinal);
+        var model = list.Model(StoreId, skip,
+            shown.Skip(skip).Take(list.Count)
+                .Select((account, index) => AccountRowViewModel.From(account, places[account.Id], first: skip + index == 0, last: skip + index == shown.Count - 1))
+                .ToList(),
+            all.Count, shown.Count);
+        // The pager makes its links from the address of the request; what the page made of it goes over it.
+        model.PaginationQuery = model.Route(page: false).ToDictionary(pair => pair.Key, pair => (object)pair.Value);
+        return Page("Accounts", model);
     }
 
-    /// <summary>The whole order at once, as the list sends it after a row was dragged.</summary>
+    /// <summary>
+    /// The new order of the rows a page showed, as the list sends it after a row was dragged. The page may
+    /// show only some of the accounts: the ones a filter leaves, and of those one page. The address of the
+    /// form says which list that was, so that the same list comes back.
+    /// </summary>
     [HttpPost("accounts/reorder")]
-    public async Task<IActionResult> Reorder([FromForm] string[]? order)
-    {
-        // The service only moves accounts of this store; ids it doesn't know are skipped.
-        await accounts.ReorderAsync(StoreId, order ?? [], HttpContext.RequestAborted);
-        Success(StringLocalizer["The order of the accounts was saved."].Value);
-        return RedirectToAction(nameof(Accounts), new { storeId = StoreId });
-    }
-
-    /// <summary>One step up or down, for browsers without JavaScript.</summary>
-    [HttpPost("accounts/{accountId}/move")]
-    public async Task<IActionResult> Move(string accountId, string? direction)
+    public async Task<IActionResult> Reorder([FromForm] string[]? order, [FromQuery] int skip = 0,
+        [FromQuery] int count = BasePagingViewModel.CountDefault, [FromQuery] string? searchText = null, [FromQuery] string? role = null,
+        [FromQuery] string? state = null)
     {
         var ids = (await accounts.ListAsync(StoreId, HttpContext.RequestAborted)).Select(a => a.Id).ToList();
-        var index = ids.IndexOf(accountId);
-        if (index < 0)
+        await accounts.ReorderAsync(StoreId, MergeOrder(ids, order ?? []), HttpContext.RequestAborted);
+        Success(StringLocalizer["The order of the accounts was saved."].Value);
+        return BackToList(Read(skip, count, searchText, role, state));
+    }
+
+    /// <summary>
+    /// One step up or down, for browsers without JavaScript. In a narrowed list the step is past the next
+    /// account the list shows: the two change places, and every account between them stays where it is.
+    /// </summary>
+    [HttpPost("accounts/{accountId}/move")]
+    public async Task<IActionResult> Move(string accountId, string? direction, [FromQuery] int skip = 0,
+        [FromQuery] int count = BasePagingViewModel.CountDefault, [FromQuery] string? searchText = null, [FromQuery] string? role = null,
+        [FromQuery] string? state = null)
+    {
+        var all = await accounts.ListAsync(StoreId, HttpContext.RequestAborted);
+        var ids = all.Select(a => a.Id).ToList();
+        if (!ids.Contains(accountId))
             return NotFound();
+        var list = Read(skip, count, searchText, role, state);
+        var shown = list.Of(all).Select(a => a.Id).ToList();
+        // An account the filter no longer leaves, changed in another window for instance, moves among all.
+        if (!shown.Contains(accountId))
+            shown = ids;
+        var index = shown.IndexOf(accountId);
         var target = string.Equals(direction, "up", StringComparison.OrdinalIgnoreCase) ? index - 1 : index + 1;
-        if (target >= 0 && target < ids.Count)
+        if (target >= 0 && target < shown.Count)
         {
-            (ids[index], ids[target]) = (ids[target], ids[index]);
-            await accounts.ReorderAsync(StoreId, ids, HttpContext.RequestAborted);
+            (shown[index], shown[target]) = (shown[target], shown[index]);
+            await accounts.ReorderAsync(StoreId, MergeOrder(ids, shown), HttpContext.RequestAborted);
         }
-        return RedirectToAction(nameof(Accounts), new { storeId = StoreId });
+        return BackToList(list);
+    }
+
+    /// <summary>
+    /// The whole order after some of the accounts were put in a new order among themselves. Those accounts
+    /// keep the places they had between them and take them in their new order; every other account stays
+    /// exactly where it is. An id the store does not have is left out, and of an id that comes twice the
+    /// first counts, so nothing a browser sends can move an account the page did not show.
+    /// </summary>
+    /// <param name="all">Every account of the store, in the order it has.</param>
+    /// <param name="shown">The accounts a page showed, in their new order.</param>
+    internal static List<string> MergeOrder(IReadOnlyList<string> all, IEnumerable<string?> shown)
+    {
+        var known = all.ToHashSet(StringComparer.Ordinal);
+        var moved = shown.Where(id => id is not null && known.Contains(id)).Select(id => id!).Distinct(StringComparer.Ordinal).ToList();
+        var places = moved.ToHashSet(StringComparer.Ordinal);
+        var next = 0;
+        return all.Select(id => places.Contains(id) ? moved[next++] : id).ToList();
+    }
+
+    /// <summary>What an address says about the list: what narrows it, and which page of it is shown.</summary>
+    private sealed record Shown(int Skip, int Count, string? Text, AccountRole? Role, string? State)
+    {
+        public List<AccountView> Of(IReadOnlyList<AccountView> all) =>
+            all.Where(a => (Text is null || a.Label.Contains(Text, StringComparison.OrdinalIgnoreCase) ||
+                            a.ExchangeName.Contains(Text, StringComparison.OrdinalIgnoreCase)) &&
+                           (Role is null || a.Role == Role) &&
+                           (State is null || AccountStates.Of(a) == State))
+                .ToList();
+
+        public AccountsViewModel Model(string storeId, int skip, IReadOnlyList<AccountRowViewModel> rows, int all, int? total) => new()
+        {
+            StoreId = storeId,
+            Accounts = rows,
+            All = all,
+            Skip = skip,
+            Count = Count,
+            Total = total,
+            SearchText = Text,
+            Role = Role,
+            State = State
+        };
+    }
+
+    private static Shown Read(int skip, int count, string? searchText, string? role, string? state)
+    {
+        var text = searchText?.Trim();
+        if (text is { Length: > MaxSearchLength })
+            text = text[..MaxSearchLength];
+        AccountRole? known = Enum.GetValues<AccountRole>().Cast<AccountRole?>()
+            .FirstOrDefault(r => string.Equals(AccountsViewModel.RoleValue(r!.Value), role?.Trim(), StringComparison.OrdinalIgnoreCase));
+        return new Shown(Math.Max(0, skip), ListPaging.SizeOf(count), string.IsNullOrEmpty(text) ? null : text, known, AccountStates.Find(state));
+    }
+
+    /// <summary>Back to the list as the form that was sent showed it: the same filters, the same page.</summary>
+    private RedirectToActionResult BackToList(Shown list)
+    {
+        var route = new RouteValueDictionary { ["storeId"] = StoreId };
+        foreach (var (name, value) in list.Model(StoreId, list.Skip, [], 0, null).Route())
+            route[name] = value;
+        return RedirectToAction(nameof(Accounts), route);
     }
 
     [HttpGet("accounts/new")]

@@ -39,6 +39,8 @@ public static class GateExchange
         [
             "Selling needs read-write \"Spot\", on a key in classic mode. With a key in unified account mode nothing is sold."
         ],
+        // The two catalogue calls do not say how many decimals a withdrawal may carry on a network.
+        WithdrawPrecisionByAsset = true,
         Chains = GateChains.Map,
         CreateClient = (http, options, time) => new GateClient(http, options, time),
         CreatePushClient = context => new GatePushClient(context),

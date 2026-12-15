@@ -77,6 +77,19 @@ public class ExchangePayDbContext : BasePluginDbContext<ExchangePayDbContext>
     public const string PayoutClientIdIndex = "IX_PayoutWithdrawals_ClientId";
     /// <summary>The unique index against paying twice: one row per payout that could still move money, or has.</summary>
     public const string OpenPayoutIndex = "IX_PayoutWithdrawals_PayoutId";
+    /// <summary>The index that holds only the payout withdrawals that show a difference nobody noted.</summary>
+    public const string UnnotedPayoutIndex = "IX_PayoutWithdrawals_Unnoted";
+    /// <summary>
+    /// The condition of <see cref="UnnotedPayoutIndex"/>: what <c>PayoutWithdrawals.Difference</c> finds on
+    /// a row nobody noted, by the names the states, BTCPay's marks, the fee mode and a person's figure are
+    /// stored under. The pages' query repeats it word for word, because PostgreSQL uses the index only for
+    /// a query whose own condition includes it. PayoutWithdrawalTests fails when the two no longer agree.
+    /// </summary>
+    public const string UnnotedPayoutCondition =
+        "\"NotedAt\" IS NULL AND (\"State\" = 'Duplicate' OR (\"State\" = 'Failed' AND \"SyncedState\" = 'Completed') " +
+        "OR (\"SyncedState\" = 'Cancelled' AND \"State\" IN ('Sending', 'Accepted', 'Unknown', 'Completed')) " +
+        "OR (\"State\" = 'Completed' AND ((\"RawStatus\" = 'amount that left given by a person' AND \"Error\" IS NOT NULL) " +
+        "OR (\"FeeMode\" = 'FromAmount' AND \"Fee\" IS NOT NULL AND \"Fee\" <> \"ConfirmedFee\"))))";
 
     public DbSet<AccountData> Accounts => Set<AccountData>();
     public DbSet<ReservationData> Reservations => Set<ReservationData>();
@@ -244,6 +257,16 @@ public class ExchangePayDbContext : BasePluginDbContext<ExchangePayDbContext>
             // looked for at the main account. Runs are kept for good, so neither may read them all.
             e.HasIndex(r => new { r.State, r.LeaseUntil });
             e.HasIndex(r => r.ArrivalState).HasFilter("\"ArrivalState\" IN ('Waiting', 'Overdue')");
+            // The Settlement page lists the ended runs newest first, a page at a time: the first index is
+            // that order. The two after it are the same order within one account and within one kind, so
+            // that a filter for an account or a kind that seldom has a run finds its page without reading
+            // every run the store ever ended.
+            e.HasIndex(r => new { r.StoreId, r.FinishedAt, r.Id });
+            e.HasIndex(r => new { r.StoreId, r.AccountId, r.FinishedAt, r.Id });
+            e.HasIndex(r => new { r.StoreId, r.Kind, r.FinishedAt, r.Id });
+            // When a transfer last arrived at an address is the end of this index: the page asks it for
+            // every address in use, and must not read every transfer that was ever sent there.
+            e.HasIndex(r => new { r.DestinationId, r.ArrivedAt }).HasFilter("\"ArrivedAt\" IS NOT NULL");
         });
 
         modelBuilder.Entity<SettlementStepData>(e =>
@@ -273,6 +296,10 @@ public class ExchangePayDbContext : BasePluginDbContext<ExchangePayDbContext>
             e.ToTable("ExchangePayDecisions");
             e.HasKey(d => d.Id);
             e.Property(d => d.Details).HasColumnType("jsonb");
+            // Decisions are kept for good, and most are about something else: who decided about a run or a
+            // payout withdrawal is looked up by it, for every row a list shows.
+            e.HasIndex(d => d.RunId).HasFilter("\"RunId\" IS NOT NULL");
+            e.HasIndex(d => d.PayoutWithdrawalId).HasFilter("\"PayoutWithdrawalId\" IS NOT NULL");
         });
 
         modelBuilder.Entity<SettlementPauseData>(e =>
@@ -301,6 +328,16 @@ public class ExchangePayDbContext : BasePluginDbContext<ExchangePayDbContext>
             e.HasIndex(w => w.PayoutId).IsUnique().HasFilter("\"State\" NOT IN ('Refused', 'Failed', 'NotSent', 'TakenBack', 'Duplicate')");
             e.HasIndex(w => new { w.StoreId, w.State });
             e.HasIndex(w => new { w.State, w.NextLookupAt });
+            // The list of the ended withdrawals, newest first and a page at a time, and the same order
+            // within one asset for the list's filter and for the question which assets were ever paid out.
+            e.HasIndex(w => new { w.StoreId, w.FinishedAt, w.Id });
+            e.HasIndex(w => new { w.StoreId, w.Asset, w.FinishedAt, w.Id });
+            // Every withdrawal of one payout, whatever its state: the search of the list, the page of a
+            // withdrawal and the Send page ask for them.
+            e.HasIndex(w => new { w.StoreId, w.PayoutId });
+            // Nearly every withdrawal ends without a difference. The pages ask on every look which ones
+            // show one that nobody noted; this index holds those and no others.
+            e.HasIndex(w => new { w.StoreId, w.CreatedAt }, UnnotedPayoutIndex).HasFilter(UnnotedPayoutCondition);
         });
 
         modelBuilder.Entity<PluginStateData>(e =>

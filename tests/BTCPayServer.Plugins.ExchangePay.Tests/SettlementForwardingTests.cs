@@ -6,6 +6,9 @@ using BTCPayServer.Plugins.ExchangePay.Models;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using BTCPayServer.Plugins.ExchangePay.Tests.Support;
 using ExchangePay.Core;
+using ExchangePay.Core.Catalog;
+using ExchangePay.Core.Exchanges;
+using ExchangePay.Core.Sweeping;
 using ExchangePay.Core.Matching;
 using Microsoft.EntityFrameworkCore;
 
@@ -38,7 +41,7 @@ public sealed class SettlementForwardingTests(TestDatabase database) : IClassFix
     /// <paramref name="change"/> says otherwise; nothing is in the pools yet.
     /// </summary>
     private async Task<Setup> SetupAsync(Action<SettlementSettings>? change = null, string exchange = "okx",
-        Action<FakeExchange>? source = null, Action<FakeExchange>? main = null)
+        Action<FakeExchange>? source = null, Action<FakeExchange>? main = null, string mainExchange = "binance")
     {
         await database.ExecuteAsync($"TRUNCATE \"{S}\".\"SettlementDestinations\", \"{S}\".\"SettlementRuns\" CASCADE");
         var host = await TestHost.CreateAsync(database);
@@ -52,7 +55,7 @@ public sealed class SettlementForwardingTests(TestDatabase database) : IClassFix
             fake.Permissions = new() { CanRead = true, CanTrade = false, CanWithdraw = true, IpRestricted = true };
             source?.Invoke(fake);
         });
-        var mainAccount = await host.AddAccountAsync(Store, "binance", role: AccountRole.Main, configure: fake =>
+        var mainAccount = await host.AddAccountAsync(Store, mainExchange, role: AccountRole.Main, configure: fake =>
         {
             fake.Offer("USDT", "tron", "TRX", minDeposit: 1m);
             fake.Offer("USDT", "ethereum", "ETH", minDeposit: 1m);
@@ -760,7 +763,8 @@ public sealed class SettlementForwardingTests(TestDatabase database) : IClassFix
         bool Asked(SettlementPageViewModel page) => page.NeedsYou.Any(n => n.Kind == NeedsYouKind.Arrival && n.RunId == proof.Id);
         Assert.True(Asked((await PageAsync(setup)).Model));
 
-        // More runs ended after it than the history shows: it is still asked about, from its own line.
+        // More runs ended after it than a page of the history shows: it is still asked about, from its own
+        // line among the transfers whose arrival is awaited, which no page of the history takes away.
         const string made = "made for this test";
         await using (var db = database.CreateContext())
         {
@@ -777,8 +781,11 @@ public sealed class SettlementForwardingTests(TestDatabase database) : IClassFix
             await db.SaveChangesAsync();
         }
         var (crowded, crowdedPage) = await PageAsync(setup);
-        Assert.Equal(SettlementOverview.HistoryLength + 1, crowded.History.Count);
-        Assert.True(Assert.Single(crowded.History, r => r.Id == proof.Id).CanConfirmArrival);
+        Assert.Equal(SettlementOverview.HistoryLength, crowded.History.Count);
+        Assert.True(crowded.Pager!.HasNext);
+        Assert.DoesNotContain(crowded.History, r => r.Id == proof.Id);
+        Assert.True(Assert.Single(crowded.AwaitedRuns).CanConfirmArrival);
+        Assert.Equal(proof.Id, crowded.AwaitedRuns[0].Id);
         Assert.True(Asked(crowded));
         Assert.Empty(crowdedPage.DeadEnds);
 
@@ -786,6 +793,7 @@ public sealed class SettlementForwardingTests(TestDatabase database) : IClassFix
         Assert.True((await setup.Decisions.ReplaceDestinationAsync(Store, User, read.Id)).Written);
         var (replaced, _) = await PageAsync(setup);
         Assert.False(Asked(replaced));
+        Assert.Empty(replaced.AwaitedRuns);
         Assert.DoesNotContain(replaced.History, r => r.Id == proof.Id);
         await database.ExecuteAsync($"DELETE FROM \"{S}\".\"SettlementRuns\" WHERE \"Reason\" = '{made}'");
         (replaced, _) = await PageAsync(setup);
@@ -1069,8 +1077,210 @@ public sealed class SettlementForwardingTests(TestDatabase database) : IClassFix
         Assert.Empty(await RunsAsync());
         Assert.Empty(await DestinationsAsync());
         Assert.Empty(Withdrawals(dear));
-        Assert.Contains("The fee of 1 on TRX is more than", (await PoolAsync(dear)).PlanNote);
+        // The sentence names the network, both amounts with their asset, and where the share is set.
+        Assert.Equal("The network fee of 1 USDT on tron, the network with the lowest fee of the 2 both accounts have, " +
+                     "is more than 1% of the 4 USDT that would be sent. " +
+                     "The share is the \"Largest fee share\" in Settings.", (await PoolAsync(dear)).PlanNote);
         await AssertInvariantsAsync();
+    }
+
+    // ---- Only the network with the lowest fee ---------------------------------------------------
+
+    private static readonly string[] FiveNetworks = ["tron", "bsc", "ethereum", "polygon", "arbitrum"];
+
+    /// <summary>Every exchange as the receiving account, beside a main account at another exchange and at its own.</summary>
+    public static TheoryData<string, string, int> EveryPairOfExchanges()
+    {
+        var ids = ExchangeRegistry.All.Select(e => e.Id).ToArray();
+        var pairs = new TheoryData<string, string, int>();
+        for (var i = 0; i < ids.Length; i++)
+        {
+            pairs.Add(ids[i], ids[(i + 1) % ids.Length], i % FiveNetworks.Length);
+            pairs.Add(ids[i], ids[i], (i + 2) % FiveNetworks.Length);
+        }
+        return pairs;
+    }
+
+    [Theory]
+    [MemberData(nameof(EveryPairOfExchanges))]
+    public async Task On_every_exchange_a_transfer_goes_over_the_network_with_the_lowest_fee_and_no_other(string exchange, string mainExchange, int cheapest)
+    {
+        Assert.All(FiveNetworks, id => Assert.True(NetworkCatalog.IsKnown(id), id));
+        var lowest = FiveNetworks[cheapest];
+        var setup = await SetupAsync(s => s.ForwardAddressConfirmation = AddressConfirmation.Automatic, exchange, mainExchange: mainExchange,
+            source: fake =>
+            {
+                fake.ClearNetworks();
+                for (var i = 0; i < FiveNetworks.Length; i++)
+                    fake.Offer("USDT", FiveNetworks[i], withdrawFee: i == cheapest ? 0.25m : 1m + i, withdrawMin: 1m, withdrawPrecision: 2);
+            },
+            main: fake =>
+            {
+                fake.ClearNetworks();
+                foreach (var id in FiveNetworks)
+                    fake.Offer("USDT", id, minDeposit: 0.01m);
+            });
+        await PaidAsync(setup, "dep-1", 100m);
+
+        await PassAsync(setup);
+
+        var run = Assert.Single(await RunsAsync());
+        var step = Assert.Single(await StepsAsync(run.Id));
+        Assert.Equal((SettlementStepKind.Withdraw, lowest, 99.75m, 0.25m), (step.Kind, step.NetworkId, step.Amount, step.PlannedFee));
+        Assert.Equal(99.75m, Assert.Single(Withdrawals(setup)).Amount);
+        // No other network's address was asked of the main account.
+        Assert.All(setup.Main.Exchange.AddressRequests, r => Assert.Equal(lowest.ToUpperInvariant(), r.Chain));
+        foreach (var id in FiveNetworks.Where(id => id != lowest))
+            Assert.Empty(await DestinationsAsync(id));
+        Assert.Single(await DestinationsAsync(lowest));
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public void Whichever_network_has_the_lowest_fee_is_the_only_route_of_an_account_without_a_list()
+    {
+        static AssetNetwork Net(string id, decimal? fee) => new()
+        {
+            Asset = "USDT", Chain = id.ToUpperInvariant(), NetworkId = id, WithdrawFee = fee, WithdrawMin = 1m, WithdrawPrecision = 2,
+            WithdrawEnabled = true, DepositEnabled = true
+        };
+        var all = NetworkCatalog.All.Select(n => n.Id).ToArray();
+        Assert.True(all.Length > 10);
+        var main = all.Select(id => Net(id, null)).ToArray();
+        var none = new AccountData { ForwardNetworks = null };
+
+        // Each network the catalogue knows is the cheapest in its turn, on the same exchange and across two.
+        foreach (var same in new[] { false, true })
+            for (var i = 0; i < all.Length; i++)
+            {
+                var source = all.Select((id, n) => Net(id, n == i ? 0.01m : 1m + n)).ToArray();
+                var route = Assert.Single(SettlementForwarding.AllowedRoutes(none, SweepPlanner.Routes("USDT", source, main, same)));
+                Assert.Equal((all[i], 0.01m), (route.Source.NetworkId, route.Fee));
+            }
+
+        // A network whose fee is not known, that does not allow withdrawals, or that the main account does not
+        // take is never the one, however low its fee would be.
+        var shared = SweepPlanner.Routes("USDT",
+            [Net("tron", 1m), Net("bsc", null), Net("ethereum", 3m), Net("polygon", 0.1m) with { WithdrawEnabled = false }, Net("arbitrum", 0.2m)],
+            [Net("tron", null), Net("bsc", null), Net("ethereum", null), Net("polygon", null)], false);
+        Assert.Equal("tron", Assert.Single(SettlementForwarding.AllowedRoutes(none, shared)).Source.NetworkId);
+
+        // Networks with the same lowest fee are all routes; an empty list is no list.
+        var tie = SweepPlanner.Routes("USDT", [Net("tron", 1m), Net("bsc", 1m), Net("ethereum", 3m)], main, false);
+        Assert.Equal(["bsc", "tron"], SettlementForwarding.AllowedRoutes(new AccountData { ForwardNetworks = "[]" }, tie).Select(r => r.Source.NetworkId));
+
+        // A list on the account is used as it is, in its order, whatever the fees are.
+        var listed = SettlementForwarding.AllowedRoutes(new AccountData { ForwardNetworks = "[\"ethereum\",\"tron\"]" }, tie);
+        Assert.Equal(["ethereum", "tron"], listed.Select(r => r.Source.NetworkId));
+    }
+
+    [Fact]
+    public async Task A_transfer_the_network_with_the_lowest_fee_does_not_take_waits_and_never_goes_over_a_dearer_one()
+    {
+        // The cheapest network sends at least 50; the dearer one would take the 20 the pool holds.
+        var setup = await UnconfirmedAsync(source: fake => fake.ClearNetworks()
+            .Offer("USDT", "bsc", "BSC", withdrawFee: 0.1m, withdrawMin: 50m, withdrawPrecision: 2)
+            .Offer("USDT", "tron", "TRX", withdrawFee: 1m, withdrawMin: 5m, withdrawPrecision: 2),
+            main: fake => fake.Offer("USDT", "bsc", "BSC"));
+        await PaidAsync(setup, "dep-1", 20m);
+
+        await PassAsync(setup);
+
+        Assert.Empty(await RunsAsync());
+        Assert.Empty(Withdrawals(setup));
+        Assert.Empty(await DestinationsAsync());
+        var exchange = ExchangeRegistry.Find(setup.Account.View.Exchange)!.DisplayName;
+        Assert.Equal($"{exchange} sends at least 50 USDT on bsc, the network with the lowest fee of the 2 both accounts have; " +
+                     "after the network fee, the pool could send 19.9 USDT. " + SettlementForwarding.OnlyLowestFeeText,
+            (await PoolAsync(setup)).PlanNote);
+
+        // More arrives: the same network takes it.
+        await PaidAsync(setup, "dep-2", 40m);
+        await PassAsync(setup);
+        var step = Assert.Single(await StepsAsync(Assert.Single(await RunsAsync()).Id));
+        Assert.Equal(("bsc", 59.9m, 0.1m), (step.NetworkId, step.Amount, step.PlannedFee));
+
+        // With the dearer network chosen on the account, a transfer goes over it.
+        var listed = await UnconfirmedAsync(source: fake => fake.ClearNetworks()
+            .Offer("USDT", "bsc", "BSC", withdrawFee: 0.1m, withdrawMin: 50m, withdrawPrecision: 2)
+            .Offer("USDT", "tron", "TRX", withdrawFee: 1m, withdrawMin: 5m, withdrawPrecision: 2),
+            main: fake => fake.Offer("USDT", "bsc", "BSC"));
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"Accounts\" SET \"ForwardNetworks\" = '[\"tron\"]' WHERE \"Id\" = '{listed.Account.Id}'");
+        await PaidAsync(listed, "dep-3", 20m);
+        await PassAsync(listed);
+        step = Assert.Single(await StepsAsync(Assert.Single(await RunsAsync()).Id));
+        Assert.Equal(("tron", 19m, 1m), (step.NetworkId, step.Amount, step.PlannedFee));
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public async Task A_pool_no_network_takes_says_why_once_and_not_once_a_network()
+    {
+        // What is left of a pool after a transfer: less than any network's fee.
+        var setup = await UnconfirmedAsync(source: fake => fake.ClearNetworks()
+            .Offer("USDT", "tron", "TRX", withdrawFee: 0.7m, withdrawMin: 1m, withdrawPrecision: 2)
+            .Offer("USDT", "bsc", "BSC", withdrawFee: 0.01m, withdrawMin: 1m, withdrawPrecision: 2)
+            .Offer("USDT", "ethereum", "ETH", withdrawFee: 2m, withdrawMin: 1m, withdrawPrecision: 2),
+            main: fake => fake.Offer("USDT", "bsc", "BSC").Offer("USDT", "ethereum", "ETH"));
+        await PaidAsync(setup, "dep-1", 0.01m);
+
+        await PassAsync(setup);
+
+        Assert.Empty(await RunsAsync());
+        Assert.Empty(await DestinationsAsync());
+        Assert.Equal("Too little to send: the pool holds 0.01 USDT, and the network fee is 0.01 USDT on bsc, " +
+                     "the network with the lowest fee of the 3 both accounts have.",
+            (await PoolAsync(setup)).PlanNote);
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public void Each_reason_no_network_takes_an_amount_is_one_sentence_about_the_network_that_comes_closest()
+    {
+        static AssetNetwork Net(string id, decimal fee, decimal? min = null, decimal? minDeposit = null) => new()
+        {
+            Asset = "USDT", Chain = id.ToUpperInvariant(), NetworkId = id, WithdrawFee = fee, WithdrawMin = min, WithdrawPrecision = 2,
+            WithdrawEnabled = true, DepositEnabled = true, MinDeposit = minDeposit
+        };
+        static SettlementForwarding.RefusedRoute Refused(SweepPolicy policy, decimal available, AssetNetwork source, AssetNetwork? destination = null)
+        {
+            var route = new SweepRoute(source, destination ?? source);
+            var decision = SweepPlanner.Plan(policy, available, [route]);
+            Assert.False(decision.ShouldSweep);
+            return new SettlementForwarding.RefusedRoute(route, decision.Refusal, policy);
+        }
+        var policy = new SweepPolicy { MaxFeePercent = 1m };
+
+        // A single network is named without a count.
+        Assert.Equal(["Too little to send: the pool holds 0.5 USDT, and the network fee is 1 USDT on tron."],
+            SettlementForwarding.RefusalNotes("Binance", "USDT", 0.5m, [Refused(policy, 0.5m, Net("tron", 1m))]));
+
+        // The exchange's own minimum: the lowest among the networks, with what the pool could send.
+        Assert.Equal(["Binance sends at least 10 USDT on bsc, the lowest of 2 networks; after the network fee, the pool could send 4.9 USDT."],
+            SettlementForwarding.RefusalNotes("Binance", "USDT", 5m,
+                [Refused(policy, 5m, Net("tron", 0.05m, min: 20m)), Refused(policy, 5m, Net("bsc", 0.1m, min: 10m))]));
+
+        // The store's own smallest transfer.
+        var own = policy with { MinAmount = 50m };
+        Assert.Equal(["After the network fee, 4.99 USDT could be sent, less than the \"Smallest transfer\" set in Settings (50 USDT)."],
+            SettlementForwarding.RefusalNotes("Binance", "USDT", 5m, [Refused(own, 5m, Net("tron", 1m)), Refused(own, 5m, Net("bsc", 0.01m))]));
+
+        // What the main account credits.
+        Assert.Equal(["The main account is credited with at least 10 USDT on tron; less would arrive."],
+            SettlementForwarding.RefusalNotes("Binance", "USDT", 5m, [Refused(policy, 5m, Net("tron", 0.01m), Net("tron", 0m, minDeposit: 10m))]));
+
+        // Networks that fail for different reasons get a sentence each; a network whose fee is the whole
+        // pool is not named beside one that came closer.
+        Assert.Equal(
+            [
+                "The network fee of 1 USDT on tron is more than 1% of the 4 USDT that would be sent. The share is the \"Largest fee share\" in Settings.",
+                "Binance sends at least 10 USDT on bsc; after the network fee, the pool could send 4.99 USDT."
+            ],
+            SettlementForwarding.RefusalNotes("Binance", "USDT", 5m,
+            [
+                Refused(policy, 5m, Net("tron", 1m)), Refused(policy, 5m, Net("ethereum", 6m)), Refused(policy, 5m, Net("bsc", 0.01m, min: 10m))
+            ]));
+        Assert.Empty(SettlementForwarding.RefusalNotes("Binance", "USDT", 5m, []));
     }
 
     [Fact]
@@ -1081,7 +1291,8 @@ public sealed class SettlementForwardingTests(TestDatabase database) : IClassFix
         await PassAsync(setup);
         Assert.Empty(await RunsAsync());
         var read = Assert.Single(await DestinationsAsync());
-        Assert.Single(await DestinationsAsync("ethereum"));
+        // Only the network with the lowest fee is a route, so no other network's address is read.
+        Assert.Empty(await DestinationsAsync("ethereum"));
         Assert.Contains((await PageAsync(setup)).Model.NeedsYou, n => n.Kind == NeedsYouKind.Destination);
 
         await SaveAsync(setup, s => s.ForwardAddressConfirmation = AddressConfirmation.Automatic);

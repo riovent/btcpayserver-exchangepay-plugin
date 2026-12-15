@@ -9,12 +9,13 @@ public class GateClientTests
 {
     private static readonly DateTimeOffset Now = new(2026, 12, 12, 12, 0, 0, TimeSpan.Zero);
 
-    private static (GateClient, FakeHttp) Create(FakeHttp http, string? region = null) =>
+    private static (GateClient, FakeHttp) Create(FakeHttp http, string? region = null, IReadOnlyCollection<string>? assets = null) =>
         (new GateClient(http.Client(), new ExchangeConnectionOptions
         {
             Exchange = ExchangeKind.Gate,
             Credentials = new ExchangeCredentials("key123", "secret456"),
-            Region = region
+            Region = region,
+            Assets = assets
         }, new FixedTime(Now)), http);
 
     private const string Deposits = """
@@ -424,11 +425,13 @@ public class GateClientTests
         Assert.Equal(1m, tron.WithdrawFee);
         Assert.Equal(1.5m, tron.WithdrawMin);
         Assert.Equal("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", tron.ContractAddress);
-        // The bulk catalogue has no memo flag, precision, deposit minimum or confirmations.
+        // The bulk catalogue has no memo flag, precision, deposit minimum or confirmations. The precision
+        // is told one asset per call, and no asset was named here.
         Assert.Null(tron.MemoRequired);
         Assert.Null(tron.WithdrawPrecision);
         Assert.Null(tron.MinDeposit);
         Assert.Null(tron.Confirmations);
+        Assert.Equal(2, http.Requests.Count);
 
         Assert.Equal(5.5m, usdt["ethereum"].WithdrawFee);
         // "GRAM" and "TON" are one network; the code that can also be withdrawn on is the one offered.
@@ -614,26 +617,49 @@ public class GateClientTests
     }
 
     [Theory]
-    // Six decimals on Tron: the rest stays on the account, nothing is rounded up.
-    [InlineData("TRX", "150.123456789", "150.123456")]
-    [InlineData("TRX", "0.9999999", "0.999999")]
-    [InlineData("BSC", "150.123456789", "150.12345678")]
-    // A network the list does not name, or names without a usable figure: the amount goes out as asked for.
-    [InlineData("SOL", "150.123456789", "150.123456789")]
-    [InlineData("ODD", "150.123456789", "150.123456789")]
-    public async Task Withdraw_cuts_the_amount_to_the_decimals_of_the_network(string chain, string amount, string sent)
+    // Six decimals on Tron and eight on BSC. An amount with more is turned down before anything is asked
+    // of Gate that could move funds: cut here, less would leave the account than the caller books.
+    [InlineData("TRX", "150.123456789", 6)]
+    [InlineData("TRX", "0.9999999", 6)]
+    [InlineData("BSC", "150.123456789", 8)]
+    public async Task A_withdrawal_with_more_decimals_than_the_network_takes_is_refused_and_never_cut(string chain, string amount, int decimals)
+    {
+        var (client, http) = Create(new FakeHttp()
+            .On("/wallet/currency_chains", Chains)
+            .On("/api/v4/withdrawals", """{"id":"w1","status":"REQUEST"}"""));
+        var ex = await Assert.ThrowsAsync<ExchangeApiException>(() =>
+            client.WithdrawAsync(Sweep with { Chain = chain, Amount = decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture) }));
+
+        // The figure comes from a public call: asked per asset, without the key.
+        var lookup = Assert.Single(http.Requests);
+        Assert.Equal("/api/v4/wallet/currency_chains?currency=USDT", lookup.Uri.PathAndQuery);
+        Assert.False(lookup.Headers.ContainsKey("KEY"));
+        // The withdrawal never left: a refusal, not an open outcome, and it says why.
+        Assert.False(ex.OutcomeUnknown);
+        Assert.Contains("Nothing was sent", ex.Message);
+        Assert.Contains($"at most {decimals} decimals", ex.Message);
+        Assert.Contains(amount, ex.Message);
+    }
+
+    [Theory]
+    // As many decimals as the network takes, or fewer.
+    [InlineData("TRX", "150.123456")]
+    [InlineData("TRX", "150.5")]
+    [InlineData("BSC", "150.12345678")]
+    // A network the list does not name, or names without a usable figure: nothing is known that speaks
+    // against the amount, and Gate has the last word on it.
+    [InlineData("SOL", "150.123456789")]
+    [InlineData("ODD", "150.123456789")]
+    public async Task A_withdrawal_goes_out_with_exactly_the_amount_that_was_asked_for(string chain, string amount)
     {
         var (client, http) = Create(new FakeHttp()
             .On("/wallet/currency_chains", Chains)
             .On("/api/v4/withdrawals", """{"id":"w1","status":"REQUEST"}"""));
         await client.WithdrawAsync(Sweep with { Chain = chain, Amount = decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture) });
 
-        // The figure comes from a public call: asked per asset, without the key.
-        var lookup = http.Requests[0];
-        Assert.Equal("/api/v4/wallet/currency_chains?currency=USDT", lookup.Uri.PathAndQuery);
-        Assert.False(lookup.Headers.ContainsKey("KEY"));
+        Assert.Equal(2, http.Requests.Count);
         using var body = JsonDocument.Parse(http.Requests[1].Body);
-        Assert.Equal(sent, body.RootElement.GetProperty("amount").GetString());
+        Assert.Equal(amount, body.RootElement.GetProperty("amount").GetString());
     }
 
     [Fact]
@@ -645,6 +671,84 @@ public class GateClientTests
         await client.WithdrawAsync(Sweep with { Amount = 1.123456789m });
         using var body = JsonDocument.Parse(http.Requests[1].Body);
         Assert.Equal("1.123456789", body.RootElement.GetProperty("amount").GetString());
+    }
+
+    [Fact]
+    public async Task The_catalogue_carries_the_withdrawal_decimals_of_the_assets_the_caller_names()
+    {
+        var (client, http) = Create(new FakeHttp()
+            .On("/spot/currencies", Currencies)
+            .On("/wallet/withdraw_status", WithdrawStatus)
+            .On("/wallet/currency_chains?currency=USDT", Chains), assets: ["usdt", "USDT", "DOGE"]);
+        var networks = await client.GetAssetNetworksAsync();
+
+        // One more call, public and without the key, for the one named asset Gate lists. DOGE is not in
+        // the list, so nothing is asked about it.
+        Assert.Equal(3, http.Requests.Count);
+        var lookup = http.Requests[2];
+        Assert.Equal("/api/v4/wallet/currency_chains?currency=USDT", lookup.Uri.PathAndQuery);
+        Assert.False(lookup.Headers.ContainsKey("KEY"));
+
+        var usdt = networks.Where(n => n.Asset == "USDT").ToDictionary(n => n.NetworkId);
+        Assert.Equal(6, usdt["tron"].WithdrawPrecision);
+        Assert.Equal(6, usdt["ethereum"].WithdrawPrecision);
+        // A network the per-asset list does not name stays without a figure, and nothing else changes.
+        Assert.Null(usdt["ton"].WithdrawPrecision);
+        Assert.Null(usdt["arbitrum"].WithdrawPrecision);
+        Assert.Equal(1m, usdt["tron"].WithdrawFee);
+        Assert.Equal(1.5m, usdt["tron"].WithdrawMin);
+        // Naming assets does not narrow the catalogue: the others are listed as before, without the figure.
+        var btc = Assert.Single(networks, n => n.Asset == "BTC");
+        Assert.Null(btc.WithdrawPrecision);
+        Assert.Contains(networks, n => n.Asset == "OLDCOIN");
+    }
+
+    [Fact]
+    public void The_withdrawal_decimals_are_read_by_network_code_and_only_when_they_are_a_number()
+    {
+        using var doc = JsonDocument.Parse(Chains);
+        var decimals = GateClient.ParseWithdrawDecimals(doc.RootElement);
+        Assert.Equal(["BSC", "ETH", "TRX"], decimals.Keys.Order());
+        Assert.Equal(6, decimals["TRX"]);
+        Assert.Equal(6, decimals["trx"]);
+        // Sent as a number here and as text above.
+        Assert.Equal(8, decimals["BSC"]);
+        Assert.False(decimals.ContainsKey("ODD"));
+    }
+
+    [Fact]
+    public async Task The_catalogue_is_read_without_the_decimals_of_an_asset_gate_will_not_tell_them_for()
+    {
+        var (client, _) = Create(new FakeHttp()
+            .On("/spot/currencies", Currencies)
+            .On("/wallet/withdraw_status", WithdrawStatus)
+            .On("/wallet/currency_chains", """{"label":"INVALID_CURRENCY","message":"Invalid currency"}""", HttpStatusCode.BadRequest), assets: ["USDT"]);
+        var networks = await client.GetAssetNetworksAsync();
+        var tron = Assert.Single(networks, n => n.Asset == "USDT" && n.NetworkId == "tron");
+        Assert.Null(tron.WithdrawPrecision);
+        Assert.Equal(1m, tron.WithdrawFee);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError, """{"label":"SERVER_ERROR","message":"Internal server error"}""")]
+    [InlineData(HttpStatusCode.TooManyRequests, """{"label":"TOO_MANY_REQUESTS","message":"Request Rate limit Exceeded"}""")]
+    public async Task A_catalogue_whose_decimals_could_not_be_read_for_a_passing_reason_is_not_handed_out(HttpStatusCode status, string answer)
+    {
+        // A catalogue that has lost the figure would replace one that still has it, and an amount would
+        // then be planned with decimals the network does not take.
+        var (client, _) = Create(new FakeHttp()
+            .On("/spot/currencies", Currencies)
+            .On("/wallet/withdraw_status", WithdrawStatus)
+            .On("/wallet/currency_chains", answer, status), assets: ["USDT"]);
+        await Assert.ThrowsAsync<ExchangeApiException>(() => client.GetAssetNetworksAsync());
+    }
+
+    [Fact]
+    public void Gate_is_marked_as_telling_the_withdrawal_decimals_one_asset_per_call()
+    {
+        Assert.True(GateExchange.Descriptor.WithdrawPrecisionByAsset);
+        // No other exchange is: their catalogues carry the figure, or the exchange does not tell it at all.
+        Assert.Equal(["gate"], ExchangeRegistry.All.Where(d => d.WithdrawPrecisionByAsset).Select(d => d.Id));
     }
 
     [Fact]

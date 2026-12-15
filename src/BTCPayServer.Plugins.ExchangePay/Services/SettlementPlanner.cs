@@ -100,7 +100,10 @@ public sealed class SettlementPlanner(
     public const string NoPriceText = "No price for {0}/{1} on this exchange.";
     public const string PriceFarText = "The price on this exchange is far from the other exchanges.";
     public const string DailyLimitText = "The largest sum of sales a day is reached.";
-    public const string BelowMinimumText = "The pool holds less than the smallest sale ({0}).";
+    /// <summary>The exchange's own minimum for the market: its name, then the minimum.</summary>
+    public const string BelowMinimumText = "The pool holds less than the smallest sale {0} takes on this market ({1}). It is sold once more has come in.";
+    /// <summary>The store's own "Smallest sale".</summary>
+    public const string BelowOwnMinimumText = "The pool holds less than the \"Smallest sale\" set in Settings ({0}). It is sold once more has come in.";
     public const string ReadFailedText = "The account's deposits could not be read: {0}";
     public const string MarketFailedText = "The market could not be read: {0}";
 
@@ -313,10 +316,16 @@ public sealed class SettlementPlanner(
                                 free > 0m && free >= (market.MinAmount ?? 0m) && free * bid >= smallest;
                     if (byDay)
                         return new Inserted(null, DailyLimitText, PlanWait.Passes);
-                    var minimum = market.MinAmount is > 0m and var minAmount && minAmount * bid >= smallest
-                        ? $"{Plain(minAmount)} {pool.Asset}"
-                        : $"{Plain(smallest)} {target}";
-                    return new Inserted(null, string.Format(BelowMinimumText, minimum), PlanWait.NeedsMore);
+                    // The note says whose minimum it is: the store's can be lowered in Settings, the exchange's can't.
+                    var exchangeName = PayoutPlanner.ExchangeName(held.Exchange);
+                    string note;
+                    if (market.MinAmount is > 0m and var minAmount && minAmount * bid >= smallest)
+                        note = string.Format(System.Globalization.CultureInfo.InvariantCulture, BelowMinimumText, exchangeName, $"{Plain(minAmount)} {pool.Asset}");
+                    else if (settings.MinSaleValue > (market.MinValue ?? 0m))
+                        note = string.Format(System.Globalization.CultureInfo.InvariantCulture, BelowOwnMinimumText, $"{Plain(smallest)} {target}");
+                    else
+                        note = string.Format(System.Globalization.CultureInfo.InvariantCulture, BelowMinimumText, exchangeName, $"{Plain(smallest)} {target}");
+                    return new Inserted(null, note, PlanWait.NeedsMore);
                 }
 
                 if (await db.Database.ExecuteSqlRawAsync(SettlementSql.Reserve, [pool.Id, amount], cancellationToken) != 1)

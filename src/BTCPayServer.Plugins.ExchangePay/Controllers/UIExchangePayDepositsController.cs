@@ -28,31 +28,97 @@ public sealed class UIExchangePayDepositsController(
 {
     public const int MaxInvoiceIdLength = 100;
 
+    /// <summary>The longest text the list is searched for. No id of an invoice or of a deposit is longer.</summary>
+    public const int MaxSearchLength = 200;
+
+    /// <summary>
+    /// One page of one list of deposits, narrowed to what the address asks for. Nothing in the address can
+    /// make the page fail: a value the page does not know is left out, and the page says so where a person
+    /// typed it.
+    /// </summary>
+    /// <param name="account">The id of one of the store's accounts: only deposits on its exchange account.</param>
+    /// <param name="state">One of <see cref="DepositState"/>, as the exchange reported the deposit last.</param>
+    /// <param name="from">The first day of "First read" (<see cref="DepositsViewModel.DayFormat"/>).</param>
+    /// <param name="to">The last day of "First read", the whole day.</param>
+    /// <param name="searchText">The exact id of an invoice, or the exchange's exact id of a deposit.</param>
+    /// <param name="timezone">The time zone the page shows its times in, which the two days are meant in. The browser fills it in.</param>
     [HttpGet("deposits")]
-    public async Task<IActionResult> Deposits(string? show = null, int skip = 0)
+    public async Task<IActionResult> Deposits(string? show = null, int skip = 0, int count = DepositsViewModel.CountDefault,
+        string? account = null, string? asset = null, string? state = null, string? from = null, string? to = null,
+        string? searchText = null, string? timezone = null)
     {
         var list = DepositLists.Normalize(show);
         var cancellationToken = HttpContext.RequestAborted;
         var all = await accounts.ListAsync(StoreId, cancellationToken);
         var byKey = ByKey(all);
-        var page = Filter(list) with { Skip = Math.Max(0, skip), Take = DepositsViewModel.PageSize };
-        var rows = await deposits.ListAsync(StoreId, page, cancellationToken);
+        var lookAssets = await LookAssetsAsync(cancellationToken);
+        var narrowing = Narrow(byKey, account, asset, state, from, to, searchText, timezone);
+        count = ListPaging.SizeOf(count);
+        skip = Math.Max(0, skip);
+
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var each in DepositLists.All)
+            counts[each] = await deposits.CountAsync(StoreId, Filter(each), cancellationToken);
+
+        var wanted = narrowing.Apply(Filter(list));
+        int? total = !narrowing.Any ? counts[list]
+            : CountsNarrowed(list, narrowing) ? await deposits.CountAsync(StoreId, wanted, cancellationToken)
+            : null;
+        if (total is { } known)
+            skip = ListPaging.Start(skip, count, known);
+        // One deposit more than the page holds says that another page follows, where nothing was counted.
+        var rows = await deposits.ListAsync(StoreId, wanted with { Skip = skip, Take = count + 1 }, cancellationToken);
+        var more = rows.Count > count;
+        if (more)
+            rows = rows.Take(count).ToList();
+        else if (total is null && (rows.Count > 0 || skip == 0))
+            total = skip + rows.Count;
+
         // Only the two lists of deposits that wait for something say what the server still does about each.
         var outlooks = DepositLists.Waiting(list) ? await deposits.OutlookAsync(rows, cancellationToken) : null;
-        return Page("Deposits", new DepositsViewModel
+        // A deposit is in one of three lists, and an id is searched for in the one that is shown. When
+        // nothing is found there, the page says in which of the lists a deposit with this id is.
+        var foundIn = new List<string>();
+        if (narrowing.Search is { } search && rows.Count == 0 && skip == 0)
+        {
+            var named = await deposits.ListAsync(StoreId, new DepositFilter { Search = search }, cancellationToken);
+            foundIn.AddRange(new[] { DepositLists.Open, DepositLists.Aside, DepositLists.Credited }.Where(l => named.Any(d => DepositLists.Of(d) == l)));
+        }
+        if (narrowing.TimeZone is { } zone)
+            ViewData.SetPageTimeZone(zone);
+
+        var shownAssets = lookAssets.Concat(rows.Select(d => d.Asset)).Append(narrowing.Asset).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var model = new DepositsViewModel
         {
             StoreId = StoreId,
             Show = list,
             Deposits = rows.Select(d => DepositRowViewModel.From(d, byKey, outlooks?[d.Id])).ToList(),
-            OpenCount = await deposits.CountAsync(StoreId, Filter(DepositLists.Open), cancellationToken),
-            AsideCount = await deposits.CountAsync(StoreId, Filter(DepositLists.Aside), cancellationToken),
-            CreditedCount = await deposits.CountAsync(StoreId, Filter(DepositLists.Credited), cancellationToken),
-            UnwrittenCount = await deposits.CountAsync(StoreId, Filter(DepositLists.Unwritten), cancellationToken),
-            UnfinishedCount = await deposits.CountAsync(StoreId, Filter(DepositLists.Unfinished), cancellationToken),
-            Skip = page.Skip,
+            OpenCount = counts[DepositLists.Open],
+            AsideCount = counts[DepositLists.Aside],
+            CreditedCount = counts[DepositLists.Credited],
+            UnwrittenCount = counts[DepositLists.Unwritten],
+            UnfinishedCount = counts[DepositLists.Unfinished],
+            Skip = skip,
+            Count = count,
+            Total = total,
+            SearchText = narrowing.Search,
+            Account = narrowing.Account,
+            Asset = narrowing.Asset,
+            State = narrowing.State,
+            From = narrowing.From,
+            To = narrowing.To,
+            TimeZone = narrowing.TimeZone,
+            FilterAccounts = byKey.Values.OrderBy(a => a.Priority).Select(a => new DepositFilterAccountViewModel(a.Id, a.Label, a.ExchangeName)).ToList(),
+            FilterAssets = assets.All.Where(a => shownAssets.Contains(a.Code)).Select(a => a.Code).ToList(),
+            FilterProblems = narrowing.Problems,
+            FoundIn = foundIn,
             LookAccounts = Readable(all).Select(a => new LookAccountViewModel(a.Id, a.Label, a.ExchangeName)).ToList(),
-            LookAssets = (await LookAssetsAsync(cancellationToken)).ToList()
-        });
+            LookAssets = lookAssets.ToList()
+        };
+        // The pager makes its links from the address of the request. What the page made of the address
+        // goes over it, so that a link never carries on a value the page left out.
+        model.PaginationQuery = model.RouteOf(list).ToDictionary(pair => pair.Key, pair => (object)pair.Value);
+        return Page("Deposits", model);
     }
 
     /// <summary>
@@ -352,6 +418,101 @@ public sealed class UIExchangePayDepositsController(
         DepositLists.Unfinished => new DepositFilter { Need = DepositNeed.Read },
         _ => new DepositFilter { Owned = false, SetAside = false }
     };
+
+    /// <summary>
+    /// True when a narrowed list is counted. The deposits that wait for something are few and have an index
+    /// of their own, so counting among them is cheap. The two lists that only grow are counted narrowed
+    /// only for a search, which is two looks into an index: any other count there could have to go through
+    /// every deposit, and the page moves through the list without knowing its length instead.
+    /// </summary>
+    private static bool CountsNarrowed(string list, Narrowing narrowing) =>
+        list is not (DepositLists.Credited or DepositLists.Aside) || narrowing.Search is not null;
+
+    /// <summary>What a list is narrowed to, as the page read it from the address.</summary>
+    /// <param name="Account">The id of the account that stands for its exchange account on the page.</param>
+    /// <param name="From">The first day as it was written, kept for the form.</param>
+    /// <param name="TimeZone">The zone the days were read in. Null when no day narrows the list.</param>
+    /// <param name="Problems">What was asked for and left out, said for the person who typed it.</param>
+    private sealed record Narrowing(string? Account, string? AccountKey, string? Asset, DepositState? State,
+        string? From, string? To, string? TimeZone, DateTimeOffset? Since, DateTimeOffset? Until, string? Search, List<string> Problems)
+    {
+        public bool Any => AccountKey is not null || Asset is not null || State is not null || Since is not null || Until is not null || Search is not null;
+
+        public DepositFilter Apply(DepositFilter list) =>
+            list with { AccountKey = AccountKey, Asset = Asset, State = State, From = Since, To = Until, Search = Search };
+    }
+
+    private Narrowing Narrow(Dictionary<string, AccountView> byKey, string? account, string? asset, string? state,
+        string? from, string? to, string? searchText, string? timezone)
+    {
+        var problems = new List<string>();
+        // An account the store does not have, an asset or a state that does not exist: such a value comes
+        // from an old link or a changed address, never from the form, and the list is shown without it.
+        var chosen = string.IsNullOrWhiteSpace(account) ? null : byKey.Values.FirstOrDefault(a => a.Id == account.Trim());
+        var code = string.IsNullOrWhiteSpace(asset)
+            ? null
+            : assets.All.FirstOrDefault(a => string.Equals(a.Code, asset.Trim(), StringComparison.OrdinalIgnoreCase))?.Code;
+        DepositState? reported = Enum.GetValues<DepositState>().Cast<DepositState?>()
+            .FirstOrDefault(s => string.Equals(DepositsViewModel.StateValue(s!.Value), state?.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        var zone = TimeZoneInfo.Utc;
+        if (timezone?.Trim() is { Length: > 0 and <= 64 } zoneId && TimeZones.TryGet(zoneId) is { } known)
+            zone = known;
+        var first = Day(from, problems);
+        var last = Day(to, problems);
+        DateTimeOffset? since = null, until = null;
+        try
+        {
+            since = first is { } firstDay ? StartOfDay(firstDay, zone) : null;
+            // The last day counts whole. PostgreSQL keeps times to the microsecond.
+            until = last is { } lastDay ? StartOfDay(lastDay.AddDays(1), zone) - TimeSpan.FromMicroseconds(1) : null;
+        }
+        catch (ArgumentException)
+        {
+            // A day at the very start or end of the calendar has no day before or after it.
+            (first, last, since, until) = (null, null, null, null);
+            problems.Add(StringLocalizer["The days are outside what the calendar can hold, so the list is not narrowed by them."].Value);
+        }
+        if (first > last)
+            problems.Add(StringLocalizer["The first day is after the last day, so no deposit can match."].Value);
+
+        var text = searchText?.Trim();
+        if (text is { Length: > MaxSearchLength })
+        {
+            text = null;
+            problems.Add(StringLocalizer["The text to search for is longer than any id, so the list is not searched for it."].Value);
+        }
+
+        var days = first is not null || last is not null;
+        return new Narrowing(
+            chosen?.Id, chosen?.AccountKey, code, reported,
+            first?.ToString(DepositsViewModel.DayFormat, CultureInfo.InvariantCulture),
+            last?.ToString(DepositsViewModel.DayFormat, CultureInfo.InvariantCulture),
+            days ? zone.Id : null, since, until, string.IsNullOrEmpty(text) ? null : text, problems);
+    }
+
+    private DateOnly? Day(string? text, List<string> problems)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return null;
+        if (DateOnly.TryParseExact(text.Trim(), DepositsViewModel.DayFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var day))
+            return day;
+        problems.Add(StringLocalizer["\"{0}\" is not a day, so the list is not narrowed by it. A day is written like 2026-01-31.", Shortened(text.Trim())].Value);
+        return null;
+    }
+
+    private static string Shortened(string text) => text.Length <= 40 ? text : text[..40] + "...";
+
+    /// <summary>
+    /// The moment a day starts in a time zone. Where the clocks are put forward over midnight the day
+    /// starts at that moment, and where they are put back over midnight it starts at the first midnight.
+    /// </summary>
+    internal static DateTimeOffset StartOfDay(DateOnly day, TimeZoneInfo zone)
+    {
+        var midnight = day.ToDateTime(TimeOnly.MinValue);
+        var offset = zone.IsAmbiguousTime(midnight) ? zone.GetAmbiguousTimeOffsets(midnight).Max() : zone.GetUtcOffset(midnight);
+        return new DateTimeOffset(midnight, offset);
+    }
 
     /// <summary>The store's accounts by exchange account. Where two rows share one, the one used first wins.</summary>
     private static Dictionary<string, AccountView> ByKey(IReadOnlyList<AccountView> all)

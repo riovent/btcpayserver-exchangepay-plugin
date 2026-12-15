@@ -126,13 +126,55 @@ public sealed class PayoutWithdrawalRowViewModel
 public sealed class PayoutWithdrawalsViewModel
 {
     public required string StoreId { get; init; }
+    /// <summary>The withdrawals that wait for a person, the oldest first, up to as many as a page lists.</summary>
     public List<PayoutWithdrawalRowViewModel> NeedsYou { get; init; } = [];
+    /// <summary>How many more wait for a person than <see cref="NeedsYou"/> lists.</summary>
+    public int NeedsYouMore { get; init; }
+    /// <summary>The withdrawals that have not ended, the oldest first, up to as many as a page lists.</summary>
     public List<PayoutWithdrawalRowViewModel> Open { get; init; } = [];
+    /// <summary>How many more have not ended than <see cref="Open"/> lists.</summary>
+    public int OpenMore { get; init; }
+    /// <summary>The page of the ended withdrawals that was asked for, the newest first.</summary>
     public List<PayoutWithdrawalRowViewModel> Ended { get; init; } = [];
     /// <summary>Something is on its way that ends without a person: the page loads itself again.</summary>
     public bool Refreshes { get; init; }
+    /// <summary>The store has a payout withdrawal at all, whatever the page and the filters show of them.</summary>
+    public bool Any { get; init; }
+    /// <summary>The list is a part of another page: it shows the first rows and links to the page of its own.</summary>
+    public bool Short { get; init; }
+    /// <summary>The withdrawals that have not ended are the list that is shown a page at a time.</summary>
+    public bool ShowsOpen { get; init; }
+    /// <summary>What the ended withdrawals were narrowed to.</summary>
+    public PayoutFilterViewModel Filter { get; init; } = new();
+    /// <summary>Where in its list the page is; null for a store without a withdrawal.</summary>
+    public ListPagerViewModel? Pager { get; init; }
+}
 
-    public bool Any => NeedsYou.Count + Open.Count + Ended.Count > 0;
+/// <summary>
+/// What the address of the list of payout withdrawals asked for: the filters of the ended ones, the page,
+/// and whether the ones that have not ended are the list to page through. Nothing in it is believed; what
+/// cannot be read narrows nothing.
+/// </summary>
+public sealed record PayoutListQuery(string? State = null, string? Asset = null, string? Payout = null,
+    string? From = null, string? To = null, string? TimeZone = null, string? Show = null, int Skip = 0, int Count = 0);
+
+/// <summary>What the ended payout withdrawals of the list are narrowed to.</summary>
+public sealed class PayoutFilterViewModel
+{
+    /// <summary>The assets the store ever paid out, for the reader to choose from.</summary>
+    public IReadOnlyList<string> Assets { get; init; } = [];
+    /// <summary>The state the withdrawals ended in; null for every one.</summary>
+    public PayoutWithdrawalState? State { get; init; }
+    public string? Asset { get; init; }
+    /// <summary>The id of the one payout whose withdrawals are shown, in whatever state they are.</summary>
+    public string? Payout { get; init; }
+    /// <summary>The days the withdrawals ended on.</summary>
+    public DayRangeViewModel Days { get; init; } = DayRangeViewModel.Read(null, null, null);
+
+    /// <summary>Something narrows the list.</summary>
+    public bool Active => State is not null || Asset is not null || Payout is not null || Days.Narrows;
+    /// <summary>The form is shown with what was typed, also when none of it could be used.</summary>
+    public bool Asked => Active || Days.Asked;
 }
 
 /// <summary>The page of one payout withdrawal: the detail of a run's page, and the decisions that are open.</summary>

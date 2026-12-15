@@ -601,6 +601,19 @@ public sealed class ReservationService(
             .ToListAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// How many invoices of a store hold a claim right now. An invoice that holds more than one counts
+    /// once. The database counts: a busy store has many of them, and a page needs only the number.
+    /// </summary>
+    public async Task<int> CountWaitingInvoicesAsync(string storeId, CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        return await db.Reservations.AsNoTracking()
+            .Where(r => r.StoreId == storeId && r.Active)
+            .Select(r => r.InvoiceId).Distinct()
+            .CountAsync(cancellationToken);
+    }
+
     public async Task<IReadOnlyList<ReservationData>> ListForInvoiceAsync(string invoiceId, CancellationToken cancellationToken = default)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);

@@ -31,7 +31,7 @@ public sealed class MigrationTests(TestDatabase database) : IClassFixture<TestDa
     {
         await using var db = database.CreateContext();
         Assert.Equal(["20261213000000_Init", "20261214000000_SettlementAndPayouts", "20261214120000_SettlementLedgerSweep",
-                "20261215000000_StepPriceBeforeSend"],
+                "20261215000000_StepPriceBeforeSend", "20261216100000_ListPages"],
             await db.Database.GetAppliedMigrationsAsync());
     }
 

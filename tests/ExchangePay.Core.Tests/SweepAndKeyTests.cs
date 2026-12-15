@@ -55,6 +55,21 @@ public class SweepAndKeyTests
     }
 
     [Fact]
+    public void A_skip_names_the_limit_that_refused()
+    {
+        var policy = new SweepPolicy { MinAmount = 50m, MaxFeePercent = 1m };
+        var tron = SweepPlanner.Routes("USDT", [Net("tron", 1m, min: 60m)], [Net("tron", null, minDeposit: 200m)], false);
+        Assert.Equal(SweepRefusal.NothingLeft, SweepPlanner.Plan(policy, 1m, tron).Refusal);
+        Assert.Equal(SweepRefusal.BelowMinimum, SweepPlanner.Plan(policy, 40m, tron).Refusal);
+        Assert.Equal(SweepRefusal.BelowWithdrawMinimum, SweepPlanner.Plan(policy, 56m, tron).Refusal);
+        Assert.Equal(SweepRefusal.BelowDepositMinimum, SweepPlanner.Plan(policy, 150m, tron).Refusal);
+        Assert.Equal(SweepRefusal.FeeShare, SweepPlanner.Plan(policy with { MaxFeePercent = 0.1m }, 300m, tron).Refusal);
+        Assert.Equal(SweepRefusal.None, SweepPlanner.Plan(policy, 300m, tron).Refusal);
+        Assert.Equal(SweepRefusal.Other, SweepPlanner.Plan(policy, 300m, []).Refusal);
+        Assert.Equal(SweepRefusal.Other, SweepPlanner.Plan(policy with { MinAmount = -1 }, 300m, tron).Refusal);
+    }
+
+    [Fact]
     public void The_sentences_write_numbers_with_a_point_whatever_the_language_of_the_server()
     {
         var before = System.Globalization.CultureInfo.CurrentCulture;

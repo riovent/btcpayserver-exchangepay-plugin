@@ -44,7 +44,7 @@ Accept crypto payments in BTCPay Server straight into your own exchange accounts
 
 Supported exchanges: Binance, OKX, Bybit, Gate, KuCoin, Kraken, Coinbase, Crypto.com, WhiteBIT, Bitstamp (experimental) and Bitget. You connect an account with an API key. The page that adds an account says which rights each exchange needs for receiving payments, and it tests the key. Keys are stored encrypted on your server.
 
-A store can connect several accounts, also several at the same exchange, and chooses which assets and networks it accepts. Payments are told apart in one of two ways. One invoice per account is the default: an invoice holds an account for its asset until the invoice ends, so partial payments and overpayments work. With many invoices per account, each invoice is asked for a slightly different amount, and the payer has to send the amount shown. Deposits that matched no invoice wait on a page of their own, where you can credit one to an invoice by hand.
+A store can connect several accounts, also several at the same exchange, and chooses which assets and networks it accepts. Payments are told apart in one of two ways. One invoice per account is the default: an invoice holds an account for its asset until the invoice ends, so partial payments and overpayments work. With many invoices per account, each invoice is asked for a slightly different amount, and the payer has to send the amount shown. Deposits that matched no invoice wait on a page of their own, where you can credit one to an invoice by hand. Since 2.3.0 the lists of deposits, settlement runs, payout withdrawals, accounts and assets are shown page by page and can be filtered, and a long list of networks in the checkout has a search field.
 
 New in 2.1.0 and off by default: a store can sell what it received for one asset such as USDT with market orders, send it on to one main exchange account of its own, and pay BTCPay payouts and refunds by a withdrawal from an OKX or WhiteBIT account when a person presses Send. Each of these works only from accounts you allowed it for, with a key that may trade or withdraw, within limits you set. Since 2.2.0 a transfer to the main account needs no step by hand: it takes the network with the lowest fee both accounts have, or the networks you chose on the account, and goes to the address read from the main account with its own key. They were tested against simulated exchanges only: start with small amounts.
 
@@ -73,6 +73,12 @@ For 2.2.0:
 
 ```
 Transfers to the main account need no step by hand any more: the address read from the main account with its own key is used as it is, with no confirmation and no proof transfer, over the network with the lowest fee both accounts have or the networks chosen on the account. Stores that want to confirm each address first switch "Let me confirm each address first" on in the settings. Tested against simulated exchanges only.
+```
+
+For 2.3.0:
+
+```
+Every list is paged and can be filtered: deposits, settlement runs, payout withdrawals, accounts and assets. The checkout's network list has a search field and scrolls when it is long. Without networks chosen on the account, a transfer to the main account uses only the network with the lowest fee and waits when that network cannot take the amount. A withdrawal from Gate with more decimals than Gate takes is refused with the reason instead of being shortened. Tested against simulated exchanges only.
 ```
 
 ## What the listing request asks for

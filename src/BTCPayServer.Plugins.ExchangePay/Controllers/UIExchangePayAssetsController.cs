@@ -1,8 +1,10 @@
 using BTCPayServer.Abstractions.Models;
+using BTCPayServer.Models;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Models;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Localization;
 
 namespace BTCPayServer.Plugins.ExchangePay.Controllers;
@@ -18,18 +20,36 @@ public sealed class UIExchangePayAssetsController(
     IStringLocalizer stringLocalizer)
     : ExchangePayStoreController(stringLocalizer)
 {
+    /// <summary>The longest text the list is searched for. A longer one is cut: no code or name is that long.</summary>
+    public const int MaxSearchLength = 100;
+
+    /// <summary>
+    /// The assets the store can accept, one page of them, narrowed to what the address asks for. A server
+    /// has some dozens of assets, so the list is narrowed here and not by a database. A value the page does
+    /// not know narrows nothing.
+    /// </summary>
     [HttpGet("assets")]
-    public async Task<IActionResult> Assets()
+    public async Task<IActionResult> Assets(int skip = 0, int count = BasePagingViewModel.CountDefault, string? searchText = null,
+        string? state = null)
     {
         var all = await accounts.ListAsync(StoreId, HttpContext.RequestAborted);
         var receiving = all.Where(a => a.CanReceive).ToList();
         var rows = StoreAssets.Describe(CurrentStore, assets.All, receiving).Select(AssetRowViewModel.From).ToList();
         var askable = Askable(receiving);
         var listed = rows.Select(r => r.Code).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return Page("Assets", new AssetsViewModel
+        var list = Read(skip, count, searchText, state);
+        var shown = list.Of(rows);
+        skip = ListPaging.Start(list.Skip, list.Count, shown.Count);
+        var model = new AssetsViewModel
         {
             StoreId = StoreId,
-            Assets = rows,
+            Assets = shown.Skip(skip).Take(list.Count).ToList(),
+            All = rows.Count,
+            Skip = skip,
+            Count = list.Count,
+            Total = shown.Count,
+            SearchText = list.Text,
+            State = list.State,
             Accounts = all.Count,
             ReceivingAccounts = receiving.Count,
             AskedOneByOne = askable.Select(a => a.ExchangeName).Distinct(StringComparer.Ordinal).ToList(),
@@ -37,7 +57,38 @@ public sealed class UIExchangePayAssetsController(
             OtherAssets = askable.Count == 0
                 ? []
                 : assets.All.Where(a => !listed.Contains(a.Code)).Select(a => new OtherAssetViewModel(a.Code, a.Name)).ToList()
-        });
+        };
+        // The pager makes its links from the address of the request; what the page made of it goes over it.
+        model.PaginationQuery = model.Route(page: false).ToDictionary(pair => pair.Key, pair => (object)pair.Value);
+        return Page("Assets", model);
+    }
+
+    /// <summary>What an address says about the list: what narrows it, and which page of it is shown.</summary>
+    private sealed record Shown(int Skip, int Count, string? Text, string? State)
+    {
+        public List<AssetRowViewModel> Of(IReadOnlyList<AssetRowViewModel> all) =>
+            all.Where(a => (Text is null || a.Code.Contains(Text, StringComparison.OrdinalIgnoreCase) ||
+                            a.Name.Contains(Text, StringComparison.OrdinalIgnoreCase)) &&
+                           (State is null || AssetStates.Matches(State, a)))
+                .ToList();
+    }
+
+    private static Shown Read(int skip, int count, string? searchText, string? state)
+    {
+        var text = searchText?.Trim();
+        if (text is { Length: > MaxSearchLength })
+            text = text[..MaxSearchLength];
+        return new Shown(Math.Max(0, skip), ListPaging.SizeOf(count), string.IsNullOrEmpty(text) ? null : text, AssetStates.Find(state));
+    }
+
+    /// <summary>Back to the list as the form that was sent showed it: the same filters, the same page.</summary>
+    private RedirectToActionResult BackToList(Shown list)
+    {
+        var route = new RouteValueDictionary { ["storeId"] = StoreId };
+        var model = new AssetsViewModel { StoreId = StoreId, Skip = list.Skip, Count = list.Count, SearchText = list.Text, State = list.State };
+        foreach (var (name, value) in model.Route())
+            route[name] = value;
+        return RedirectToAction(nameof(Assets), route);
     }
 
     /// <summary>
@@ -115,8 +166,10 @@ public sealed class UIExchangePayAssetsController(
 
     /// <param name="shown">The assets the page had a box for. An asset that is not named keeps its state.</param>
     /// <param name="accepted">The ticked ones among them.</param>
+    /// <remarks>The address of the form says which list it was sent from, so that the same list comes back.</remarks>
     [HttpPost("assets")]
-    public async Task<IActionResult> Assets(string[]? shown, string[]? accepted)
+    public async Task<IActionResult> Assets(string[]? shown, string[]? accepted, [FromQuery] int skip = 0,
+        [FromQuery] int count = BasePagingViewModel.CountDefault, [FromQuery] string? searchText = null, [FromQuery] string? state = null)
     {
         var store = CurrentStore;
         var receiving = await ReceivingAsync();
@@ -149,7 +202,7 @@ public sealed class UIExchangePayAssetsController(
             Warn(saved, unpaid);
         else
             Success(saved);
-        return RedirectToAction(nameof(Assets), new { storeId = StoreId });
+        return BackToList(Read(skip, count, searchText, state));
     }
 
     [HttpGet("assets/{asset}")]

@@ -19,9 +19,15 @@ public sealed class UIExchangePaySettlementController(
     IStringLocalizer stringLocalizer)
     : ExchangePayStoreController(stringLocalizer)
 {
+    /// <summary>
+    /// The page. What narrows the ended runs and which page of them is shown comes in the address, so that
+    /// a link, the browser's "back" and a reload show the same list again. None of it is needed.
+    /// </summary>
     [HttpGet("settlement")]
-    public async Task<IActionResult> Settlement() =>
-        Page("Settlement", await overview.ReadPageAsync(StoreId, HttpContext.RequestAborted));
+    public async Task<IActionResult> Settlement(string? account = null, string? kind = null, string? state = null,
+        string? from = null, string? to = null, string? tz = null, int skip = 0, int count = 0) =>
+        Page("Settlement", await overview.ReadPageAsync(StoreId, new RunListQuery(account, kind, state, from, to, tz, skip, count),
+            HttpContext.RequestAborted));
 
     [HttpGet("settlement/runs/{runId}")]
     public async Task<IActionResult> Run(string runId) =>

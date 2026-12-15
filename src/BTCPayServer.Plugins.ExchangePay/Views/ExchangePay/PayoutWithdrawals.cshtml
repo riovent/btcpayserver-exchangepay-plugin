@@ -4,9 +4,14 @@
     ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Payout withdrawals"]).SetCategory(WellKnownCategories.Store));
 }
 @section PageHeadContent {
-    @if (Model.Refreshes)
+    @if (Model.Refreshes && Model.Pager is { } pager)
     {
-        <meta http-equiv="refresh" content="15" />
+        // The page loads itself again as the list it is: the filters, the page and its size are named in
+        // the address it goes to. The part of the page is left out, because an address that differs from
+        // the one shown only in that part scrolls there and loads nothing.
+        var again = pager.Values(pager.Skip, pager.Count);
+        again["storeId"] = Model.StoreId;
+        <meta http-equiv="refresh" content="15;url=@Url.Action(pager.Action, pager.Controller, again)" />
     }
 }
 
@@ -26,7 +31,7 @@
         @if (Model.NeedsYou.Count > 0)
         {
             <h3 class="mt-4 mb-3" text-translate="true">Needs you</h3>
-            <ul class="list-group mb-4" id="NeedsYou">
+            <ul class="list-group mb-2" id="NeedsYou">
                 @foreach (var row in Model.NeedsYou)
                 {
                     <li class="list-group-item d-flex justify-content-between align-items-start gap-3">
@@ -41,8 +46,12 @@
                     </li>
                 }
             </ul>
+            @if (Model.NeedsYouMore > 0)
+            {
+                <p class="text-secondary" id="NeedsYouMore">@StringLocalizer["{0} more need you. They are listed here, the oldest first, as these are dealt with.", Model.NeedsYouMore]</p>
+            }
         }
-        @if (Model.Open.Count > 0 || Model.Ended.Count > 0)
+        @if (Model.Any)
         {
             <h3 class="mt-4 mb-3" text-translate="true">Withdrawals</h3>
             <partial name="/Views/ExchangePay/_PayoutWithdrawalRows.cshtml" model="Model" />

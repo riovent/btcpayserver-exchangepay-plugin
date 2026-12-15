@@ -317,7 +317,8 @@ public sealed record ExchangeConnectionOptions
     public Uri? WebSocketUri { get; init; }
     /// <summary>
     /// Canonical asset codes the caller works with. Clients of exchanges that can only describe assets one
-    /// by one use it to decide which assets to describe; the others ignore it.
+    /// by one use it to decide which assets to describe, and clients of exchanges that tell a part of the
+    /// catalogue one asset per call use it to decide which assets to ask about; the others ignore it.
     /// </summary>
     public IReadOnlyCollection<string>? Assets { get; init; }
     /// <summary>

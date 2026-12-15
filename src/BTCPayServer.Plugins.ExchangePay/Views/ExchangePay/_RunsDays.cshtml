@@ -1,0 +1,29 @@
+@model (string Prefix, DayRangeViewModel Days)
+@*
+    The two days a list is narrowed to, for a form that is sent with GET. The page prints its times in the
+    reader's time zone, so the days are days of that zone: BTCPay Server's script writes the zone's name
+    into every element that carries "timezone" and is still empty, here the labels and the field the form
+    sends. Once the server has taken the days in a zone, that zone stands in both, so that the label says
+    what the list shows.
+*@
+@{
+    var days = Model.Days;
+    var zone = days.TimeZoneGiven || days.Narrows ? days.TimeZone : "";
+}
+<div>
+    <label for="@(Model.Prefix)From" class="form-label">@StringLocalizer["Ended, first day"] <span class="text-secondary">(<span timezone>@zone</span>)</span></label>
+    <input type="date" id="@(Model.Prefix)From" name="from" value="@days.From" class="form-control w-auto @(days.FromError is null ? null : "is-invalid")" />
+    @if (days.FromError is { } fromError)
+    {
+        <div class="text-danger" id="@(Model.Prefix)FromError">@StringLocalizer[fromError]</div>
+    }
+</div>
+<div>
+    <label for="@(Model.Prefix)To" class="form-label">@StringLocalizer["Ended, last day"] <span class="text-secondary">(<span timezone>@zone</span>)</span></label>
+    <input type="date" id="@(Model.Prefix)To" name="to" value="@days.To" class="form-control w-auto @(days.ToError is null ? null : "is-invalid")" />
+    @if (days.ToError is { } toError)
+    {
+        <div class="text-danger" id="@(Model.Prefix)ToError">@StringLocalizer[toError]</div>
+    }
+</div>
+<input type="hidden" name="tz" id="@(Model.Prefix)Zone" timezone value="@zone" />

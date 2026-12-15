@@ -1,3 +1,4 @@
+using BTCPayServer.Models;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using ExchangePay.Core;
@@ -20,10 +21,67 @@ public static class ExchangeFormRules
     }
 }
 
-public sealed class AccountsViewModel
+/// <summary>What the list says about an account in its "Status" column.</summary>
+public static class AccountStates
+{
+    public const string Enabled = "enabled";
+    public const string Disabled = "disabled";
+    /// <summary>Enabled, and the exchange refused the key.</summary>
+    public const string KeyRefused = "refused";
+
+    public static readonly IReadOnlyList<string> All = [Enabled, KeyRefused, Disabled];
+
+    public static string Of(AccountView account) =>
+        !account.Enabled ? Disabled : account.AuthFailedAt is not null ? KeyRefused : Enabled;
+
+    /// <summary>The state an address names, or null when it names none.</summary>
+    public static string? Find(string? value) =>
+        All.FirstOrDefault(state => string.Equals(state, value?.Trim(), StringComparison.OrdinalIgnoreCase));
+}
+
+/// <summary>
+/// One page of the store's accounts, narrowed to what the address asks for. The page and its size are
+/// BTCPay Server's own (<see cref="BasePagingViewModel"/>), so its pager moves through the list.
+/// </summary>
+public sealed class AccountsViewModel : BasePagingViewModel
 {
     public required string StoreId { get; init; }
+    /// <summary>The accounts of the page that is shown.</summary>
     public IReadOnlyList<AccountRowViewModel> Accounts { get; init; } = [];
+    /// <summary>How many accounts the store has, whatever the list is narrowed to.</summary>
+    public int All { get; init; }
+    public AccountRole? Role { get; init; }
+    /// <summary>One of <see cref="AccountStates"/>, or null.</summary>
+    public string? State { get; init; }
+
+    public override int CurrentPageCount => Accounts.Count;
+
+    public bool Filtered => !string.IsNullOrEmpty(SearchText) || Role is not null || State is not null;
+
+    /// <summary>How the address and the form name a role.</summary>
+    public static string RoleValue(AccountRole role) => role.ToString().ToLowerInvariant();
+
+    /// <summary>
+    /// The address values of the list as it is shown. Without <paramref name="page"/> it starts at the
+    /// first page, and without <paramref name="filters"/> nothing narrows it; the page size stays.
+    /// </summary>
+    public Dictionary<string, string> Route(bool filters = true, bool page = true)
+    {
+        var route = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (page && Skip > 0)
+            route["skip"] = Skip.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (Count != CountDefault)
+            route["count"] = Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (!filters)
+            return route;
+        if (!string.IsNullOrEmpty(SearchText))
+            route["searchText"] = SearchText;
+        if (Role is { } role)
+            route["role"] = RoleValue(role);
+        if (State is not null)
+            route["state"] = State;
+        return route;
+    }
 }
 
 public sealed class AccountRowViewModel
@@ -31,6 +89,7 @@ public sealed class AccountRowViewModel
     public required string Id { get; init; }
     public required string ExchangeName { get; init; }
     public required string Label { get; init; }
+    public AccountRole Role { get; init; }
     public bool Enabled { get; init; }
     /// <summary>The first characters of the API key and stars.</summary>
     public string? KeyHint { get; init; }
@@ -41,12 +100,19 @@ public sealed class AccountRowViewModel
     public bool KeyRejected { get; init; }
     public int AssetCount { get; init; }
     public DateTimeOffset? CatalogueAt { get; init; }
+    /// <summary>The place among all accounts of the store, from 1: the order invoices are given accounts in.</summary>
+    public int Position { get; init; }
+    /// <summary>The first of the list as it is narrowed, over all its pages: nothing is above it to change places with.</summary>
+    public bool First { get; init; }
+    /// <summary>The last of the list as it is narrowed, over all its pages.</summary>
+    public bool Last { get; init; }
 
-    public static AccountRowViewModel From(AccountView account) => new()
+    public static AccountRowViewModel From(AccountView account, int position = 0, bool first = false, bool last = false) => new()
     {
         Id = account.Id,
         ExchangeName = account.ExchangeName,
         Label = account.Label,
+        Role = account.Role,
         Enabled = account.Enabled,
         KeyHint = account.ApiKeyHint,
         LastReadAt = account.LastReadAt,
@@ -54,7 +120,10 @@ public sealed class AccountRowViewModel
         LastErrorAt = account.LastErrorAt,
         KeyRejected = account.AuthFailedAt is not null,
         AssetCount = account.Catalogue.Where(n => n.DepositEnabled).Select(n => n.Asset).Distinct(StringComparer.OrdinalIgnoreCase).Count(),
-        CatalogueAt = account.CatalogueAt
+        CatalogueAt = account.CatalogueAt,
+        Position = position,
+        First = first,
+        Last = last
     };
 }
 

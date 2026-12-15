@@ -16,7 +16,7 @@
   <PropertyGroup>
     <Product>ExchangePay</Product>
     <Description>Accept crypto payments straight into your own exchange accounts: Binance, OKX, Bybit, Gate, KuCoin, Kraken, Coinbase, Crypto.com, WhiteBIT, Bitstamp (experimental) and Bitget. The payer picks an asset and a network and pays to a deposit address of your account. For these assets no extra wallet and no node are needed. Optional and off by default: sell what was received, send it to one main exchange account, and pay payouts from an exchange account.</Description>
-    <Version>2.2.0</Version>
+    <Version>2.3.0</Version>
     <!--
       BTCPay Server reads the plugin's version from the informational version and falls back to the
       four-part assembly version when that text is not a plain version. The commit id the SDK appends

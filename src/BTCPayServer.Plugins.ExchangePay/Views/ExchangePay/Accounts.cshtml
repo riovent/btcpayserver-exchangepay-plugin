@@ -1,3 +1,4 @@
+@using BTCPayServer.Plugins.ExchangePay.Controllers
 @model AccountsViewModel
 @{
     ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Exchange accounts"]).SetCategory(WellKnownCategories.Store));
@@ -13,98 +14,162 @@
 <partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Accounts")" />
 <partial name="_StatusMessage" />
 
-@if (Model.Accounts.Count == 0)
+@if (Model.All == 0)
 {
-    <p class="text-secondary" text-translate="true">No exchange account is connected yet. Add one to accept payments through ExchangePay.</p>
+    <p class="text-secondary" id="NoAccounts" text-translate="true">No exchange account is connected yet. Add one to accept payments through ExchangePay.</p>
 }
 else
 {
-    <form id="ReorderForm" method="post" asp-action="Reorder" asp-route-storeId="@Model.StoreId"></form>
-    <div class="table-responsive-md">
-        <table class="table table-hover mb-0">
-            <thead>
-            <tr>
-                <th class="w-75px" text-translate="true">Order</th>
-                <th text-translate="true">Exchange</th>
-                <th text-translate="true">Label</th>
-                <th text-translate="true">Status</th>
-                <th text-translate="true">API key</th>
-                <vc:date-column column-name="@StringLocalizer["Last read"].Value" />
-                <th text-translate="true">Last error</th>
-                <th class="actions-col" text-translate="true">Actions</th>
-            </tr>
-            </thead>
-            <tbody id="AccountRows">
-            @for (var i = 0; i < Model.Accounts.Count; i++)
+    @* A form that only reads: what it sends is the address of the narrowed list, from its first page. *@
+    <form method="get" asp-action="Accounts" asp-route-storeId="@Model.StoreId" id="AccountFilter" class="row g-3 align-items-end mb-4">
+        @if (Model.Count != AccountsViewModel.CountDefault)
+        {
+            <input type="hidden" name="count" value="@Model.Count" />
+        }
+        <div class="col-12 col-sm-6 col-lg-4">
+            <label for="FilterSearch" class="form-label" text-translate="true">Search</label>
+            <input type="search" id="FilterSearch" name="searchText" value="@Model.SearchText" maxlength="@UIExchangePayAccountsController.MaxSearchLength" class="form-control" placeholder="@StringLocalizer["A part of the label or of the exchange's name"]" />
+        </div>
+        <div class="col-6 col-sm-3 col-lg-3">
+            <label for="FilterRole" class="form-label" text-translate="true">Role</label>
+            <select id="FilterRole" name="role" class="form-select">
+                <option value="" text-translate="true">Every role</option>
+                <option value="@AccountsViewModel.RoleValue(AccountRole.Receive)" selected="@(Model.Role == AccountRole.Receive)" text-translate="true">Receives payments</option>
+                <option value="@AccountsViewModel.RoleValue(AccountRole.Main)" selected="@(Model.Role == AccountRole.Main)" text-translate="true">Main account</option>
+            </select>
+        </div>
+        <div class="col-6 col-sm-3 col-lg-2">
+            <label for="FilterState" class="form-label" text-translate="true">Status</label>
+            <select id="FilterState" name="state" class="form-select">
+                <option value="" text-translate="true">Every status</option>
+                <option value="@AccountStates.Enabled" selected="@(Model.State == AccountStates.Enabled)" text-translate="true">Enabled</option>
+                <option value="@AccountStates.KeyRefused" selected="@(Model.State == AccountStates.KeyRefused)" text-translate="true">Key refused</option>
+                <option value="@AccountStates.Disabled" selected="@(Model.State == AccountStates.Disabled)" text-translate="true">Disabled</option>
+            </select>
+        </div>
+        <div class="col-12 col-lg-auto d-flex flex-wrap align-items-center gap-3">
+            <button type="submit" id="FilterSubmit" class="btn btn-secondary" text-translate="true">Filter</button>
+            @if (Model.Filtered)
             {
-                var account = Model.Accounts[i];
-                <tr data-account-id="@account.Id">
-                    <td class="text-nowrap">
-                        <button type="button" class="btn btn-link p-0 drag only-for-js" title="@StringLocalizer["Drag to change the order"]">
-                            <vc:icon symbol="actions-drag" />
-                        </button>
-                        <form method="post" asp-action="Move" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id" class="d-inline">
-                            <button type="submit" name="direction" value="up" class="btn btn-link p-0" title="@StringLocalizer["Move up"]" disabled="@(i == 0)">
-                                <vc:icon symbol="caret-up" />
-                            </button>
-                            <button type="submit" name="direction" value="down" class="btn btn-link p-0" title="@StringLocalizer["Move down"]" disabled="@(i == Model.Accounts.Count - 1)">
-                                <vc:icon symbol="caret-down" />
-                            </button>
-                        </form>
-                    </td>
-                    <td>@account.ExchangeName</td>
-                    <td class="text-break">
-                        <a asp-action="EditAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id">@account.Label</a>
-                    </td>
-                    <td>
-                        @if (!account.Enabled)
-                        {
-                            <span class="badge bg-secondary" text-translate="true">Disabled</span>
-                        }
-                        else if (account.KeyRejected)
-                        {
-                            <span class="badge bg-danger" text-translate="true">Key refused</span>
-                        }
-                        else
-                        {
-                            <span class="badge bg-success" text-translate="true">Enabled</span>
-                        }
-                    </td>
-                    <td class="font-monospace">@(account.KeyHint ?? StringLocalizer["unreadable"].Value)</td>
-                    <td class="date-col">
-                        @if (account.LastReadAt is { } lastRead)
-                        {
-                            @lastRead.ToBrowserDate()
-                        }
-                        else
-                        {
-                            <span class="text-secondary" text-translate="true">never</span>
-                        }
-                    </td>
-                    <td class="text-break">
-                        @if (!string.IsNullOrEmpty(account.LastError))
-                        {
-                            <span class="text-danger">@account.LastError</span>
-                            @if (account.LastErrorAt is { } lastErrorAt)
-                            {
-                                <div class="small text-secondary">@lastErrorAt.ToBrowserDate()</div>
-                            }
-                        }
-                    </td>
-                    <td class="actions-col text-md-nowrap">
-                        <a asp-action="EditAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id" text-translate="true">Edit</a> -
-                        <form method="post" asp-action="RefreshAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id" class="d-inline">
-                            <button type="submit" class="btn btn-link p-0 align-baseline" title="@StringLocalizer["Read the account's assets and networks again"]" text-translate="true">Refresh</button>
-                        </form> -
-                        <a asp-action="DeleteAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id" data-bs-toggle="modal" data-bs-target="#ConfirmModal" data-confirm-input="@StringLocalizer["Delete"]" text-translate="true">Delete</a>
-                    </td>
-                </tr>
+                <a asp-action="Accounts" asp-all-route-data="@Model.Route(filters: false, page: false)" asp-route-storeId="@Model.StoreId" id="ClearFilters" text-translate="true">Clear filters</a>
             }
-            </tbody>
-        </table>
-    </div>
-    <p class="text-secondary mt-3 mb-0" text-translate="true">"Refresh" reads the assets and networks an account offers again at once, for instance after you switched a coin or a network on or off at the exchange. The server also reads them again by itself about every half hour.</p>
-    <partial name="_Confirm" model="@(new ConfirmModel(StringLocalizer["Delete account"], StringLocalizer["This account will be removed from this store. Payments already recorded stay as they are."], StringLocalizer["Delete"]))" />
+        </div>
+    </form>
+
+    @if (Model.Accounts.Count == 0)
+    {
+        <p class="text-secondary" id="NoAccountMatches">
+            <span text-translate="true">No account matches the filters.</span>
+            <a asp-action="Accounts" asp-all-route-data="@Model.Route(filters: false, page: false)" asp-route-storeId="@Model.StoreId" id="ClearFiltersEmpty" text-translate="true">Clear filters</a>
+        </p>
+    }
+    else
+    {
+        @if (Model.Accounts.Count < Model.All)
+        {
+            <p class="text-secondary" id="ShownOfAll">@StringLocalizer["Accounts shown here: {0} of {1}. The number in front of an account is its place among all of them. An account that is moved changes places with accounts shown here only; the others stay where they are.", Model.Accounts.Count, Model.All]</p>
+        }
+        @*
+            The forms that move an account say which list they were sent from, so that the same list comes back.
+            The values of the list come first in each tag: set after the store and the account, they would
+            take the place of both, and the form would lead nowhere.
+        *@
+        <form id="ReorderForm" method="post" asp-action="Reorder" asp-all-route-data="@Model.Route()" asp-route-storeId="@Model.StoreId"></form>
+        <div class="table-responsive-md">
+            <table class="table table-hover mb-0" id="AccountList">
+                <thead>
+                <tr>
+                    <th class="w-75px" text-translate="true">Order</th>
+                    <th text-translate="true">Exchange</th>
+                    <th text-translate="true">Label</th>
+                    <th text-translate="true">Status</th>
+                    <th text-translate="true">API key</th>
+                    <vc:date-column column-name="@StringLocalizer["Last read"].Value" />
+                    <th text-translate="true">Last error</th>
+                    <th class="actions-col" text-translate="true">Actions</th>
+                </tr>
+                </thead>
+                <tbody id="AccountRows">
+                @foreach (var account in Model.Accounts)
+                {
+                    <tr data-account-id="@account.Id">
+                        <td class="text-nowrap">
+                            <span class="text-secondary me-1" data-position="@account.Position">@account.Position</span>
+                            <button type="button" class="btn btn-link p-0 drag only-for-js" title="@StringLocalizer["Drag to change the order"]">
+                                <vc:icon symbol="actions-drag" />
+                            </button>
+                            <form method="post" asp-action="Move" asp-all-route-data="@Model.Route()" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id" class="d-inline">
+                                <button type="submit" name="direction" value="up" class="btn btn-link p-0" title="@StringLocalizer["Move up"]" disabled="@account.First">
+                                    <vc:icon symbol="caret-up" />
+                                </button>
+                                <button type="submit" name="direction" value="down" class="btn btn-link p-0" title="@StringLocalizer["Move down"]" disabled="@account.Last">
+                                    <vc:icon symbol="caret-down" />
+                                </button>
+                            </form>
+                        </td>
+                        <td>@account.ExchangeName</td>
+                        <td class="text-break">
+                            <a asp-action="EditAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id">@account.Label</a>
+                            @if (account.Role == AccountRole.Main)
+                            {
+                                <div class="small text-secondary" data-role="@AccountsViewModel.RoleValue(account.Role)" text-translate="true">Main account</div>
+                            }
+                            else
+                            {
+                                <div class="small text-secondary" data-role="@AccountsViewModel.RoleValue(account.Role)" text-translate="true">Receives payments</div>
+                            }
+                        </td>
+                        <td>
+                            @if (!account.Enabled)
+                            {
+                                <span class="badge bg-secondary" text-translate="true">Disabled</span>
+                            }
+                            else if (account.KeyRejected)
+                            {
+                                <span class="badge bg-danger" text-translate="true">Key refused</span>
+                            }
+                            else
+                            {
+                                <span class="badge bg-success" text-translate="true">Enabled</span>
+                            }
+                        </td>
+                        <td class="font-monospace">@(account.KeyHint ?? StringLocalizer["unreadable"].Value)</td>
+                        <td class="date-col">
+                            @if (account.LastReadAt is { } lastRead)
+                            {
+                                @lastRead.ToBrowserDate()
+                            }
+                            else
+                            {
+                                <span class="text-secondary" text-translate="true">never</span>
+                            }
+                        </td>
+                        <td class="text-break">
+                            @if (!string.IsNullOrEmpty(account.LastError))
+                            {
+                                <span class="text-danger">@account.LastError</span>
+                                @if (account.LastErrorAt is { } lastErrorAt)
+                                {
+                                    <div class="small text-secondary">@lastErrorAt.ToBrowserDate()</div>
+                                }
+                            }
+                        </td>
+                        <td class="actions-col text-md-nowrap">
+                            <a asp-action="EditAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id" text-translate="true">Edit</a> -
+                            <form method="post" asp-action="RefreshAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id" class="d-inline">
+                                <button type="submit" class="btn btn-link p-0 align-baseline" title="@StringLocalizer["Read the account's assets and networks again"]" text-translate="true">Refresh</button>
+                            </form> -
+                            <a asp-action="DeleteAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id" data-bs-toggle="modal" data-bs-target="#ConfirmModal" data-confirm-input="@StringLocalizer["Delete"]" text-translate="true">Delete</a>
+                        </td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        </div>
+        <div id="AccountPages"><vc:pager view-model="Model" /></div>
+        <p class="text-secondary mt-3 mb-0" text-translate="true">"Refresh" reads the assets and networks an account offers again at once, for instance after you switched a coin or a network on or off at the exchange. The server also reads them again by itself about every half hour.</p>
+        <partial name="_Confirm" model="@(new ConfirmModel(StringLocalizer["Delete account"], StringLocalizer["This account will be removed from this store. Payments already recorded stay as they are."], StringLocalizer["Delete"]))" />
+    }
 }
 
 @section PageFootContent {

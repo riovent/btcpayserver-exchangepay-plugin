@@ -22,6 +22,12 @@
         _ => "bg-secondary"
     };
     string ListClass(string list) => Model.Show == list ? "btn btn-sm btn-primary" : "btn btn-sm btn-outline-secondary";
+    string ListName(string list) => list switch
+    {
+        DepositLists.Aside => StringLocalizer["Set aside"].Value,
+        DepositLists.Credited => StringLocalizer["With an invoice"].Value,
+        _ => StringLocalizer["To decide"].Value
+    };
 
     var followDays = DepositWatcher.FollowLimit.Days;
     var reachDays = DepositWatcher.FollowReach.Days;
@@ -36,12 +42,13 @@
 <partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Deposits")" />
 <partial name="_StatusMessage" />
 
+@* The numbers are of the whole lists, whatever the page is narrowed to; a list keeps the filters when it is opened from here. *@
 <div class="d-flex flex-wrap gap-2 mb-4" id="DepositLists">
-    <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" id="ListOpen" class="@ListClass(DepositLists.Open)">@StringLocalizer["To decide ({0})", Model.OpenCount]</a>
-    <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@DepositLists.Aside" id="ListAside" class="@ListClass(DepositLists.Aside)">@StringLocalizer["Set aside ({0})", Model.AsideCount]</a>
-    <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@DepositLists.Credited" id="ListCredited" class="@ListClass(DepositLists.Credited)">@StringLocalizer["With an invoice ({0})", Model.CreditedCount]</a>
-    <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@DepositLists.Unwritten" id="ListUnwritten" class="@ListClass(DepositLists.Unwritten)">@StringLocalizer["Waiting for their payment ({0})", Model.UnwrittenCount]</a>
-    <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@DepositLists.Unfinished" id="ListUnfinished" class="@ListClass(DepositLists.Unfinished)">@StringLocalizer["Waiting for the exchange ({0})", Model.UnfinishedCount]</a>
+    <a asp-action="Deposits" asp-all-route-data="@Model.RouteOf(DepositLists.Open)" asp-route-storeId="@Model.StoreId" id="ListOpen" class="@ListClass(DepositLists.Open)">@StringLocalizer["To decide ({0})", Model.OpenCount]</a>
+    <a asp-action="Deposits" asp-all-route-data="@Model.RouteOf(DepositLists.Aside)" asp-route-storeId="@Model.StoreId" id="ListAside" class="@ListClass(DepositLists.Aside)">@StringLocalizer["Set aside ({0})", Model.AsideCount]</a>
+    <a asp-action="Deposits" asp-all-route-data="@Model.RouteOf(DepositLists.Credited)" asp-route-storeId="@Model.StoreId" id="ListCredited" class="@ListClass(DepositLists.Credited)">@StringLocalizer["With an invoice ({0})", Model.CreditedCount]</a>
+    <a asp-action="Deposits" asp-all-route-data="@Model.RouteOf(DepositLists.Unwritten)" asp-route-storeId="@Model.StoreId" id="ListUnwritten" class="@ListClass(DepositLists.Unwritten)">@StringLocalizer["Waiting for their payment ({0})", Model.UnwrittenCount]</a>
+    <a asp-action="Deposits" asp-all-route-data="@Model.RouteOf(DepositLists.Unfinished)" asp-route-storeId="@Model.StoreId" id="ListUnfinished" class="@ListClass(DepositLists.Unfinished)">@StringLocalizer["Waiting for the exchange ({0})", Model.UnfinishedCount]</a>
 </div>
 
 @switch (Model.Show)
@@ -54,7 +61,105 @@
         break;
 }
 
-@if (Model.Deposits.Count == 0)
+@* A form that only reads: what it sends is the address of the narrowed list, from its first page. *@
+<form method="get" asp-action="Deposits" asp-route-storeId="@Model.StoreId" id="DepositFilter" class="row g-3 align-items-end mb-4">
+    @if (Model.Show != DepositLists.Open)
+    {
+        <input type="hidden" name="show" value="@Model.Show" />
+    }
+    @if (Model.Count != DepositsViewModel.CountDefault)
+    {
+        <input type="hidden" name="count" value="@Model.Count" />
+    }
+    @* BTCPay Server's script writes the zone the page shows its times in; the two days are meant in it. *@
+    <input type="hidden" name="timezone" id="FilterTimeZone" timezone />
+    <div class="col-12 col-sm-6 col-lg-3">
+        <label for="FilterAccount" class="form-label" text-translate="true">Account</label>
+        <select id="FilterAccount" name="account" class="form-select">
+            <option value="" text-translate="true">Every account</option>
+            @foreach (var account in Model.FilterAccounts)
+            {
+                <option value="@account.Id" selected="@(Model.Account == account.Id)">@account.Label (@account.ExchangeName)</option>
+            }
+        </select>
+    </div>
+    <div class="col-6 col-sm-3 col-lg-2">
+        <label for="FilterAsset" class="form-label" text-translate="true">Asset</label>
+        <select id="FilterAsset" name="asset" class="form-select">
+            <option value="" text-translate="true">Every asset</option>
+            @foreach (var asset in Model.FilterAssets)
+            {
+                <option value="@asset" selected="@(Model.Asset == asset)">@asset</option>
+            }
+        </select>
+    </div>
+    <div class="col-6 col-sm-3 col-lg-3">
+        <label for="FilterState" class="form-label" text-translate="true">At the exchange</label>
+        <select id="FilterState" name="state" class="form-select">
+            <option value="" text-translate="true">Every state</option>
+            @foreach (var state in Enum.GetValues<DepositState>())
+            {
+                <option value="@DepositsViewModel.StateValue(state)" selected="@(Model.State == state)">@StateText(state)</option>
+            }
+        </select>
+    </div>
+    <div class="col-6 col-sm-3 col-lg-2">
+        <label for="FilterFrom" class="form-label" text-translate="true">First read, from</label>
+        <input type="date" id="FilterFrom" name="from" value="@Model.From" class="form-control" />
+    </div>
+    <div class="col-6 col-sm-3 col-lg-2">
+        <label for="FilterTo" class="form-label" text-translate="true">First read, to</label>
+        <input type="date" id="FilterTo" name="to" value="@Model.To" class="form-control" />
+    </div>
+    <div class="col-12 col-sm-6 col-lg-6">
+        <label for="FilterSearch" class="form-label" text-translate="true">Find by id</label>
+        <input type="search" id="FilterSearch" name="searchText" value="@Model.SearchText" maxlength="@UIExchangePayDepositsController.MaxSearchLength" class="form-control" placeholder="@StringLocalizer["The whole id of an invoice, or the exchange's id of a deposit"]" />
+    </div>
+    <div class="col-12 col-lg-6 d-flex flex-wrap align-items-center gap-3">
+        <button type="submit" id="FilterSubmit" class="btn btn-secondary" text-translate="true">Filter</button>
+        @if (Model.Filtered)
+        {
+            <a asp-action="Deposits" asp-all-route-data="@Model.RouteOf(Model.Show, filters: false)" asp-route-storeId="@Model.StoreId" id="ClearFilters" text-translate="true">Clear filters</a>
+        }
+    </div>
+    <div class="col-12 form-text mt-2" id="FilterHelp">
+        @* The zone is the one the days were read in. While no day narrows the list, the script writes the zone of the page, and without scripts the days are UTC. *@
+        <span text-translate="true">The two days are whole days in this time zone:</span>
+        <span id="FilterZone"><span timezone>@Model.TimeZone</span>@if (Model.TimeZone is null) {<noscript>UTC</noscript>}</span>.
+        <span text-translate="true">An id is found only when it is entered whole and exactly; a transaction id is not searched for.</span>
+    </div>
+    @foreach (var problem in Model.FilterProblems)
+    {
+        <div class="col-12 text-danger mt-2" data-filter-problem>@problem</div>
+    }
+</form>
+
+@if (Model.Deposits.Count == 0 && Model.Skip > 0)
+{
+    @* Only a narrowed list that was not counted can be opened behind its end. *@
+    <p class="text-secondary" id="NoDeposits">
+        <span text-translate="true">The list ends before this page.</span>
+        <a asp-action="Deposits" asp-all-route-data="@Model.RouteOf(Model.Show)" asp-route-storeId="@Model.StoreId" id="FirstPage" text-translate="true">Back to the first page</a>
+    </p>
+}
+else if (Model.Deposits.Count == 0 && Model.Filtered)
+{
+    <p class="text-secondary" id="NoDeposits">
+        <span text-translate="true">No deposit in this list matches the filters.</span>
+        <a asp-action="Deposits" asp-all-route-data="@Model.RouteOf(Model.Show, filters: false)" asp-route-storeId="@Model.StoreId" id="ClearFiltersEmpty" text-translate="true">Clear filters</a>
+    </p>
+    @if (Model.FoundIn.Count > 0)
+    {
+        <p id="FoundIn">
+            <span text-translate="true">A deposit with this id is listed under:</span>
+            @foreach (var list in Model.FoundIn)
+            {
+                <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@(list == DepositLists.Open ? null : list)" asp-route-searchText="@Model.SearchText" data-found-in="@list">@ListName(list)</a>
+            }
+        </p>
+    }
+}
+else if (Model.Deposits.Count == 0)
 {
     <p class="text-secondary" id="NoDeposits">
         @switch (Model.Show)
@@ -79,6 +184,10 @@
 }
 else
 {
+    @if (Model.Filtered && Model.Total is { } matching)
+    {
+        <p class="text-secondary" id="FilteredTotal">@StringLocalizer["Deposits in this list that match the filters: {0}", matching]</p>
+    }
     <div class="table-responsive-md">
         <table class="table table-hover mb-0" id="DepositRows">
             <thead>
@@ -206,19 +315,10 @@ else
             </tbody>
         </table>
     </div>
-    @if (Model.HasNewer || Model.HasOlder)
-    {
-        <div class="d-flex gap-3 mt-3" id="DepositPages">
-            @if (Model.HasNewer)
-            {
-                <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@Model.Show" asp-route-skip="@Model.NewerSkip" text-translate="true">Newer</a>
-            }
-            @if (Model.HasOlder)
-            {
-                <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@Model.Show" asp-route-skip="@Model.OlderSkip" text-translate="true">Older</a>
-            }
-        </div>
-    }
+    @* BTCPay Server's own pager: it keeps what the address holds and changes only the page and its size. *@
+    <div class="mt-3" id="DepositPages">
+        <vc:pager view-model="Model" />
+    </div>
 }
 
 <h3 class="mt-5 mb-3" text-translate="true">A payment that is not listed</h3>

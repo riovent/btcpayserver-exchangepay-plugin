@@ -706,6 +706,802 @@ public sealed partial class PayoutWithdrawalTests
         Assert.Empty(view.DeadEnds);
     }
 
+    // ---- The list: a page at a time, narrowed, and bounded ---------------------------------------------
+
+    private static readonly string[] ListNames = ["state", "asset", "payout", "from", "to", "tz", "show", "skip", "count"];
+
+    private static string ListPath => $"/plugins/{Store}/exchangepay/payouts/withdrawals";
+
+    private static DateTimeOffset Day(int day, int hour = 0, int minute = 0) => new(2026, 1, day, hour, minute, 0, TimeSpan.Zero);
+
+    private static async Task<(PayoutWithdrawalsViewModel Model, RenderedView View)> ListAsync(Setup setup, string? state = null, string? asset = null,
+        string? payout = null, string? from = null, string? to = null, string? tz = null, string? show = null, int skip = 0, int count = 0)
+    {
+        var controller = PayoutPage(setup);
+        var result = await controller.Withdrawals(state, asset, payout, from, to, tz, show, skip, count);
+        return (Pages.Model<PayoutWithdrawalsViewModel>(result),
+            await ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePayPayoutsController.Withdrawals), result));
+    }
+
+    /// <summary>
+    /// Opens what an address the page printed leads to. It has to lead to the named part of this page, and
+    /// every name in it has to be one the page reads: a filter under another name would be dropped unseen.
+    /// </summary>
+    private static Task<(PayoutWithdrawalsViewModel Model, RenderedView View)> OpenAsync(Setup setup, ListAddresses.Address address,
+        string part = PayoutPages.EndedFragment)
+    {
+        Assert.Equal(ListPath, address.Path);
+        Assert.Equal(part, address.Fragment);
+        Assert.All(address.Query.Keys, name => Assert.Contains(name, ListNames));
+        return ListAsync(setup, address.Text("state"), address.Text("asset"), address.Text("payout"), address.Text("from"), address.Text("to"),
+            address.Text("tz"), address.Text("show"), address.Number("skip"), address.Number("count"));
+    }
+
+    private static Task<(PayoutWithdrawalsViewModel Model, RenderedView View)> PressAsync(Setup setup, RenderedView view, string link,
+        string part = PayoutPages.EndedFragment) =>
+        OpenAsync(setup, ListAddresses.Of(view.Attribute(link, "href")), part);
+
+    private static string[] Ids(IEnumerable<PayoutWithdrawalRowViewModel> rows) => rows.Select(r => r.Id).ToArray();
+
+    /// <summary>
+    /// Withdrawals written as rows, the way years of paying out leave them: number i was sent and ended i
+    /// minutes after <paramref name="first"/>, so the one with the highest number is the newest.
+    /// </summary>
+    private async Task<List<PayoutWithdrawalData>> WithdrawalsAsync(Setup setup, int count, DateTimeOffset first, Action<int, PayoutWithdrawalData>? change = null,
+        string name = "made", string store = Store)
+    {
+        var rows = new List<PayoutWithdrawalData>();
+        await using var db = database.CreateContext();
+        for (var i = 1; i <= count; i++)
+        {
+            var at = first.AddMinutes(i);
+            var row = new PayoutWithdrawalData
+            {
+                Id = $"{name}-{i:D5}", PayoutId = $"payout-{name}-{i:D5}", StoreId = store, AccountId = setup.Account.Id, AccountKey = setup.Account.AccountKey,
+                HoldKey = setup.Account.AccountKey, Asset = "USDT", NetworkId = "tron", Chain = "TRX", Address = TronAddress, PayoutAmount = i,
+                RequestAmount = i, ConfirmedFee = 1m, FeeMode = PayoutFeeMode.OnTop, ClientId = $"client-{name}-{i:D5}",
+                State = PayoutWithdrawalState.Completed, SyncedState = PayoutWithdrawals.CompletedMark, ExternalId = $"ext-{name}-{i}", TxId = $"0x{name}{i}",
+                Fee = 1m, RequestedAt = at.AddSeconds(-40), AnsweredAt = at.AddSeconds(-30), StartedBy = User, CreatedAt = at.AddMinutes(-1), UpdatedAt = at,
+                FinishedAt = at
+            };
+            change?.Invoke(i, row);
+            db.PayoutWithdrawals.Add(row);
+            rows.Add(row);
+        }
+        await db.SaveChangesAsync();
+        return rows;
+    }
+
+    /// <summary>Makes a row one that was written and not sent yet: it has not ended and waits for nobody.</summary>
+    private static void NotEnded(PayoutWithdrawalData row)
+    {
+        row.State = PayoutWithdrawalState.Queued;
+        row.SyncedState = PayoutWithdrawals.InProgressMark;
+        (row.ExternalId, row.TxId, row.Fee, row.RequestedAt, row.AnsweredAt, row.FinishedAt) = (null, null, null, null, null, null);
+    }
+
+    [Fact]
+    public async Task The_ended_withdrawals_come_a_page_at_a_time_the_newest_first_and_the_pager_leads_through_all_of_them_and_back()
+    {
+        var setup = await SetupAsync();
+        var rows = await WithdrawalsAsync(setup, 120, Day(10));
+        string[] Newest(int skip, int take) => rows.AsEnumerable().Reverse().Skip(skip).Take(take).Select(r => r.Id).ToArray();
+
+        var (model, view) = await ListAsync(setup);
+        Assert.Equal(Newest(0, 50), Ids(model.Ended));
+        Assert.Equal(50, view.Count("#PayoutsEnded tbody tr"));
+        Assert.Equal((0, 50, 50, 120, false, true), (model.Pager!.Skip, model.Pager.Count, model.Pager.Shown, model.Pager.Total, model.Pager.TotalIsMore, model.Pager.HasNext));
+        Assert.Equal("1 – 50, Total: 120", view.TextOf("#EndedRange"));
+        Assert.False(view.Has("#EndedPrev"));
+        Assert.Equal($"{ListPath}?skip=50#Ended", view.Attribute("#EndedNext", "href"));
+        Assert.Equal(["50", "100"], view.TextsOf("#EndedSizes a"));
+        Assert.Equal("50", view.TextOf("#EndedSizes .active"));
+        // An ended withdrawal shows when it ended, and the page has its one switch between dates and "how long ago".
+        Assert.StartsWith("Started", view.TextsOf("#PayoutsEnded thead th")[0]);
+        Assert.Equal(["Ended", "Account", "State", "What it says"], view.TextsOf("#PayoutsEnded thead th").Skip(1));
+        Assert.Equal(1, view.Count("#PayoutsEnded thead .switch-time-format"));
+        Assert.Equal(1, view.Count(".switch-time-format"));
+        Assert.False(model.Refreshes);
+        Assert.Null(ListAddresses.Refresh(view));
+        Assert.Empty(view.DeadEnds);
+
+        // Forwards to the last page...
+        (model, view) = await PressAsync(setup, view, "#EndedNext");
+        Assert.Equal(Newest(50, 50), Ids(model.Ended));
+        Assert.Equal("51 – 100, Total: 120", view.TextOf("#EndedRange"));
+        Assert.Empty(view.DeadEnds);
+        (model, view) = await PressAsync(setup, view, "#EndedNext");
+        Assert.Equal(Newest(100, 20), Ids(model.Ended));
+        Assert.Equal("101 – 120, Total: 120", view.TextOf("#EndedRange"));
+        Assert.False(model.Pager!.HasNext);
+        Assert.False(view.Has("#EndedNext"));
+        Assert.Empty(view.DeadEnds);
+
+        // ...and back to the first, whose address names no page at all.
+        (model, view) = await PressAsync(setup, view, "#EndedPrev");
+        Assert.Equal(Newest(50, 50), Ids(model.Ended));
+        Assert.Equal($"{ListPath}#Ended", view.Attribute("#EndedPrev", "href"));
+        (model, view) = await PressAsync(setup, view, "#EndedPrev");
+        Assert.Equal(Newest(0, 50), Ids(model.Ended));
+        Assert.False(view.Has("#EndedPrev"));
+    }
+
+    [Fact]
+    public async Task A_page_of_the_ended_withdrawals_has_the_size_the_reader_chose_and_a_page_beyond_the_last_one_leads_back()
+    {
+        var setup = await SetupAsync();
+        var rows = await WithdrawalsAsync(setup, 120, Day(10));
+        string[] Newest(int skip, int take) => rows.AsEnumerable().Reverse().Skip(skip).Take(take).Select(r => r.Id).ToArray();
+
+        var (_, first) = await ListAsync(setup);
+        var hundred = first.Parts("#EndedSizes a").Single(a => a.Text == "100");
+        Assert.Equal($"{ListPath}?count=100#Ended", hundred.Attribute("href"));
+        var (model, view) = await OpenAsync(setup, ListAddresses.Of(hundred.Attribute("href")));
+        Assert.Equal(Newest(0, 100), Ids(model.Ended));
+        Assert.Equal("1 – 100, Total: 120", view.TextOf("#EndedRange"));
+        Assert.Equal("100", view.TextOf("#EndedSizes .active"));
+        // The size goes along to the next page, back from it, and into the form of the filters.
+        Assert.Equal($"{ListPath}?skip=100&count=100#Ended", view.Attribute("#EndedNext", "href"));
+        Assert.Equal("100", view.Attribute("#PayoutsFilter input[name=count]", "value"));
+        (model, view) = await PressAsync(setup, view, "#EndedNext");
+        Assert.Equal(Newest(100, 20), Ids(model.Ended));
+        Assert.Equal($"{ListPath}?count=100#Ended", view.Attribute("#EndedPrev", "href"));
+        Assert.Empty(view.DeadEnds);
+
+        (model, view) = await ListAsync(setup, count: 250);
+        Assert.Equal(Newest(0, 120), Ids(model.Ended));
+        Assert.Equal("1 – 120, Total: 120", view.TextOf("#EndedRange"));
+        Assert.Equal(["50", "100", "250"], view.TextsOf("#EndedSizes a"));
+        Assert.False(view.Has("#EndedNext") || view.Has("#EndedPrev"));
+
+        // A size the list does not offer is the usual one, and a start before the list is its start.
+        foreach (var size in new[] { 7, -1, 51, 100_000 })
+        {
+            (model, _) = await ListAsync(setup, count: size);
+            Assert.Equal((50, 50), (model.Pager!.Count, model.Ended.Count));
+        }
+        (model, view) = await ListAsync(setup, skip: -30);
+        Assert.Equal(Newest(0, 50), Ids(model.Ended));
+        Assert.False(view.Has("#EndedPrev"));
+
+        // A page beyond the last withdrawal says so, with the length of the list, and leads back.
+        foreach (var skip in new[] { 150, 5000, int.MaxValue })
+        {
+            (model, view) = await ListAsync(setup, skip: skip);
+            Assert.Empty(model.Ended);
+            Assert.True(model.Pager!.BeyondEnd);
+            Assert.False(view.Has("#PayoutsEnded") || view.Has("#PayoutsEmpty") || view.Has("#NoWithdrawals"));
+            Assert.Contains("There is no withdrawal this far back.", view.TextOf("#PayoutsBeyond"));
+            Assert.Equal("Total: 120", view.TextOf("#EndedRange"));
+            Assert.Empty(view.DeadEnds);
+        }
+        (model, view) = await PressAsync(setup, view, "#PayoutsBeyond a");
+        Assert.Equal(Newest(0, 50), Ids(model.Ended));
+    }
+
+    /// <summary>
+    /// Seven ended withdrawals on three days, in two assets and every end state, the newest being w7; two
+    /// of them (w2 and w4) were tries of the payout "payout-twice", whose third try (o2) is on its way; o1
+    /// is another payout's withdrawal that waits to be sent.
+    /// </summary>
+    private async Task MixedWithdrawalsAsync(Setup setup)
+    {
+        (PayoutWithdrawalState State, string Asset, DateTimeOffset At)[] made =
+        [
+            (PayoutWithdrawalState.Completed, "USDT", Day(10, 10)),
+            (PayoutWithdrawalState.Failed, "USDT", Day(10, 23, 30)),
+            (PayoutWithdrawalState.Refused, "USDC", Day(11, 0, 30)),
+            (PayoutWithdrawalState.NotSent, "USDT", Day(11, 12)),
+            (PayoutWithdrawalState.TakenBack, "USDC", Day(12, 9)),
+            (PayoutWithdrawalState.Duplicate, "USDT", Day(12, 20)),
+            (PayoutWithdrawalState.Completed, "USDC", Day(12, 21))
+        ];
+        await WithdrawalsAsync(setup, made.Length, Day(1), (i, row) =>
+        {
+            var (state, asset, at) = made[i - 1];
+            (row.Id, row.State, row.Asset) = ($"w{i}", state, asset);
+            row.CreatedAt = at.AddMinutes(-5);
+            row.UpdatedAt = at;
+            row.FinishedAt = at;
+            // Somebody has looked at the duplicate: it waits for nobody.
+            row.NotedAt = state == PayoutWithdrawalState.Duplicate ? at : null;
+            if (i is 2 or 4)
+                row.PayoutId = "payout-twice";
+        });
+        await WithdrawalsAsync(setup, 2, Day(13), (i, row) =>
+        {
+            NotEnded(row);
+            row.Id = $"o{i}";
+            if (i == 2)
+                row.PayoutId = "payout-twice";
+        }, name: "open");
+    }
+
+    [Fact]
+    public async Task Each_filter_narrows_the_ended_withdrawals_alone_and_together_and_the_ones_on_their_way_stay_listed()
+    {
+        var setup = await SetupAsync();
+        await MixedWithdrawalsAsync(setup);
+        async Task<string[]> ShownAsync(string? state = null, string? asset = null, string? payout = null, string? from = null, string? to = null,
+            string? tz = null)
+        {
+            var (model, view) = await ListAsync(setup, state, asset, payout, from, to, tz);
+            Assert.Equal(model.Ended.Count, model.Pager!.Total);
+            Assert.Equal(model.Ended.Count, view.Has("#PayoutsEnded") ? view.Count("#PayoutsEnded tbody tr") : 0);
+            // What has not ended is listed above whatever the ended ones are narrowed to.
+            Assert.Equal(["o1", "o2"], Ids(model.Open));
+            Assert.Equal(2, view.Count("#PayoutsOpen tbody tr"));
+            Assert.Equal(["USDC", "USDT"], model.Filter.Assets);
+            Assert.Empty(view.DeadEnds);
+            return Ids(model.Ended);
+        }
+
+        Assert.Equal(["w7", "w6", "w5", "w4", "w3", "w2", "w1"], await ShownAsync());
+        // The state it ended in.
+        Assert.Equal(["w7", "w1"], await ShownAsync(state: "Completed"));
+        Assert.Equal(["w2"], await ShownAsync(state: "Failed"));
+        Assert.Equal(["w3"], await ShownAsync(state: "Refused"));
+        Assert.Equal(["w4"], await ShownAsync(state: "NotSent"));
+        Assert.Equal(["w5"], await ShownAsync(state: "TakenBack"));
+        Assert.Equal(["w6"], await ShownAsync(state: "Duplicate"));
+        // The asset, one of those the store ever paid out.
+        Assert.Equal(["w7", "w5", "w3"], await ShownAsync(asset: "USDC"));
+        Assert.Equal(["w6", "w4", "w2", "w1"], await ShownAsync(asset: "USDT"));
+        // The days it ended on, which are days of the reader's time zone and of UTC when the browser named none.
+        Assert.Equal(["w7", "w6", "w5", "w4", "w3"], await ShownAsync(from: "2026-01-11"));
+        Assert.Equal(["w4", "w3", "w2", "w1"], await ShownAsync(to: "2026-01-11"));
+        Assert.Equal(["w4", "w3"], await ShownAsync(from: "2026-01-11", to: "2026-01-11"));
+        Assert.Equal(["w4", "w3", "w2"], await ShownAsync(from: "2026-01-11", to: "2026-01-11", tz: "Asia/Tokyo"));
+        Assert.Equal(["w4"], await ShownAsync(from: "2026-01-11", to: "2026-01-11", tz: "America/New_York"));
+        Assert.Equal(["w4", "w3"], await ShownAsync(from: "2026-01-11", to: "2026-01-11", tz: "Mars/Olympus_Mons"));
+        // The payout, by its id exactly as it is: every withdrawal of it, the one that has not ended first.
+        Assert.Equal(["o2", "w4", "w2"], await ShownAsync(payout: "payout-twice"));
+        Assert.Equal(["o2", "w4", "w2"], await ShownAsync(payout: "  payout-twice "));
+        Assert.Equal(["o1"], await ShownAsync(payout: "payout-open-00001"));
+        Assert.Equal(["w7"], await ShownAsync(payout: "payout-made-00007"));
+        Assert.Empty(await ShownAsync(payout: "payout-twic"));
+        Assert.Empty(await ShownAsync(payout: "PAYOUT-TWICE"));
+        Assert.Empty(await ShownAsync(payout: "payout-%"));
+        // Together.
+        Assert.Equal(["w7"], await ShownAsync(state: "Completed", asset: "USDC"));
+        Assert.Equal(["w7"], await ShownAsync(state: "Completed", asset: "USDC", from: "2026-01-12", to: "2026-01-12"));
+        Assert.Equal(["w2"], await ShownAsync(state: "Failed", asset: "USDT", to: "2026-01-10"));
+        Assert.Equal(["w2"], await ShownAsync(state: "Failed", payout: "payout-twice"));
+        Assert.Equal(["w4"], await ShownAsync(payout: "payout-twice", from: "2026-01-11"));
+        Assert.Equal(["w5", "w3"], await ShownAsync(asset: "USDC", to: "2026-01-12", tz: "Asia/Tokyo"));
+        Assert.Empty(await ShownAsync(state: "Refused", asset: "USDT"));
+        Assert.Empty(await ShownAsync(payout: "payout-twice", asset: "USDC"));
+
+        // The page says what it is showing when it shows one payout, and names the zone of its days.
+        var (_, one) = await ListAsync(setup, payout: "payout-twice", from: "2026-01-01", tz: "Asia/Tokyo");
+        Assert.Equal("Withdrawals of this payout", one.TextOf("#Ended h5"));
+        Assert.Equal("payout-twice", one.Attribute("#PayoutsPayout", "value"));
+        Assert.Equal(["Asia/Tokyo", "Asia/Tokyo"], one.TextsOf("#PayoutsFilter label span[timezone]"));
+        Assert.Equal("Asia/Tokyo", one.Attribute("#PayoutsZone", "value"));
+        var (_, every) = await ListAsync(setup);
+        Assert.Equal("Ended", every.TextOf("#Ended h5"));
+        Assert.Equal(["", ""], every.TextsOf("#PayoutsFilter label span[timezone]"));
+        Assert.Equal("", every.Attribute("#PayoutsZone", "value"));
+        Assert.NotNull(every.Attribute("#PayoutsZone", "timezone"));
+        Assert.Equal(["Every asset", "USDC", "USDT"], every.TextsOf("#PayoutsAsset option"));
+        Assert.Equal(["Every state", "Sent", "Failed", "Refused by the exchange", "Not sent", "Taken back", "Sent a second time"], every.TextsOf("#PayoutsState option"));
+    }
+
+    [Fact]
+    public async Task The_links_and_the_form_of_the_ended_withdrawals_carry_the_filters_and_a_changed_filter_starts_at_the_first_page()
+    {
+        var setup = await SetupAsync();
+        // 130 withdrawals, one a minute from 00:01 on the 10th; every third one failed, the others were sent.
+        var rows = await WithdrawalsAsync(setup, 130, Day(10), (i, row) => row.State = i % 3 == 0 ? PayoutWithdrawalState.Failed : PayoutWithdrawalState.Completed);
+        var sent = rows.Where(r => r.State == PayoutWithdrawalState.Completed).Select(r => r.Id).Reverse().ToArray();
+        Assert.Equal(87, sent.Length);
+
+        var (model, view) = await ListAsync(setup, state: "Completed", asset: "USDT", from: "2026-01-10", to: "2026-01-10", tz: "Europe/Istanbul");
+        Assert.Equal(sent.Take(50), Ids(model.Ended));
+        Assert.Equal("1 – 50, Total: 87", view.TextOf("#EndedRange"));
+        var next = ListAddresses.Of(view.Attribute("#EndedNext", "href"));
+        Assert.Equal(
+            new Dictionary<string, string>
+            {
+                ["state"] = "Completed", ["asset"] = "USDT", ["from"] = "2026-01-10", ["to"] = "2026-01-10", ["tz"] = "Europe/Istanbul", ["skip"] = "50"
+            },
+            next.Query);
+
+        (model, view) = await OpenAsync(setup, next);
+        Assert.Equal(sent.Skip(50), Ids(model.Ended));
+        Assert.Equal("51 – 87, Total: 87", view.TextOf("#EndedRange"));
+        var prev = ListAddresses.Of(view.Attribute("#EndedPrev", "href"));
+        Assert.Equal(next.Query.Where(pair => pair.Key != "skip").OrderBy(pair => pair.Key), prev.Query.OrderBy(pair => pair.Key));
+        Assert.All(view.Parts("#EndedSizes a"), size =>
+        {
+            var address = ListAddresses.Of(size.Attribute("href"));
+            Assert.Equal(("Completed", "USDT", "Europe/Istanbul", 50), (address.Text("state"), address.Text("asset"), address.Text("tz"), address.Number("skip")));
+        });
+
+        // The form shows what the list is narrowed to; sent as it is, it asks for the same list from its
+        // first page, because it has no field for the page.
+        var form = view.Part("#PayoutsFilter");
+        Assert.Equal("Sent", form.TextOf("#PayoutsState option[selected]"));
+        Assert.Equal("USDT", form.TextOf("#PayoutsAsset option[selected]"));
+        Assert.Equal(("2026-01-10", "2026-01-10"), (form.Attribute("#PayoutsFrom", "value"), form.Attribute("#PayoutsTo", "value")));
+        var same = ListAddresses.Sent(form);
+        Assert.Equal(prev.Query.Append(new("payout", "")).OrderBy(pair => pair.Key), same.Query.OrderBy(pair => pair.Key));
+        Assert.Equal(PayoutPages.EndedFragment, same.Fragment);
+        // Sent with another state, it shows that state's first page and keeps every other filter.
+        (model, view) = await OpenAsync(setup, ListAddresses.Sent(form, ("state", "Failed")));
+        Assert.Equal(0, model.Pager!.Skip);
+        Assert.Equal(rows.Where(r => r.State == PayoutWithdrawalState.Failed).Select(r => r.Id).Reverse(), Ids(model.Ended));
+        Assert.Equal("Failed", view.TextOf("#PayoutsState option[selected]"));
+        Assert.Equal("USDT", view.TextOf("#PayoutsAsset option[selected]"));
+        // Sent with a payout's id, it shows that payout's withdrawal if the other filters let it through.
+        (model, view) = await OpenAsync(setup, ListAddresses.Sent(form, ("payout", "payout-made-00001")));
+        Assert.Equal(["made-00001"], Ids(model.Ended));
+        Assert.Empty(view.DeadEnds);
+
+        // "Clear filters" drops them all and keeps the size of the page.
+        (model, view) = await ListAsync(setup, state: "Failed", count: 100);
+        Assert.Equal($"{ListPath}?count=100#Ended", view.Attribute("#PayoutsClear", "href"));
+        (model, view) = await PressAsync(setup, view, "#PayoutsClear");
+        Assert.False(model.Filter.Asked);
+        Assert.Equal(100, model.Ended.Count);
+        Assert.Equal("1 – 100, Total: 130", view.TextOf("#EndedRange"));
+        Assert.False(view.Has("#PayoutsClear"));
+        Assert.False(view.Has("#PayoutsFilter option[selected]"));
+    }
+
+    [Fact]
+    public async Task What_the_address_of_the_list_asks_for_and_cannot_be_read_narrows_nothing_and_a_day_that_is_none_is_told_beside_its_field()
+    {
+        var setup = await SetupAsync();
+        await MixedWithdrawalsAsync(setup);
+        string[] all = ["w7", "w6", "w5", "w4", "w3", "w2", "w1"];
+
+        // A state no withdrawal ends in or there is none of, an asset the store never paid out, a payout id
+        // longer than any, a list there is none of, and whatever else an address can be made to say.
+        foreach (var (state, asset, payout, show) in new (string?, string?, string?, string?)[]
+                 {
+                     ("Queued", null, null, null), ("Unknown", null, null, null), ("Sent", null, null, null), ("completed", null, null, null),
+                     ("5", null, null, null), ("Completed,Failed", null, null, null), ("<script>", null, null, null), (" ", null, null, null),
+                     (null, "usdt", null, null), (null, "DOGE", null, null), (null, "' OR 1=1 --", null, null), (null, new string('A', 5000), null, null),
+                     (null, null, new string('p', 129), null), (null, null, "   ", null), (null, null, "payout-twice\0", null),
+                     (null, null, "payout\ud83d", null), ("Failed\0", "USDT\0", "\0", "open\0"),
+                     (null, null, null, "everything"), (null, null, null, "Open"), (null, null, null, ""),
+                     ("", "", "", "")
+                 })
+        {
+            var (model, view) = await ListAsync(setup, state, asset, payout, show: show);
+            Assert.Equal(all, Ids(model.Ended));
+            Assert.False(model.Filter.Active || model.ShowsOpen);
+            Assert.False(view.Has("#PayoutsFilter option[selected]"));
+            Assert.DoesNotContain("<script>", view.Html);
+            Assert.Empty(view.DeadEnds);
+        }
+
+        // A state is read by its name: the number it is kept under is not one.
+        for (var number = -1; number <= 12; number++)
+        {
+            var (model, _) = await ListAsync(setup, state: number.ToString());
+            Assert.Equal(all, Ids(model.Ended));
+            Assert.False(model.Filter.Active);
+        }
+
+        // A payout id is looked for as it is written, whatever is written: it finds nothing, and breaks nothing.
+        foreach (var payout in new[] { "' OR 1=1 --", "<script>alert(1)</script>", "%", "_", "\\", new string('p', 128), "payout twice" })
+        {
+            var (model, view) = await ListAsync(setup, payout: payout);
+            Assert.Empty(model.Ended);
+            Assert.True(view.Has("#PayoutsEmpty"));
+            Assert.DoesNotContain("<script>", view.Html);
+        }
+
+        // A first day that is no day narrows nothing; the last day still does. The field keeps what was
+        // typed and says what is wrong with it.
+        var (wrong, page) = await ListAsync(setup, from: "yesterday", to: "2026-01-11", count: 100);
+        Assert.Equal(["w4", "w3", "w2", "w1"], Ids(wrong.Ended));
+        Assert.Equal(DayRangeViewModel.NotADayText, page.TextOf("#PayoutsFromError"));
+        Assert.Equal("yesterday", page.Attribute("#PayoutsFrom", "value"));
+        Assert.Contains("is-invalid", page.Attribute("#PayoutsFrom", "class"));
+        Assert.False(page.Has("#PayoutsToError"));
+        // A link to another page does not carry what could not be read.
+        Assert.Equal($"{ListPath}?to=2026-01-11#Ended", page.Parts("#EndedSizes a").First().Attribute("href"));
+        Assert.True(page.Has("#PayoutsClear"));
+
+        foreach (var day in new[] { "2026-02-30", "11.01.2026", "2026-1-11", "0000-00-00", new string('9', 400) })
+        {
+            (wrong, page) = await ListAsync(setup, from: day, to: day);
+            Assert.Equal(all, Ids(wrong.Ended));
+            Assert.Equal(DayRangeViewModel.NotADayText, page.TextOf("#PayoutsFromError"));
+            Assert.Equal(DayRangeViewModel.NotADayText, page.TextOf("#PayoutsToError"));
+            // Nothing narrows the list, and what was typed can still be cleared.
+            Assert.True(page.Has("#PayoutsClear"));
+        }
+        (wrong, page) = await ListAsync(setup, from: "2026-01-11\0", to: "\0", tz: "Asia/Tokyo\0");
+        Assert.Equal(all, Ids(wrong.Ended));
+        Assert.Equal("UTC", wrong.Filter.Days.TimeZone);
+        (wrong, page) = await ListAsync(setup, from: "2026-01-12", to: "2026-01-10");
+        Assert.Equal(["w7", "w6", "w5"], Ids(wrong.Ended));
+        Assert.Equal(DayRangeViewModel.BeforeFirstDayText, page.TextOf("#PayoutsToError"));
+        Assert.False(page.Has("#PayoutsFromError"));
+    }
+
+    [Fact]
+    public async Task Filters_that_no_ended_withdrawal_matches_say_so_and_offer_to_clear_them()
+    {
+        var setup = await SetupAsync();
+        await MixedWithdrawalsAsync(setup);
+
+        var (model, view) = await ListAsync(setup, state: "Refused", asset: "USDT", count: 100);
+        Assert.Empty(model.Ended);
+        Assert.Equal(0, model.Pager!.Total);
+        Assert.True(model.Any);
+        Assert.False(view.Has("#PayoutsEnded") || view.Has("#NoWithdrawals") || view.Has("#PayoutsBeyond"));
+        Assert.Contains("No withdrawal matches these filters.", view.TextOf("#PayoutsEmpty"));
+        // The form is still there with what was chosen, and what has not ended is still listed.
+        Assert.Equal("Refused by the exchange", view.TextOf("#PayoutsState option[selected]"));
+        Assert.Equal(2, view.Count("#PayoutsOpen tbody tr"));
+        Assert.Equal($"{ListPath}?count=100#Ended", view.Attribute("#PayoutsEmpty a", "href"));
+        Assert.Empty(view.DeadEnds);
+        (model, view) = await PressAsync(setup, view, "#PayoutsEmpty a");
+        Assert.Equal(7, model.Ended.Count);
+        Assert.False(view.Has("#PayoutsEmpty"));
+
+        // The same on a later page of a narrowed list that has no withdrawal at all.
+        (_, view) = await ListAsync(setup, state: "Refused", asset: "USDT", skip: 50);
+        Assert.True(view.Has("#PayoutsEmpty"));
+        Assert.False(view.Has("#PayoutsBeyond"));
+
+        // A store whose withdrawals have all not ended yet shows them and no filter over nothing...
+        await database.ExecuteAsync($"DELETE FROM \"{S}\".\"PayoutWithdrawals\" WHERE \"FinishedAt\" IS NOT NULL");
+        (model, view) = await ListAsync(setup);
+        Assert.True(model.Any);
+        Assert.True(view.Has("#PayoutsOpen"));
+        Assert.False(view.Has("#Ended") || view.Has("#PayoutsFilter") || view.Has("#NoWithdrawals"));
+        // ...unless the address asks for something: a payout that is on its way is found by its id.
+        (model, view) = await ListAsync(setup, payout: "payout-twice");
+        Assert.Equal(["o2"], Ids(model.Ended));
+        Assert.Equal("Waits to be sent", view.TextOf("#PayoutsEnded .badge"));
+        Assert.Equal("", view.Parts("#PayoutsEnded tbody td")[1].Text);
+
+        // A store without any withdrawal says that whatever the address asks for.
+        await database.ExecuteAsync($"DELETE FROM \"{S}\".\"PayoutWithdrawals\"");
+        foreach (var (state, show, skip) in new (string?, string?, int)[] { (null, null, 0), ("Failed", null, 0), (null, "open", 0), (null, null, 50) })
+        {
+            (model, view) = await ListAsync(setup, state: state, show: show, skip: skip);
+            Assert.False(model.Any || model.Refreshes);
+            Assert.True(view.Has("#NoWithdrawals"));
+            Assert.False(view.Has("#Ended") || view.Has("#Open") || view.Has("#PayoutsFilter"));
+            Assert.Empty(view.DeadEnds);
+        }
+    }
+
+    [Fact]
+    public async Task The_withdrawals_that_have_not_ended_are_shown_up_to_a_bound_and_the_rest_is_counted_and_paged_on_request()
+    {
+        var setup = await SetupAsync();
+        // 130 withdrawals that wait to be sent, the oldest first in the list, and 3 that ended.
+        var open = await WithdrawalsAsync(setup, 130, Day(10), (_, row) => NotEnded(row), name: "open");
+        await WithdrawalsAsync(setup, 3, Day(9));
+        var ids = open.Select(r => r.Id).ToArray();
+
+        var (model, view) = await ListAsync(setup, state: "Completed");
+        Assert.Equal(PayoutPages.OpenLength, model.Open.Count);
+        Assert.Equal(ids.Take(100), Ids(model.Open));
+        Assert.Equal(30, model.OpenMore);
+        Assert.Equal(100, view.Count("#PayoutsOpen tbody tr"));
+        Assert.StartsWith("30 more have not ended. These are the oldest.", view.TextOf("#PayoutsOpenMore"));
+        Assert.Equal("Page through all of them", view.TextOf("#PayoutsOpenMore a"));
+        Assert.Equal($"{ListPath}?show=open#Open", view.Attribute("#PayoutsOpenMore a", "href"));
+        Assert.Equal(3, model.Ended.Count);
+        Assert.False(model.ShowsOpen);
+        Assert.Empty(view.DeadEnds);
+
+        // All of them, a page at a time, the oldest first, with their exact number.
+        (model, view) = await PressAsync(setup, view, "#PayoutsOpenMore a", PayoutPages.OpenFragment);
+        Assert.True(model.ShowsOpen);
+        Assert.Equal(ids.Take(50), Ids(model.Open));
+        Assert.Empty(model.Ended);
+        Assert.Equal("Not ended", view.TextOf("#Open h5"));
+        Assert.Equal("1 – 50, Total: 130", view.TextOf("#OpenRange"));
+        Assert.Equal($"{ListPath}?show=open&skip=50#Open", view.Attribute("#OpenNext", "href"));
+        Assert.Equal(["50", "100"], view.TextsOf("#OpenSizes a"));
+        Assert.Equal(["Account", "State", "What it says"], view.TextsOf("#PayoutsOpen thead th").Skip(1));
+        Assert.Equal(1, view.Count(".switch-time-format"));
+        Assert.False(view.Has("#Ended") || view.Has("#PayoutsFilter") || view.Has("#PayoutsOpenMore"));
+        Assert.Equal(ListPath, view.Attribute("#PayoutsBackToEnded", "href"));
+        Assert.Empty(view.DeadEnds);
+        (model, view) = await PressAsync(setup, view, "#OpenNext", PayoutPages.OpenFragment);
+        Assert.Equal(ids.Skip(50).Take(50), Ids(model.Open));
+        Assert.Equal("51 – 100, Total: 130", view.TextOf("#OpenRange"));
+        (model, view) = await PressAsync(setup, view, "#OpenNext", PayoutPages.OpenFragment);
+        Assert.Equal(ids.Skip(100), Ids(model.Open));
+        Assert.Equal("101 – 130, Total: 130", view.TextOf("#OpenRange"));
+        Assert.False(view.Has("#OpenNext"));
+        Assert.Equal($"{ListPath}?show=open&skip=50#Open", view.Attribute("#OpenPrev", "href"));
+        (model, view) = await PressAsync(setup, view, "#OpenPrev", PayoutPages.OpenFragment);
+        Assert.Equal(ids.Skip(50).Take(50), Ids(model.Open));
+        // In another size, from the same place.
+        (model, view) = await OpenAsync(setup, ListAddresses.Of(view.Parts("#OpenSizes a").Single(a => a.Text == "100").Attribute("href")), PayoutPages.OpenFragment);
+        Assert.Equal(ids.Skip(50).Take(80), Ids(model.Open));
+        Assert.Equal("51 – 130, Total: 130", view.TextOf("#OpenRange"));
+
+        // Beyond the last one the page says so and leads back; the way back to the ended ones is always there.
+        (model, view) = await ListAsync(setup, show: "open", skip: 500);
+        Assert.Empty(model.Open);
+        Assert.Contains("There is no withdrawal this far back.", view.TextOf("#PayoutsOpenBeyond"));
+        Assert.Equal("Total: 130", view.TextOf("#OpenRange"));
+        Assert.Empty(view.DeadEnds);
+        (model, view) = await PressAsync(setup, view, "#PayoutsOpenBeyond a", PayoutPages.OpenFragment);
+        Assert.Equal(ids.Take(50), Ids(model.Open));
+        var (back, backView) = await OpenAsync(setup, ListAddresses.Of(view.Attribute("#PayoutsBackToEnded", "href")), part: "");
+        Assert.False(back.ShowsOpen);
+        Assert.Equal(3, back.Ended.Count);
+        Assert.True(backView.Has("#PayoutsOpenMore"));
+
+        // Exactly as many as the bound are all shown, and nothing more is offered.
+        await database.ExecuteAsync($"DELETE FROM \"{S}\".\"PayoutWithdrawals\" WHERE \"Id\" > 'open-00100' AND \"Id\" LIKE 'open-%'");
+        (model, view) = await ListAsync(setup);
+        Assert.Equal((100, 0), (model.Open.Count, model.OpenMore));
+        Assert.False(view.Has("#PayoutsOpenMore"));
+
+        // Once every withdrawal has ended the list of the ones that have not says so.
+        await database.ExecuteAsync($"DELETE FROM \"{S}\".\"PayoutWithdrawals\" WHERE \"Id\" LIKE 'open-%'");
+        (model, view) = await ListAsync(setup, show: "open");
+        Assert.Empty(model.Open);
+        Assert.Equal("Every withdrawal has ended.", view.TextOf("#PayoutsOpenEmpty"));
+        Assert.False(model.Refreshes);
+        Assert.Empty(view.DeadEnds);
+        (_, view) = await ListAsync(setup);
+        Assert.False(view.Has("#Open"));
+    }
+
+    /// <summary>Makes a row one the exchange gave no answer for <paramref name="ago"/> before now: after five minutes it waits for a person.</summary>
+    private static Action<int, PayoutWithdrawalData> NoAnswer(DateTimeOffset now, TimeSpan ago) => (i, row) =>
+    {
+        NotEnded(row);
+        row.State = PayoutWithdrawalState.Unknown;
+        row.RequestedAt = now - ago;
+        row.CreatedAt = now - ago - TimeSpan.FromMinutes(1000 - i);
+        row.LookupUntil = now.AddDays(1);
+    };
+
+    [Fact]
+    public async Task What_needs_a_person_is_listed_up_to_a_bound_the_decisions_first_and_the_rest_is_counted()
+    {
+        var setup = await SetupAsync();
+        var now = setup.Host.Time.Now;
+        // 60 withdrawals without an answer for ten minutes, 5 duplicates nobody noted, and others that need nobody.
+        var deciding = await WithdrawalsAsync(setup, 60, now, NoAnswer(now, TimeSpan.FromMinutes(10)), name: "ask");
+        var unnoted = await WithdrawalsAsync(setup, 5, now.AddDays(-30), (_, row) => row.State = PayoutWithdrawalState.Duplicate, name: "dup");
+        await WithdrawalsAsync(setup, 20, now.AddDays(-20));
+        await WithdrawalsAsync(setup, 4, now, NoAnswer(now, TimeSpan.FromMinutes(2)), name: "young");
+
+        var (model, view) = await ListAsync(setup);
+        Assert.Equal(PayoutPages.NeedsYouLength, model.NeedsYou.Count);
+        // The oldest decisions first: a duplicate, which only has to be noted, waits behind every one of them.
+        Assert.Equal(deciding.OrderBy(r => r.CreatedAt).Take(50).Select(r => r.Id), Ids(model.NeedsYou));
+        Assert.Equal(15, model.NeedsYouMore);
+        Assert.Equal(50, view.Count("#NeedsYou li"));
+        Assert.Equal("15 more need you. They are listed here, the oldest first, as these are dealt with.", view.TextOf("#NeedsYouMore"));
+        // Four are on their way and may still be answered: the page keeps loading itself.
+        Assert.True(model.Refreshes);
+        Assert.Empty(view.DeadEnds);
+
+        // The same count on every list of the page.
+        (model, _) = await ListAsync(setup, show: "open", skip: 50);
+        Assert.Equal((50, 15), (model.NeedsYou.Count, model.NeedsYouMore));
+        (model, _) = await ListAsync(setup, state: "Failed");
+        Assert.Equal((50, 15), (model.NeedsYou.Count, model.NeedsYouMore));
+
+        // With 48 decisions left, two of the duplicates fit, the oldest first, and three are counted.
+        await database.ExecuteAsync($"DELETE FROM \"{S}\".\"PayoutWithdrawals\" WHERE \"Id\" LIKE 'ask-%' AND \"Id\" > 'ask-00048'");
+        (model, view) = await ListAsync(setup);
+        Assert.Equal([.. deciding.Take(48).OrderBy(r => r.CreatedAt).Select(r => r.Id), unnoted[0].Id, unnoted[1].Id], Ids(model.NeedsYou));
+        Assert.Equal(3, model.NeedsYouMore);
+        Assert.StartsWith("3 more need you.", view.TextOf("#NeedsYouMore"));
+
+        // Once all of them fit, nothing more is said.
+        await database.ExecuteAsync($"DELETE FROM \"{S}\".\"PayoutWithdrawals\" WHERE \"Id\" LIKE 'ask-%' AND \"Id\" > 'ask-00045'");
+        (model, view) = await ListAsync(setup);
+        Assert.Equal((50, 0), (model.NeedsYou.Count, model.NeedsYouMore));
+        Assert.False(view.Has("#NeedsYouMore"));
+        // And a store whose withdrawals all wait for a person has nothing to load itself again for.
+        await database.ExecuteAsync($"DELETE FROM \"{S}\".\"PayoutWithdrawals\" WHERE \"Id\" LIKE 'young-%'");
+        (model, view) = await ListAsync(setup);
+        Assert.False(model.Refreshes);
+        Assert.Null(ListAddresses.Refresh(view));
+    }
+
+    [Fact]
+    public async Task What_the_database_is_asked_for_as_needing_a_person_is_what_the_rules_for_one_withdrawal_say()
+    {
+        var setup = await SetupAsync();
+        var now = setup.Host.Time.Now;
+        // Every state, with every kind of age, mark and note that decides whether a withdrawal needs a
+        // person; no age is nearer than a minute to the moment it starts to count.
+        var rows = new List<PayoutWithdrawalData>();
+        var stores = 0;
+        foreach (var state in Enum.GetValues<PayoutWithdrawalState>())
+        foreach (var requested in new TimeSpan?[] { null, TimeSpan.FromMinutes(4), TimeSpan.FromMinutes(6), TimeSpan.FromHours(25) })
+        foreach (var absent in new TimeSpan?[] { null, TimeSpan.FromMinutes(30), TimeSpan.FromHours(2) })
+        foreach (var lookupUntil in new TimeSpan?[] { null, TimeSpan.FromMinutes(-1), TimeSpan.FromHours(1) })
+        foreach (var synced in new[] { null, PayoutWithdrawals.InProgressMark, PayoutWithdrawals.CompletedMark, PayoutWithdrawals.CancelledMark })
+        foreach (var noted in new[] { false, true })
+        foreach (var (raw, error) in new (string?, string?)[] { (null, null), (SettlementBooking.LeftByPersonStatus, "Only 3 USDT left the account."), (SettlementBooking.LeftByPersonStatus, null), ("done", "said") })
+        foreach (var (mode, fee) in new (PayoutFeeMode, decimal?)[] { (PayoutFeeMode.OnTop, 2m), (PayoutFeeMode.FromAmount, null), (PayoutFeeMode.FromAmount, 1m), (PayoutFeeMode.FromAmount, 2m) })
+        {
+            var i = rows.Count;
+            if (i % 50 == 0)
+                stores++;
+            rows.Add(new PayoutWithdrawalData
+            {
+                Id = $"rule-{i:D6}", PayoutId = $"payout-rule-{i:D6}", StoreId = $"store-rule-{stores:D4}", AccountId = setup.Account.Id,
+                AccountKey = setup.Account.AccountKey, HoldKey = setup.Account.AccountKey, Asset = "USDT", NetworkId = "tron", Chain = "TRX",
+                Address = TronAddress, PayoutAmount = 25m, RequestAmount = 25m, ConfirmedFee = 1m, FeeMode = mode, ClientId = $"client-rule-{i:D6}",
+                State = state, SyncedState = synced, RawStatus = raw, Error = error, Fee = fee, StartedBy = User,
+                RequestedAt = now - requested, AbsentSeenAt = now - absent, LookupUntil = now + lookupUntil, NotedAt = noted ? now : null,
+                // Not in the order of the ids, so that "the oldest first" is told by the time alone.
+                CreatedAt = now.AddDays(-2).AddSeconds(i * 7919 % 86_400), UpdatedAt = now,
+                FinishedAt = state is PayoutWithdrawalState.Created or PayoutWithdrawalState.Queued or PayoutWithdrawalState.Sending
+                    or PayoutWithdrawalState.Accepted or PayoutWithdrawalState.Unknown ? null : now
+            });
+        }
+        await using (var db = database.CreateContext())
+        {
+            db.PayoutWithdrawals.AddRange(rows);
+            await db.SaveChangesAsync();
+        }
+        // The page reads the clock of the database, which the test's clock was set from a moment ago.
+        var read = new DateTimeOffset(DateTime.SpecifyKind(await database.ScalarAsync<DateTime>("SELECT now()"), DateTimeKind.Utc));
+        Assert.InRange(read - now, TimeSpan.Zero, TimeSpan.FromSeconds(50));
+
+        var pages = setup.Host.Get<PayoutPages>();
+        var needing = 0;
+        foreach (var store in rows.GroupBy(r => r.StoreId))
+        {
+            var decisions = store.Where(r => PayoutWithdrawals.NeedsDecision(r, read) is not null).OrderBy(r => r.CreatedAt).ThenBy(r => r.Id, StringComparer.Ordinal);
+            var notes = store.Where(r => PayoutWithdrawals.NeedsDecision(r, read) is null && PayoutWithdrawals.NeedsPerson(r, read))
+                .OrderBy(r => r.CreatedAt).ThenBy(r => r.Id, StringComparer.Ordinal);
+            string[] expected = [.. decisions.Select(r => r.Id), .. notes.Select(r => r.Id)];
+            needing += expected.Length;
+
+            var model = await pages.ReadListAsync(store.Key);
+            Assert.Equal(expected, Ids(model.NeedsYou));
+            Assert.Equal(0, model.NeedsYouMore);
+            Assert.All(model.NeedsYou, row => Assert.True(row.NeedsPerson));
+            // The short list of the Settlement page counts the same rows, and lists the first of them.
+            await using var db = database.CreateContext();
+            var part = await PayoutPages.ReadShortListAsync(db, store.Key);
+            Assert.Equal(expected.Take(PayoutPages.ShortLength), Ids(part.NeedsYou));
+            Assert.Equal(expected.Length - part.NeedsYou.Count, part.NeedsYouMore);
+        }
+        // The rows held both kinds, and rows that need nobody.
+        Assert.InRange(needing, 1000, rows.Count - 1000);
+        Assert.Contains(rows, r => PayoutWithdrawals.NeedsDecision(r, read) is not null && PayoutWithdrawals.Difference(r, "") is not null && r.NotedAt is null);
+    }
+
+    [Fact]
+    public async Task The_page_loads_itself_again_as_the_list_it_is_with_its_filters_its_page_and_its_size()
+    {
+        var setup = await SetupAsync();
+        await WithdrawalsAsync(setup, 130, Day(10), (i, row) => row.Asset = i % 2 == 0 ? "USDC" : "USDT");
+        await WithdrawalsAsync(setup, 120, Day(13), (_, row) => NotEnded(row), name: "open");
+
+        // The plain list loads itself again as the plain list.
+        var (model, view) = await ListAsync(setup);
+        Assert.True(model.Refreshes);
+        var again = Assert.NotNull(ListAddresses.Refresh(view));
+        Assert.Equal(15, again.Seconds);
+        Assert.Equal((ListPath, 0, ""), (again.Address.Path, again.Address.Query.Count, again.Address.Fragment));
+
+        // A narrowed list on its second page in another size: the same list, page and size.
+        (model, view) = await ListAsync(setup, state: "Completed", asset: "USDC", from: "2026-01-10", to: "2026-01-10", tz: "Asia/Tokyo", skip: 50, count: 100);
+        again = Assert.NotNull(ListAddresses.Refresh(view));
+        Assert.Equal(15, again.Seconds);
+        Assert.Equal(
+            new Dictionary<string, string>
+            {
+                ["state"] = "Completed", ["asset"] = "USDC", ["from"] = "2026-01-10", ["to"] = "2026-01-10", ["tz"] = "Asia/Tokyo", ["skip"] = "50",
+                ["count"] = "100"
+            }.OrderBy(pair => pair.Key),
+            again.Address.Query.OrderBy(pair => pair.Key));
+        // No part of the page is named: an address that differs only in that would scroll and load nothing.
+        Assert.Equal("", again.Address.Fragment);
+        var (reloaded, _) = await OpenAsync(setup, again.Address, part: "");
+        Assert.Equal(Ids(model.Ended), Ids(reloaded.Ended));
+        Assert.Equal((50, 100), (reloaded.Pager!.Skip, reloaded.Pager.Count));
+        Assert.Equal("USDC", reloaded.Filter.Asset);
+
+        // The payout somebody is watching.
+        (_, view) = await ListAsync(setup, payout: "payout-open-00007");
+        again = Assert.NotNull(ListAddresses.Refresh(view));
+        Assert.Equal("payout-open-00007", Assert.Single(again.Address.Query).Value);
+
+        // The list of the ones that have not ended, on its third page.
+        (model, view) = await ListAsync(setup, show: "open", skip: 100);
+        again = Assert.NotNull(ListAddresses.Refresh(view));
+        Assert.Equal(new Dictionary<string, string> { ["show"] = "open", ["skip"] = "100" }.OrderBy(pair => pair.Key), again.Address.Query.OrderBy(pair => pair.Key));
+        (reloaded, _) = await OpenAsync(setup, again.Address, part: "");
+        Assert.True(reloaded.ShowsOpen);
+        Assert.Equal(Ids(model.Open), Ids(reloaded.Open));
+
+        // What could not be read is not asked for again every fifteen seconds.
+        (_, view) = await ListAsync(setup, state: "nonsense", from: "never", skip: -5, count: 7);
+        again = Assert.NotNull(ListAddresses.Refresh(view));
+        Assert.Empty(again.Address.Query);
+    }
+
+    [Fact]
+    public async Task The_Settlement_page_shows_the_first_withdrawals_of_each_list_counts_the_rest_and_links_to_the_whole_list()
+    {
+        var setup = await SetupAsync();
+        setup.Host.Stores.Users[Store] = new Dictionary<string, string> { [Pages.UserId] = "payer@example.com", [User] = "owner@example.com" };
+        var now = setup.Host.Time.Now;
+        var open = await WithdrawalsAsync(setup, 30, Day(13), (_, row) => NotEnded(row), name: "open");
+        var ended = await WithdrawalsAsync(setup, 30, Day(10));
+        var deciding = await WithdrawalsAsync(setup, 25, now, NoAnswer(now, TimeSpan.FromMinutes(10)), name: "ask");
+        async Task<(SettlementPageViewModel Model, RenderedView View)> SettlementAsync(bool mayManagePayouts = true, int skip = 0, string? state = null)
+        {
+            var controller = Pages.Arm(new UIExchangePaySettlementController(setup.Host.Get<SettlementOverview>(), setup.Host.Get<SettlementDecisions>(),
+                setup.Host.Get<SettlementLedger>(), new PlainLocalizer()), Store);
+            if (!mayManagePayouts)
+                ViewRenderer.Refuse(controller.HttpContext, Policies.CanManagePayouts);
+            var result = await controller.Settlement(state: state, skip: skip);
+            return (Pages.Model<SettlementPageViewModel>(result),
+                await ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePaySettlementController.Settlement), result));
+        }
+
+        var (model, view) = await SettlementAsync();
+        var payouts = Assert.IsType<PayoutWithdrawalsViewModel>(model.Payouts);
+        Assert.True(payouts.Short);
+        // "Needs you" lists the ten oldest and counts the others in the database.
+        Assert.Equal(deciding.OrderBy(r => r.CreatedAt).Take(10).Select(r => r.Id), model.NeedsYou.Where(n => n.Kind == NeedsYouKind.Payout).Select(n => n.PayoutWithdrawalId));
+        Assert.Equal(15, model.MorePayoutsNeedYou);
+        Assert.Equal(11, view.Count("#NeedsYou li"));
+        Assert.Equal("More payout withdrawals need you than are listed here.", view.TextOf("#MorePayoutsNeedYou span"));
+        Assert.Equal("15 more on the payouts page", view.TextOf("#MorePayoutsNeedYou a"));
+        Assert.Equal($"{ListPath}#NeedsYou", view.Attribute("#MorePayoutsNeedYou a", "href"));
+        // The part "Payout withdrawals": the first ten of what has not ended, the ten that ended last.
+        Assert.Equal(PayoutPages.ShortLength, payouts.Open.Count);
+        Assert.Equal(45, payouts.OpenMore);
+        Assert.Equal(10, view.Count("#PayoutsOpen tbody tr"));
+        Assert.StartsWith("45 more have not ended. These are the oldest.", view.TextOf("#PayoutsOpenMore"));
+        Assert.Equal($"{ListPath}?show=open#Open", view.Attribute("#PayoutsOpenMore a", "href"));
+        Assert.Equal(ended.AsEnumerable().Reverse().Take(10).Select(r => r.Id), Ids(payouts.Ended));
+        Assert.Equal(10, view.Count("#PayoutsEnded tbody tr"));
+        Assert.Equal("These are the first of each list.", view.TextOf("#PayoutsAll span"));
+        Assert.Equal("All payout withdrawals", view.TextOf("#PayoutsAll a"));
+        Assert.Equal(ListPath, view.Attribute("#PayoutsAll a", "href"));
+        // It is a part of another page: no filter, no pager and no second switch of the dates.
+        Assert.False(view.Has("#PayoutsFilter") || view.Has("#EndedPager") || view.Has("#OpenPager"));
+        Assert.False(view.Has("#PayoutsOpen .switch-time-format") || view.Has("#PayoutsEnded .switch-time-format"));
+        Assert.True(view.Count(".switch-time-format") <= 1);
+        Assert.Empty(view.DeadEnds);
+        Assert.NotEmpty(open);
+
+        // The page of the runs and its filters change nothing about this part.
+        var (other, otherView) = await SettlementAsync(skip: 50, state: "Failed");
+        Assert.Equal(Ids(payouts.Ended), Ids(other.Payouts!.Ended));
+        Assert.Equal(15, other.MorePayoutsNeedYou);
+        Assert.Equal(view.TextOf("#PayoutsAll"), otherView.TextOf("#PayoutsAll"));
+
+        // A person who may not manage payouts reads the counts and gets no link.
+        (_, view) = await SettlementAsync(mayManagePayouts: false);
+        Assert.False(view.Has("#MorePayoutsNeedYou a") || view.Has("#PayoutsOpenMore a") || view.Has("#PayoutsAll a"));
+        Assert.Contains("15 more, for a person who may manage payouts", view.TextOf("#MorePayoutsNeedYou"));
+        Assert.StartsWith("45 more have not ended.", view.TextOf("#PayoutsOpenMore"));
+        Assert.Contains("The whole list is for a person who may manage payouts.", view.TextOf("#PayoutsAll"));
+        Assert.Empty(view.DeadEnds);
+
+        // With no more than fit, nothing is counted and the link to the whole list stays.
+        await database.ExecuteAsync($"DELETE FROM \"{S}\".\"PayoutWithdrawals\" WHERE \"Id\" > 'ask-00010' AND \"Id\" LIKE 'ask-%'");
+        await database.ExecuteAsync($"DELETE FROM \"{S}\".\"PayoutWithdrawals\" WHERE \"Id\" LIKE 'open-%'");
+        (model, view) = await SettlementAsync();
+        Assert.Equal(0, model.MorePayoutsNeedYou);
+        Assert.Equal(10, view.Count("#NeedsYou li"));
+        Assert.False(view.Has("#MorePayoutsNeedYou") || view.Has("#PayoutsOpenMore"));
+        Assert.True(view.Has("#PayoutsAll a"));
+    }
+
     [Fact]
     public async Task The_payout_pages_ask_for_the_right_to_manage_payouts_and_hide_the_settings_tabs_from_who_lacks_them()
     {

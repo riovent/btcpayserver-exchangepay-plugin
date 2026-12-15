@@ -629,11 +629,19 @@ public sealed class AccountService(
     internal const string InvoiceHoldsReceivingAccountText = "An invoice still holds this account. Make it a main account once no invoice holds it.";
     internal const string TransferToMainOpenText = "A transfer to this account is planned or has not arrived yet. Change its role once it has arrived.";
 
+    // The two texts below are shown where a role is refused for a reason the person cannot see on the page:
+    // the other account may be in another store. They say what could not be told and what is left to do.
     internal static string MainMayAlsoReceiveText(string exchangeName) =>
-        $"An account at {exchangeName} receives payments on this server, and the plugin can't tell whether it is the same exchange account as this one. A main account must never receive payments.";
+        $"An account at {exchangeName} receives payments on this server, and the plugin can't tell whether it is the same exchange account as this one: " +
+        $"{exchangeName} did not name the account behind the key of at least one of the two. A main account must never receive payments, " +
+        $"so while the two can't be told apart this one can't be a main account. " +
+        $"Use an account at another exchange as the main account, or remove the {exchangeName} account that receives payments first.";
 
     internal static string ReceiveMayAlsoBeMainText(string exchangeName) =>
-        $"An account at {exchangeName} is a main account on this server, and the plugin can't tell whether it is the same exchange account as this one. A main account must never receive payments.";
+        $"An account at {exchangeName} is a main account on this server, and the plugin can't tell whether it is the same exchange account as this one: " +
+        $"{exchangeName} did not name the account behind the key of at least one of the two. A main account must never receive payments, " +
+        $"so while the two can't be told apart this one can't receive payments. " +
+        $"Receive payments with an account at another exchange, or use an account at another exchange as the main account.";
 
     /// <summary>
     /// Why an exchange account cannot have this role, or null. A main account must never receive customer
@@ -973,17 +981,33 @@ public sealed class AccountService(
     }
 
     /// <summary>
-    /// The assets a full read asks an exchange about that describes assets one by one: the exchange's usual
-    /// ones and every asset the store has settings for. Null for the other exchanges, whose catalogue covers
-    /// every asset anyway.
+    /// The assets a full read names to the exchange. An exchange that describes assets one by one is asked
+    /// about its usual ones and every asset the store has settings for. An exchange that tells the decimals
+    /// of a withdrawal one asset per call is asked about the assets the account sends on: the one its sales
+    /// end in, which need not be an asset a payer pays in, and every asset it holds a pool of. Both are read
+    /// from the plugin's own tables, so a store that cannot be asked about does not hold this read up. An
+    /// asset whose first payment was counted after the last read is named from the next read on.
+    /// Null for the other exchanges, whose catalogue covers every asset and all there is to know about it.
     /// </summary>
     private async Task<IReadOnlyCollection<string>?> WantedCatalogueAssetsAsync(AccountData account, CancellationToken cancellationToken)
     {
-        if (ExchangeRegistry.Find(account.Exchange)?.CatalogueAssets is not { } usual)
+        var descriptor = ExchangeRegistry.Find(account.Exchange);
+        if (descriptor is null || (descriptor.CatalogueAssets is null && !descriptor.WithdrawPrecisionByAsset))
             return null;
-        var wanted = new List<string>(usual);
-        if (await stores.FindAsync(account.StoreId, cancellationToken) is { } store)
-            wanted.AddRange(StoreAssets.Configured(store, assets.All));
+        var wanted = new List<string>();
+        if (descriptor.CatalogueAssets is { } usual)
+        {
+            wanted.AddRange(usual);
+            if (await stores.FindAsync(account.StoreId, cancellationToken) is { } store)
+                wanted.AddRange(StoreAssets.Configured(store, assets.All));
+        }
+        if (descriptor.WithdrawPrecisionByAsset)
+        {
+            await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+            wanted.Add(SettlementSql.TargetOf(account, await SettlementSql.SettingsAsync(db, account.StoreId, share: false, cancellationToken)));
+            wanted.AddRange(await db.SettlementPools.AsNoTracking()
+                .Where(p => p.AccountKey == account.AccountKey).Select(p => p.Asset).Distinct().ToListAsync(cancellationToken));
+        }
         return wanted.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 

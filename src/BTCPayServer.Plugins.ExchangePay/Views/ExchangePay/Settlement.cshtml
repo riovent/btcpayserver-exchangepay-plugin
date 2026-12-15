@@ -23,8 +23,18 @@
         _ => "bg-secondary"
     };
 
-    async Task RunsTable(IReadOnlyList<RunRowViewModel> runs, string id, bool withSwitch)
+    // One switch between a date and "how long ago" turns every time on the page: the first table carries it.
+    var switchShown = false;
+    Dictionary<string, string> OfStore(Dictionary<string, string> values)
     {
+        values["storeId"] = Model.StoreId;
+        return values;
+    }
+
+    async Task RunsTable(IReadOnlyList<RunRowViewModel> runs, string id, bool ended)
+    {
+        var withSwitch = !switchShown;
+        switchShown = true;
         <div class="table-responsive">
             <table class="table table-hover" id="@id">
                 <thead>
@@ -36,6 +46,10 @@
                     else
                     {
                         <th class="date-col" text-translate="true">Started</th>
+                    }
+                    @if (ended)
+                    {
+                        <th class="date-col" text-translate="true">Ended</th>
                     }
                     <th text-translate="true">Account</th>
                     <th text-translate="true">State</th>
@@ -49,6 +63,10 @@
                         <td class="date-col text-nowrap">
                             <a asp-action="Run" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id">@run.CreatedAt.ToBrowserDate()</a>
                         </td>
+                        @if (ended)
+                        {
+                            <td class="date-col text-nowrap">@(run.FinishedAt is { } finished ? finished.ToBrowserDate() : "")</td>
+                        }
                         <td>@run.AccountLabel</td>
                         <td><span class="badge @StateClass(run.State)">@StateText(run.State)</span></td>
                         <td>
@@ -236,6 +254,14 @@
                         }
                     </li>
                 }
+                @if (Model.MorePayoutsNeedYou > 0)
+                {
+                    <li class="list-group-item d-flex justify-content-between align-items-start gap-3" id="MorePayoutsNeedYou">
+                        <span text-translate="true">More payout withdrawals need you than are listed here.</span>
+                        <a permission="@Policies.CanManagePayouts" asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-route-storeId="@Model.StoreId" asp-fragment="NeedsYou" class="btn btn-sm btn-outline-secondary text-nowrap">@StringLocalizer["{0} more on the payouts page", Model.MorePayoutsNeedYou]</a>
+                        <span not-permission="@Policies.CanManagePayouts" class="text-secondary text-nowrap">@StringLocalizer["{0} more, for a person who may manage payouts", Model.MorePayoutsNeedYou]</span>
+                    </li>
+                }
             </ul>
         }
 
@@ -388,18 +414,93 @@
         }
 
         <h3 class="mt-4 mb-3" text-translate="true">Runs</h3>
-        @if (Model.OpenRuns.Count == 0 && Model.History.Count == 0)
+        @{
+            var filter = Model.Filter;
+            // The ended runs are there to be narrowed and paged also when the page asked for shows none of them.
+            var endedShown = Model.Pager is not null && (Model.History.Count > 0 || filter.Asked || Model.Pager.Skip > 0);
+        }
+        @if (Model.OpenRuns.Count == 0 && Model.AwaitedRuns.Count == 0 && !endedShown)
         {
             <p class="text-secondary" id="NoRuns" text-translate="true">No run yet.</p>
         }
         @if (Model.OpenRuns.Count > 0)
         {
-            await RunsTable(Model.OpenRuns, "OpenRuns", true);
+            await RunsTable(Model.OpenRuns, "OpenRuns", false);
         }
-        @if (Model.History.Count > 0)
+        @if (Model.AwaitedRuns.Count > 0)
         {
-            <h4 class="mt-3 mb-2" text-translate="true">Ended</h4>
-            await RunsTable(Model.History, "History", Model.OpenRuns.Count == 0);
+            <div id="Awaited">
+                <h4 class="mt-3 mb-2" text-translate="true">Sent, arrival awaited</h4>
+                <p class="text-secondary" text-translate="true">These transfers left and have not been seen at the main account yet. They stay here until they are, whatever the list of ended runs shows.</p>
+                @{ await RunsTable(Model.AwaitedRuns, "AwaitedRuns", true); }
+            </div>
+        }
+        @if (endedShown && Model.Pager is { } pager)
+        {
+            <div id="@SettlementOverview.HistoryFragment">
+                <h4 class="mt-3 mb-2" text-translate="true">Ended</h4>
+                <form method="get" asp-action="Settlement" asp-route-storeId="@Model.StoreId" asp-fragment="@SettlementOverview.HistoryFragment" id="HistoryFilter" class="d-flex flex-wrap align-items-end gap-3 mb-3">
+                    <div>
+                        <label for="HistoryAccount" class="form-label" text-translate="true">Account</label>
+                        <select id="HistoryAccount" name="account" class="form-select w-auto">
+                            <option value="" text-translate="true">Every account</option>
+                            @foreach (var account in filter.Accounts)
+                            {
+                                <option value="@account.Key" selected="@(account.Key == filter.Account)">@account.Value</option>
+                            }
+                        </select>
+                    </div>
+                    <div>
+                        <label for="HistoryKind" class="form-label" text-translate="true">Kind</label>
+                        <select id="HistoryKind" name="kind" class="form-select w-auto">
+                            <option value="" text-translate="true">Sales and transfers</option>
+                            <option value="@SettlementRunKind.Convert" selected="@(filter.Kind == SettlementRunKind.Convert)" text-translate="true">Sales</option>
+                            <option value="@SettlementRunKind.Forward" selected="@(filter.Kind == SettlementRunKind.Forward)" text-translate="true">Transfers to the main account</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="HistoryState" class="form-label" text-translate="true">State</label>
+                        <select id="HistoryState" name="state" class="form-select w-auto">
+                            <option value="" text-translate="true">Every state</option>
+                            @foreach (var state in new[] { SettlementRunState.Done, SettlementRunState.Failed, SettlementRunState.Cancelled })
+                            {
+                                <option value="@state" selected="@(filter.State == state)">@StateText(state)</option>
+                            }
+                        </select>
+                    </div>
+                    <partial name="/Views/ExchangePay/_RunsDays.cshtml" model="@(("History", filter.Days))" />
+                    @if (pager.Count != ListPagerViewModel.DefaultSize)
+                    {
+                        <input type="hidden" name="count" value="@pager.Count" />
+                    }
+                    <div class="d-flex align-items-center gap-3">
+                        <button type="submit" class="btn btn-secondary" id="HistoryFilterSubmit" text-translate="true">Filter</button>
+                        @if (filter.Asked)
+                        {
+                            <a asp-action="Settlement" asp-all-route-data="@OfStore(pager.Cleared())" asp-fragment="@SettlementOverview.HistoryFragment" id="HistoryClear" text-translate="true">Clear filters</a>
+                        }
+                    </div>
+                </form>
+                @if (Model.History.Count > 0)
+                {
+                    await RunsTable(Model.History, "HistoryTable", true);
+                }
+                else if (pager.Skip > 0 && (pager.Total > 0 || !filter.Asked))
+                {
+                    <p class="text-secondary" id="HistoryBeyond">
+                        <span text-translate="true">There is no ended run this far back.</span>
+                        <a asp-action="Settlement" asp-all-route-data="@OfStore(pager.Values(0, pager.Count))" asp-fragment="@SettlementOverview.HistoryFragment" text-translate="true">Back to the first page</a>
+                    </p>
+                }
+                else
+                {
+                    <p class="text-secondary" id="HistoryEmpty">
+                        <span text-translate="true">No ended run matches these filters.</span>
+                        <a asp-action="Settlement" asp-all-route-data="@OfStore(pager.Cleared())" asp-fragment="@SettlementOverview.HistoryFragment" text-translate="true">Clear filters</a>
+                    </p>
+                }
+                <partial name="/Views/ExchangePay/_RunsPager.cshtml" model="pager" />
+            </div>
         }
 
         @if (Model.Payouts is { } payouts)

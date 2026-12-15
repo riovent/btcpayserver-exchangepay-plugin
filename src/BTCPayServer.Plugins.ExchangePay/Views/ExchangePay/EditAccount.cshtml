@@ -237,14 +237,14 @@
                                 {
                                     var chosen = i < forwarding.Chosen.Count ? forwarding.Chosen[i] : "";
                                     <select id="ForwardNetwork@(i)" name="ForwardNetworks" class="form-select w-auto mb-2" aria-label="@StringLocalizer["Choice {0}", i + 1]">
-                                        <option value="" selected="@(chosen.Length == 0)">@(i == 0 ? StringLocalizer["Any network both accounts have"] : StringLocalizer["No further choice"])</option>
+                                        <option value="" selected="@(chosen.Length == 0)">@(i == 0 ? StringLocalizer["The network with the lowest fee"] : StringLocalizer["No further choice"])</option>
                                         @foreach (var network in forwarding.Networks)
                                         {
                                             <option value="@network.Id" selected="@string.Equals(network.Id, chosen, StringComparison.OrdinalIgnoreCase)">@network.Name</option>
                                         }
                                     </select>
                                 }
-                                <div class="form-text" text-translate="true">First choice first. A transfer only uses a network chosen here: the first one both accounts have whose address can be used. Choose none to allow any network both accounts have, the lowest fee first.</div>
+                                <div class="form-text" text-translate="true">Choose none, and every transfer goes over the network with the lowest fee of all the networks both accounts have, by the fees the exchange reports when the transfer is planned, and over no other: a transfer that network does not take waits. To send over other networks, choose them here, first choice first. A transfer then only uses a network chosen here: the first one both accounts have whose address can be used.</div>
                             </fieldset>
                         }
                     }

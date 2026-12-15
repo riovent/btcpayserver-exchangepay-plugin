@@ -96,6 +96,13 @@ public sealed class SettlementConversionTests(TestDatabase database) : IClassFix
         return new Setup(host, account, prices);
     }
 
+    private static async Task SaveAsync(Setup setup, Action<SettlementSettings> change)
+    {
+        var settings = (await setup.Host.Settings.GetAsync(Store)).Settlement;
+        change(settings);
+        Assert.Empty(await setup.Host.Get<SettlementLedger>().SaveSettingsAsync(Store, settings, User));
+    }
+
     private async Task SyncAsync(TestHost host) =>
         host.Time.Now = new DateTimeOffset(DateTime.SpecifyKind(await database.ScalarAsync<DateTime>("SELECT now()"), DateTimeKind.Utc));
 
@@ -332,11 +339,27 @@ public sealed class SettlementConversionTests(TestDatabase database) : IClassFix
 
         Assert.Empty(await RunsAsync());
         var pool = await PoolAsync(setup);
-        Assert.Equal((null, "The pool holds less than the smallest sale (100 USDC)."), (pool.PlanAfter, pool.PlanNote));
+        // The note says whose minimum it is: this one is the store's own and can be lowered in Settings.
+        Assert.Equal((null, "The pool holds less than the \"Smallest sale\" set in Settings (100 USDC). It is sold once more has come in."),
+            (pool.PlanAfter, pool.PlanNote));
 
         // The exchange's own smallest amount is named in the sold asset when it is the larger.
+        var exchange = PayoutPlanner.ExchangeName(setup.Account.View.Exchange);
         setup.Account.Exchange.Market = (b, q) => new SpotMarket { Symbol = b + q, Base = b, Quote = q, MinAmount = 200m };
-        Assert.Equal("The pool holds less than the smallest sale (200 USDT).", (await setup.Planner.PlanAsync(pool.Id)).Note);
+        Assert.Equal($"The pool holds less than the smallest sale {exchange} takes on this market (200 USDT). It is sold once more has come in.",
+            (await setup.Planner.PlanAsync(pool.Id)).Note);
+
+        // With no "Smallest sale" of the store's own, the exchange's smallest value is the limit, and the note says so.
+        await SaveAsync(setup, s => s.MinSaleValue = 0m);
+        setup.Account.Exchange.Market = (b, q) => new SpotMarket { Symbol = b + q, Base = b, Quote = q, MinValue = 50m };
+        Assert.Equal($"The pool holds less than the smallest sale {exchange} takes on this market (50 USDC). It is sold once more has come in.",
+            (await setup.Planner.PlanAsync(pool.Id)).Note);
+
+        // The larger of the two is named: a "Smallest sale" below the exchange's changes nothing.
+        await SaveAsync(setup, s => s.MinSaleValue = 30m);
+        Assert.Equal($"The pool holds less than the smallest sale {exchange} takes on this market (50 USDC). It is sold once more has come in.",
+            (await setup.Planner.PlanAsync(pool.Id)).Note);
+        await SaveAsync(setup, s => s.MinSaleValue = 100m);
 
         // A further payment makes it due again, and then large enough.
         setup.Account.Exchange.Market = null;
