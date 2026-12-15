@@ -140,6 +140,14 @@
         display: flex;
         flex: 0 0 auto;
     }
+    /*
+        The checkout's payment box sets the size of the icons in it to 64px, for the mark in the middle of
+        the QR code. The mark of the network in use is as high as a line of the name, so a row with the mark
+        is as high as one without it.
+    */
+    .exchangepay-networks .exchangepay-network-check .icon {
+        --icon-size: 1.125rem;
+    }
     .exchangepay-networks .exchangepay-no-match {
         padding: 1rem;
         border: var(--btcpay-border-width) dashed var(--btcpay-body-border-medium);

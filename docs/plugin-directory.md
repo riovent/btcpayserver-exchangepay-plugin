@@ -81,6 +81,12 @@ For 2.3.0:
 Every list is paged and can be filtered: deposits, settlement runs, payout withdrawals, accounts and assets. The checkout's network list has a search field and scrolls when it is long. Without networks chosen on the account, a transfer to the main account uses only the network with the lowest fee and waits when that network cannot take the amount. A withdrawal from Gate with more decimals than Gate takes is refused with the reason instead of being shortened. Tested against simulated exchanges only.
 ```
 
+For 2.3.1:
+
+```
+The mark of the network in use in the checkout's network list has the size of a line of text again; in 2.3.0 it took the size the checkout sets for the mark in the QR code and made its row too high.
+```
+
 ## What the listing request asks for
 
 The directory takes a listing request only when all of this is there:

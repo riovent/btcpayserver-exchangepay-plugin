@@ -367,12 +367,38 @@ public sealed class CheckoutViewTests(TestDatabase database) : IClassFixture<Tes
         var check = row.Part(".exchangepay-network-check");
         Assert.Equal(("current(n)", "true"), (check.Attribute("v-if"), check.Attribute("aria-hidden")));
         Assert.True(check.Has("svg.icon-checkmark"));
+        // The payment box around the picker sets its icons to 64px. The mark names its own size, a line of the name,
+        // so the row of the network in use is as high as every other row.
+        Assert.Equal("1.125rem", Declarations(view.Style, ".exchangepay-networks .exchangepay-network-check .icon")["--icon-size"]);
         // A mark that is scrolled out of sight marks nothing: in the list that scrolls the network in use is the first row.
         Assert.Matches(@"ordered \(\) \{[^}]*const first = this\.searchable \? this\.networks\.filter\(n => this\.current\(n\)\) : \[\];\s*return first\.concat\(this\.networks\.filter\(n => !first\.includes\(n\)\)\);\s*\}",
             view.Script);
         // Keeping it stays one button under the list.
         var keep = view.Picker.Parts("button").Single(button => button.Text == "{{ tx('keep_network', [selected.networkName]) }}");
         Assert.Equal(("selected", "busy", "choosing = false"), (keep.Attribute("v-if"), keep.Attribute(":disabled"), keep.Attribute("v-on:click")));
+    }
+
+    [Fact]
+    public async Task No_icon_of_the_picker_takes_the_size_the_payment_box_sets_for_its_own_icons()
+    {
+        var view = await RenderAsync();
+
+        // The payment box sets its icons to 64px, for the mark in the QR code. Each icon the picker draws names
+        // its size itself: none is left to what it inherits.
+        var sized = Rules(view.Style).Where(rule => rule.Declarations.ContainsKey("--icon-size")).SelectMany(rule => rule.Selectors).ToList();
+        var icons = view.Picker.Parts("svg.icon").ToList();
+        Assert.Equal(3, icons.Count);
+        foreach (var holder in new[] { ".exchangepay-search-icon", ".exchangepay-search-clear", ".exchangepay-network-check" })
+        {
+            Assert.True(view.Picker.Part(holder).Has("svg.icon"), holder);
+            Assert.Contains($".exchangepay-networks {holder} .icon", sized);
+        }
+        foreach (var selector in sized)
+        {
+            var size = Declarations(view.Style, selector)["--icon-size"];
+            Assert.EndsWith("rem", size);
+            Assert.InRange(decimal.Parse(size[..^3], System.Globalization.CultureInfo.InvariantCulture), 0.5m, 1.5m);
+        }
     }
 
     [Fact]
