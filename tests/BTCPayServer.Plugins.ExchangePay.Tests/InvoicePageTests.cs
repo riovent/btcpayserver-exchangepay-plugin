@@ -1,5 +1,7 @@
+using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
 using BTCPayServer.Models.InvoicingModels;
+using BTCPayServer.Payments;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Controllers;
 using BTCPayServer.Plugins.ExchangePay.Payments;
@@ -210,5 +212,54 @@ public sealed class InvoicePageTests(TestDatabase database) : IClassFixture<Test
         Assert.Equal(["address-" + markup], Ids(Cell(page, 0, "Destination")));
         Assert.Equal(["tx-" + markup, "dep-" + markup, "sender-" + markup], Ids(Cell(page, 0, "Deposit")));
         Assert.EndsWith("The exchange's own word for it: status-" + markup, Cell(page, 0, "Exchange status").Text);
+    }
+
+    // ---- The mark next to an invoice's status ---------------------------------------------------------
+
+    private const string StatusView = "/Components/InvoiceStatus/Default.cshtml";
+
+    /// <summary>BTCPay Server's own view of an invoice's status, with the plugin's payment methods registered.</summary>
+    private static async Task<RenderedView> RenderStatusAsync(Checkout checkout, params PaymentEntity[] payments)
+    {
+        var extensions = ExchangePayAssets.FromConfiguration(null).All
+            .Select(asset => (ICheckoutModelExtension)new ExchangePayCheckoutModelExtension(asset))
+            .ToDictionary(extension => extension.PaymentMethodId);
+        using var renderer = new ViewRenderer(services => services.AddSingleton(extensions));
+        var host = checkout.Host;
+        var controller = Pages.Arm(new UIExchangePayOverviewController(host.Overview, host.Accounts, host.Settings, host.RateCheck,
+            host.Assets, ExchangePayDefaultRules.Build(host.Assets.All, []), ExchangePayDefaultRules.Others.None,
+            host.Logs.For<UIExchangePayOverviewController>(), new PlainLocalizer()), Store);
+        return await renderer.RenderAsync(controller, nameof(UIExchangePayOverviewController.Overview), StatusView,
+            new BTCPayServer.Components.InvoiceStatus.InvoiceStatusViewModel
+            {
+                State = new InvoiceState(InvoiceStatus.Settled, InvoiceExceptionStatus.None),
+                Payments = payments.ToList(),
+                InvoiceId = ""
+            }, partial: true);
+    }
+
+    [Fact]
+    public async Task Next_to_the_status_of_an_invoice_paid_this_way_BTCPay_Server_draws_the_plugin_s_mark()
+    {
+        await using var checkout = await Checkout.CreateAsync(database);
+
+        // Two payments of one invoice by the same method: the mark is drawn once.
+        var page = await RenderStatusAsync(checkout, Payment(Details("dep-1")), Payment(Details("dep-2")));
+
+        Assert.Equal("Settled", page.TextOf(".badge"));
+        Assert.Equal(1, page.Count("img"));
+        Assert.Equal(ExchangePayCheckoutModelExtension.Icon, page.Attribute("img", "src"));
+        Assert.Equal(Checkout.Id().ToString(), page.Attribute("img", "alt"));
+    }
+
+    [Fact]
+    public async Task An_invoice_without_a_payment_has_no_mark_next_to_its_status()
+    {
+        await using var checkout = await Checkout.CreateAsync(database);
+
+        var page = await RenderStatusAsync(checkout);
+
+        Assert.Equal("Settled", page.TextOf(".badge"));
+        Assert.Equal(0, page.Count("img"));
     }
 }

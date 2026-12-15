@@ -87,6 +87,12 @@ For 2.3.1:
 The mark of the network in use in the checkout's network list has the size of a line of text again; in 2.3.0 it took the size the checkout sets for the mark in the QR code and made its row too high.
 ```
 
+For 2.3.2:
+
+```
+An invoice paid through ExchangePay now carries the plugin's own mark next to its status, on the list of invoices and on the invoice's page, and the checkout's QR code carries it in its middle. Before, both showed a plain round mark with two arrows.
+```
+
 ## What the listing request asks for
 
 The directory takes a listing request only when all of this is there:
