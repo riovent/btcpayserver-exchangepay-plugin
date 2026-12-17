@@ -26,6 +26,8 @@ public sealed record InvoiceSnapshot
     public decimal? Price { get; init; }
     public string? Currency { get; init; }
     public DateTimeOffset? CreatedAt { get; init; }
+    /// <summary>The merchant put the invoice away: its checkout is closed to payers.</summary>
+    public bool Archived { get; init; }
 
     public bool IsFinal => Stage is InvoiceStage.Settled or InvoiceStage.Expired or InvoiceStage.Invalid;
 }

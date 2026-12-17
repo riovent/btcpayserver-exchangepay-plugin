@@ -170,7 +170,7 @@ public sealed class ExchangeRolesTests(TestDatabase database) : IClassFixture<Te
         setup.Account.Exchange.Put(host.Deposit(id, amount));
         await host.Reader.ReadAsync(new HistoryRead(setup.Account.AccountKey, host.Now.AddHours(-1), host.Now, ["USDT"]));
         var row = await host.DepositAsync(id);
-        var result = await host.Deposits.AssignDepositAsync(Store, row.Id, invoiceId);
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, row.Id, invoiceId);
         Assert.True(result.Ok, result.Error);
         setup.Money.SetBalance("USDT", setup.Money.Balance("USDT") + amount);
     }
@@ -734,7 +734,7 @@ public sealed class ExchangeRolesTests(TestDatabase database) : IClassFixture<Te
         host.OpenInvoice(Store, "inv-1");
         gate.Exchange.Put(host.Deposit("dep-1", 25m));
         await host.Reader.ReadAsync(new HistoryRead(gate.AccountKey, host.Now.AddHours(-1), host.Now, ["USDT"]));
-        var counted = await host.Deposits.AssignDepositAsync(Store, (await host.DepositAsync("dep-1")).Id, "inv-1");
+        var counted = await host.DepositDecisions.AssignDepositAsync(Store, (await host.DepositAsync("dep-1")).Id, "inv-1");
         Assert.True(counted.Ok, counted.Error);
         Assert.Null(await host.Accounts.RefreshCatalogueAsync(Store, gate.Id));
         Assert.Equal(3, gate.Exchange.NetworkCalls);

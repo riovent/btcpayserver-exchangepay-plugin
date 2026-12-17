@@ -92,11 +92,12 @@ public class TestDatabase : IAsyncLifetime
         return options;
     }
 
-    /// <summary>The tables of settlement and payouts.</summary>
+    /// <summary>The tables that came after the first version: those of settlement, of payouts and of gift cards.</summary>
     public static readonly string[] SettlementTables =
     [
         "SettlementPools", "SettlementEntries", "SettlementRuns", "SettlementSteps", "SettlementDestinations",
-        "ExchangePayDecisions", "SettlementPauses", "ExchangeAccountLimits", "PayoutWithdrawals", "PluginState"
+        "ExchangePayDecisions", "SettlementPauses", "ExchangeAccountLimits", "PayoutWithdrawals", "PluginState",
+        "GiftCardRedemptions"
     ];
 
     /// <summary>Empties every table. The tests of one class share the database and run one after the other.</summary>
@@ -106,10 +107,23 @@ public class TestDatabase : IAsyncLifetime
         await using var connection = new NpgsqlConnection(ConnectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand(
-            $"TRUNCATE \"{schema}\".\"Accounts\", \"{schema}\".\"Reservations\", \"{schema}\".\"Deposits\", " +
+            $"TRUNCATE \"{schema}\".\"Accounts\", \"{schema}\".\"AccountCatalogues\", \"{schema}\".\"Reservations\", \"{schema}\".\"Deposits\", " +
             $"\"{schema}\".\"AddressCache\", \"{schema}\".\"StoreSettings\", " +
             string.Join(", ", SettlementTables.Select(table => $"\"{schema}\".\"{table}\"")), connection);
-        await command.ExecuteNonQueryAsync();
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await command.ExecuteNonQueryAsync();
+                return;
+            }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.DeadlockDetected && attempt < 5)
+            {
+                // Work the test before did not wait for, a booking after a payment for one, can hold two of
+                // the tables in the other order for a moment. It ends by itself; emptying is what waits.
+                await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt));
+            }
+        }
     }
 
     /// <summary>

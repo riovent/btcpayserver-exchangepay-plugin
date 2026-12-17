@@ -6,6 +6,7 @@ using BTCPayServer.Plugins.ExchangePay.Tests.Support;
 using ExchangePay.Core;
 using ExchangePay.Core.Reservations;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace BTCPayServer.Plugins.ExchangePay.Tests;
 
@@ -76,6 +77,15 @@ public sealed class ReservationTests(TestDatabase database) : IClassFixture<Test
         Assert.False(three.Ok);
         Assert.Contains("All accounts are busy for USDT", three.PayerMessage("USDT"));
         Assert.Equal(2, (await host.AllReservationsAsync()).Count);
+        // The payer reads a sentence and leaves. The log is where the store's owner learns that a sale
+        // found no free account, once for each payer who was turned away and not for the others.
+        var line = Assert.Single(host.Logs.Of<ReservationService>(), l => l.Message.Contains("no account is free", StringComparison.Ordinal));
+        Assert.Equal(LogLevel.Warning, line.Level);
+        Assert.Equal("Invoice inv-3: no account is free for USDT on tron: 2 account(s) offer it and 2 claim(s) of other invoices hold them; the payer is asked to try again",
+            line.Message);
+        Assert.Equal(ReserveOutcome.Busy, (await host.Reservations.ReserveAsync(host.Request(Store, "inv-4"))).Outcome);
+        Assert.Equal(["inv-3", "inv-4"], host.Logs.Of<ReservationService>()
+            .Where(l => l.Message.Contains("no account is free", StringComparison.Ordinal)).Select(l => l.Arguments[0]));
     }
 
     [Fact]

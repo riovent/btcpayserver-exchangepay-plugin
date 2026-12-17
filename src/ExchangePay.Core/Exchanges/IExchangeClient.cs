@@ -3,8 +3,12 @@ namespace ExchangePay.Core.Exchanges;
 /// <summary>
 /// One exchange account, seen through its API key. Implementations are stateless besides the HTTP
 /// client they were given, never retry on their own and never log secrets.
+/// The account itself is described here: whose it is, what it can be paid on, and its addresses. What
+/// is done with it stands in an interface of its own for each kind of use, and a caller that needs one
+/// kind asks for that one: <see cref="IDepositSource"/>, <see cref="IWithdrawals"/>,
+/// <see cref="ISpotTrading"/>, <see cref="IWalletTransfers"/> and <see cref="IGiftCards"/>.
 /// </summary>
-public interface IExchangeClient
+public interface IExchangeClient : IDepositSource, IWithdrawals, ISpotTrading, IWalletTransfers, IGiftCards
 {
     ExchangeKind Exchange { get; }
 
@@ -24,86 +28,6 @@ public interface IExchangeClient
     /// <param name="asset">Canonical asset code.</param>
     /// <param name="chain">The exchange's own network code, as in <see cref="AssetNetwork.Chain"/>.</param>
     Task<DepositAddress> GetDepositAddressAsync(string asset, string chain, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Every deposit recorded in the window, blockchain deposits and internal transfers alike, each with
-    /// its current status. Records come back in no particular order and without duplicates.
-    /// </summary>
-    Task<IReadOnlyList<DepositRecord>> GetDepositsAsync(DepositQuery query, CancellationToken cancellationToken = default);
-
-    /// <summary>True when <see cref="GetBalancesAsync"/> and <see cref="WithdrawAsync"/> are implemented.</summary>
-    bool SupportsWithdrawal { get; }
-
-    /// <summary>Balances that can be withdrawn right now.</summary>
-    /// <param name="assets">Canonical asset codes to return, or null for every asset with a balance.</param>
-    Task<IReadOnlyList<AssetBalance>> GetBalancesAsync(IReadOnlyCollection<string>? assets, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Asks the exchange to send funds to an address. Needs a key that may withdraw.
-    /// An <see cref="ExchangeApiException"/> with <see cref="ExchangeApiException.OutcomeUnknown"/> false means the
-    /// exchange refused and nothing was sent. Any other exception leaves the outcome open: the caller looks the
-    /// withdrawal up with <see cref="GetWithdrawalAsync"/> and never sends it again by itself.
-    /// </summary>
-    Task<WithdrawalResult> WithdrawAsync(WithdrawalRequest request, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Where a withdrawal stands. Looks it up by the exchange's id when given, otherwise by the client id of
-    /// the request. Returns null only when the exchange's answer proves that it knows no such withdrawal: it
-    /// was asked for exactly this id or client id and said so, or its history since
-    /// <see cref="ExchangeLookup.ClientIdWindow"/> ago was read to the end and does not hold it. When the adapter
-    /// cannot tell (a page limit was hit, the history can't be searched by client id...) it throws an
-    /// <see cref="ExchangeApiException"/> with <see cref="ExchangeApiException.OutcomeUnknown"/> set.
-    /// A withdrawal that was asked for by the exchange's id and that its list does not show comes back as
-    /// <see cref="WithdrawalState.Unknown"/> with the raw status <see cref="ExchangeLookup.NotListed"/>, not as
-    /// null: the id says that the exchange took it.
-    /// Throws <see cref="NotSupportedException"/> when the exchange offers no lookup.
-    /// </summary>
-    /// <param name="asset">Canonical asset code of the withdrawal.</param>
-    Task<WithdrawalStatus?> GetWithdrawalAsync(string? withdrawalId, string clientId, string asset, CancellationToken cancellationToken = default);
-
-    /// <summary>True when the spot trading members below are implemented.</summary>
-    bool SupportsTrading { get; }
-
-    /// <summary>
-    /// True when spot orders trade from another wallet than the one deposits are credited to. Funds then have
-    /// to be moved with <see cref="TransferAsync"/> before a sale and back after it.
-    /// </summary>
-    bool HasSeparateTradingWallet { get; }
-
-    /// <summary>
-    /// The spot market that sells <paramref name="baseAsset"/> for <paramref name="quoteAsset"/>, with its limits.
-    /// Null when the exchange has no such market or this account may not trade it.
-    /// </summary>
-    Task<SpotMarket?> GetSpotMarketAsync(string baseAsset, string quoteAsset, CancellationToken cancellationToken = default);
-
-    /// <summary>Balances that can be sold right now. The same as <see cref="GetBalancesAsync"/> without a separate trading wallet.</summary>
-    Task<IReadOnlyList<AssetBalance>> GetTradingBalancesAsync(IReadOnlyCollection<string>? assets, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Moves an asset between the funding and the trading wallet of the account. Errors follow the rule of
-    /// <see cref="WithdrawAsync"/>: only a refusal proves that nothing moved.
-    /// </summary>
-    Task<WalletTransferResult> TransferAsync(WalletTransferRequest request, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Where a wallet transfer stands. Returns <see cref="WalletTransferState.Unknown"/> when the exchange can't
-    /// tell, and null only when its answer proves that no such transfer exists.
-    /// </summary>
-    Task<WalletTransferResult?> GetTransferAsync(string? transferId, string clientId, string asset, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Sells an exact amount of the base asset at the market price. Needs a key that may trade. Errors follow
-    /// the rule of <see cref="WithdrawAsync"/>: only a refusal proves that nothing was sold.
-    /// </summary>
-    Task<SpotOrderResult> SellMarketAsync(SpotSellRequest request, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Where an order stands, looked up by the exchange's id when given, otherwise by the client id.
-    /// Null only when the exchange's answer proves that it knows no such order, under the same rule as
-    /// <see cref="GetWithdrawalAsync"/>; when the adapter cannot tell it throws an
-    /// <see cref="ExchangeApiException"/> with <see cref="ExchangeApiException.OutcomeUnknown"/> set.
-    /// </summary>
-    Task<SpotOrderResult?> GetOrderAsync(SpotMarket market, string? orderId, string clientId, CancellationToken cancellationToken = default);
 }
 
 /// <summary>Limits every lookup by client id works within.</summary>

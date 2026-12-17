@@ -47,6 +47,17 @@ public sealed partial class PayoutWithdrawals
     /// <summary>{0} the fee the exchange reports, {1} the confirmed fee, {2} the asset.</summary>
     public const string FeeDifferenceText =
         "The exchange took a fee of {0} {2} out of the amount, not the {1} {2} that were confirmed. The recipient received that much less or more.";
+    /// <summary>{0} the fee the exchange reports, {1} the confirmed fee, {2} the asset, {3} how much more left the account.</summary>
+    public const string FeeAboveText =
+        "The exchange took a fee of {0} {2} on top of the amount, not the {1} {2} that were confirmed. The recipient received the amount, " +
+        "and {3} {2} more left the account than this payout was confirmed with.";
+    /// <summary>
+    /// {0} the amount the exchange lists, {1} the amount the request named, {2} that amount with the fee,
+    /// {3} the asset, {4} the payout's amount.
+    /// </summary>
+    public const string AmountDifferenceText =
+        "The exchange lists this withdrawal with an amount of {0} {3}. That is neither the {1} {3} the request named nor the {2} {3} " +
+        "that amount makes with the fee. Look at the withdrawal at the exchange: the recipient may not have received the payout's {4} {3}.";
 
     // ---- What is open for a row --------------------------------------------------------------------
 
@@ -75,9 +86,15 @@ public sealed partial class PayoutWithdrawals
         row is { State: PayoutWithdrawalState.Accepted or PayoutWithdrawalState.Unknown, RequestedAt: { } at } &&
         now >= at + SettlementDecisions.WithdrawalPendingFor;
 
-    /// <summary>The most that can have left the account for a row, the fee included.</summary>
-    public static decimal MostLeft(PayoutWithdrawalData row) =>
+    /// <summary>What a row was confirmed to take from the account: the payout's amount and the confirmed fee.</summary>
+    public static decimal Confirmed(PayoutWithdrawalData row) =>
         row.FeeMode == PayoutFeeMode.OnTop ? row.PayoutAmount + row.ConfirmedFee : row.RequestAmount;
+
+    /// <summary>
+    /// The most that can have left the account for a row, the fee included: what was confirmed, and what
+    /// the exchange reports to have taken on top above the confirmed fee.
+    /// </summary>
+    public static decimal MostLeft(PayoutWithdrawalData row) => Confirmed(row) + FeeAbove(row);
 
     /// <summary>
     /// Why a row waits for a person's decision, or null: its outcome has been
@@ -100,8 +117,10 @@ public sealed partial class PayoutWithdrawals
 
     /// <summary>
     /// A difference nothing can repair, which a person has to see, or null: BTCPay's payout
-    /// is final in a state the withdrawal contradicts, the fee that came out of the amount differs from the
-    /// confirmed one, only a part was sent, or the row is a duplicate. It is told whether or not it was noted.
+    /// is final in a state the withdrawal contradicts, the amount the exchange lists is not one the request
+    /// explains, the fee that came out of the amount differs from the confirmed one, the fee that came on
+    /// top is above the confirmed one, only a part was sent, or the row is a duplicate. It is told whether
+    /// or not it was noted.
     /// </summary>
     /// <param name="account">The name of the paying exchange account, for the sentence that names it.</param>
     public static string? Difference(PayoutWithdrawalData row, string account)
@@ -117,9 +136,49 @@ public sealed partial class PayoutWithdrawals
             return null;
         if (PartSent(row))
             return row.Error;
+        var amount = row.ReportedAmount is { } listed && !ListedAmountFits(row, listed)
+            ? string.Format(CultureInfo.InvariantCulture, AmountDifferenceText, Digits.Plain(listed), Digits.Plain(row.RequestAmount),
+                Digits.Plain(WithFee(row)), row.Asset, Digits.Plain(row.PayoutAmount))
+            : null;
+        var fee = FeeDifference(row);
+        return amount is null ? fee : fee is null ? amount : amount + " " + fee;
+    }
+
+    /// <summary>
+    /// What the amount of a row's request makes with the fee the exchange took (the confirmed one where it
+    /// reported none): what left the account where the fee comes on top, what arrived where it comes out
+    /// of the amount.
+    /// </summary>
+    public static decimal WithFee(PayoutWithdrawalData row) =>
+        row.FeeMode == PayoutFeeMode.OnTop ? row.RequestAmount + (row.Fee ?? row.ConfirmedFee) : row.RequestAmount - (row.Fee ?? row.ConfirmedFee);
+
+    /// <summary>
+    /// Whether the amount an exchange lists for a completed withdrawal is one the row explains. Exchanges
+    /// differ in what they list, the amount the request named or that amount with the fee, so either one
+    /// fits. Any other figure says that something else was sent than was asked for.
+    /// </summary>
+    public static bool ListedAmountFits(PayoutWithdrawalData row, decimal listed) =>
+        listed == row.RequestAmount || listed == WithFee(row);
+
+    /// <summary>
+    /// How much more than the confirmed fee the exchange took on top of the amount; zero where it took no
+    /// more, reported no fee, or takes its fee out of the amount.
+    /// </summary>
+    public static decimal FeeAbove(PayoutWithdrawalData row) =>
+        row is { FeeMode: PayoutFeeMode.OnTop, Fee: { } fee } && fee > row.ConfirmedFee ? fee - row.ConfirmedFee : 0m;
+
+    /// <summary>
+    /// What a reported fee changes against the confirmed one, or null. Out of the amount, any other fee
+    /// changes what the recipient received. On top, a higher fee took more from the account; a lower one
+    /// changes nothing a person has to see.
+    /// </summary>
+    private static string? FeeDifference(PayoutWithdrawalData row)
+    {
         if (row is { FeeMode: PayoutFeeMode.FromAmount, Fee: { } fee } && fee != row.ConfirmedFee)
-            return string.Format(CultureInfo.InvariantCulture, FeeDifferenceText, SettlementPlanner.Plain(fee), SettlementPlanner.Plain(row.ConfirmedFee), row.Asset);
-        return null;
+            return string.Format(CultureInfo.InvariantCulture, FeeDifferenceText, Digits.Plain(fee), Digits.Plain(row.ConfirmedFee), row.Asset);
+        return FeeAbove(row) is > 0m and var above
+            ? string.Format(CultureInfo.InvariantCulture, FeeAboveText, Digits.Plain(row.Fee!.Value), Digits.Plain(row.ConfirmedFee), row.Asset, Digits.Plain(above))
+            : null;
     }
 
     /// <summary>True for a completed row of which a person said that only a part left the account.</summary>
@@ -167,14 +226,17 @@ public sealed partial class PayoutWithdrawals
     /// the id belongs to another withdrawal of the same exchange account, or when the amount the exchange
     /// reports does not fit the row. When the exchange cannot answer by that id,
     /// <see cref="DecisionOutcome.NeedsWord"/> is set and <see cref="HappenedByWordAsync"/> takes the person's word.
+    /// The withdrawal the exchange lists under the id is also held against the row
+    /// (<see cref="ListedWithdrawalCheck"/>): the withdrawal of another request of this server is refused, and
+    /// any other difference (another asset, address, memo or client id) sets
+    /// <see cref="DecisionOutcome.NeedsDifferenceBox"/> until the person has seen it (<paramref name="differenceSeen"/>).
     /// </summary>
     public async Task<DecisionOutcome> HappenedAsync(string storeId, string userId, string rowId, DateTimeOffset seenUpdatedAt, string externalId,
-        string? note = null, CancellationToken cancellationToken = default)
+        bool differenceSeen = false, string? note = null, CancellationToken cancellationToken = default)
     {
         Require(storeId, userId, rowId);
-        externalId = externalId?.Trim() ?? "";
-        if (externalId.Length == 0)
-            return DecisionOutcome.No(SettlementDecisions.NoIdText);
+        if (DecisionText.WhyNotId(externalId, out externalId) is { } noId)
+            return DecisionOutcome.No(noId);
         var read = await ReadForDecisionAsync(storeId, rowId, seenUpdatedAt, HappenedOpen, cancellationToken);
         if (read.Refusal is not null)
             return DecisionOutcome.No(read.Refusal);
@@ -188,21 +250,31 @@ public sealed partial class PayoutWithdrawals
             return DecisionOutcome.No(SettlementDecisions.StillOpenText);
         if (asked.Amount is { } reported && (reported < row.RequestAmount - row.ConfirmedFee || reported > row.RequestAmount + row.ConfirmedFee))
             return DecisionOutcome.No(string.Format(CultureInfo.InvariantCulture, SettlementDecisions.WithdrawalDoesNotFitText,
-                SettlementPlanner.Plain(reported), row.Asset, SettlementPlanner.Plain(row.RequestAmount), SettlementPlanner.Plain(row.ConfirmedFee)));
+                Digits.Plain(reported), row.Asset, Digits.Plain(row.RequestAmount), Digits.Plain(row.ConfirmedFee)));
 
-        return await DecideAsync(storeId, userId, rowId, seenUpdatedAt, HappenedAction, note, new
+        var difference = ListedWithdrawalCheck.Describe(asked.Listed, row.Asset, row.Address, row.Memo, row.ClientId);
+        var needsBox = false;
+        var outcome = await DecideAsync(storeId, userId, rowId, seenUpdatedAt, HappenedAction, note, new
             {
-                by = "id", externalId, state = answer.State.ToString(), answer.Fee, answer.RawStatus, answer.TxId, amount = asked.Amount
+                by = "id", externalId, state = answer.State.ToString(), answer.Fee, answer.RawStatus, answer.TxId, amount = asked.Amount,
+                // What the exchange's entry says against the row and the person saw before deciding.
+                differs = difference?.Kind.ToString(), differenceSeen = difference is not null && differenceSeen
             },
             (locked, now) => HappenedOpen(locked, now) ? null : NotOpenText,
             async (db, locked, decision, now) =>
             {
                 if (await IdTakenAsync(db, locked, externalId, cancellationToken) is { } taken)
                     return taken;
+                if (await ListedWithdrawalCheck.MadeByOtherAsync(db, locked.StoreId, locked.ClientId, asked.Listed?.ClientId, locked.PayoutId, null,
+                        cancellationToken) is { } other)
+                    return other;
+                if (difference is not null && !differenceSeen)
+                {
+                    needsBox = true;
+                    return difference.Text;
+                }
+                KeepFigures(locked, answer);
                 locked.ExternalId = externalId;
-                locked.RawStatus = answer.RawStatus ?? locked.RawStatus;
-                locked.Fee = answer.Fee ?? locked.Fee;
-                locked.TxId = answer.TxId ?? locked.TxId;
                 locked.AnsweredAt ??= now;
                 locked.LookupCount = 0;
                 locked.AbsentSeenAt = null;
@@ -225,6 +297,7 @@ public sealed partial class PayoutWithdrawals
                 }
                 return null;
             }, cancellationToken);
+        return needsBox ? outcome with { NeedsDifferenceBox = true } : outcome;
     }
 
     /// <summary>
@@ -236,9 +309,8 @@ public sealed partial class PayoutWithdrawals
         string? note = null, CancellationToken cancellationToken = default)
     {
         Require(storeId, userId, rowId);
-        externalId = externalId?.Trim() ?? "";
-        if (externalId.Length == 0)
-            return DecisionOutcome.No(SettlementDecisions.NoIdText);
+        if (DecisionText.WhyNotId(externalId, out externalId) is { } noId)
+            return DecisionOutcome.No(noId);
         var read = await ReadForDecisionAsync(storeId, rowId, seenUpdatedAt, HappenedOpen, cancellationToken);
         if (read.Refusal is not null)
             return DecisionOutcome.No(read.Refusal);
@@ -283,7 +355,7 @@ public sealed partial class PayoutWithdrawals
                 : await FailedAtExchangeAsync(storeId, userId, rowId, seenUpdatedAt, balanceLowerSeen, note, cancellationToken);
         var most = MostLeft(row);
         if (left < 0m || left > most)
-            return DecisionOutcome.No(string.Format(CultureInfo.InvariantCulture, SettlementDecisions.LeftText, SettlementPlanner.Plain(most)));
+            return DecisionOutcome.No(string.Format(CultureInfo.InvariantCulture, SettlementDecisions.LeftText, Digits.Plain(most)));
         // With the fee on top, anything from the payout's amount up is the whole payout and a lower fee.
         var whole = row.FeeMode == PayoutFeeMode.OnTop ? row.PayoutAmount : row.RequestAmount;
         var part = left < whole;
@@ -300,7 +372,7 @@ public sealed partial class PayoutWithdrawals
                 locked.AnsweredAt ??= now;
                 await CompleteAsync(db, locked, now, decision.Id, SettlementBooking.Note(userId, "the amount that left the account, the fee included"), left);
                 locked.Error = part
-                    ? string.Format(CultureInfo.InvariantCulture, PartSentText, exchange, SettlementPlanner.Plain(left), SettlementPlanner.Plain(whole), locked.Asset)
+                    ? string.Format(CultureInfo.InvariantCulture, PartSentText, exchange, Digits.Plain(left), Digits.Plain(whole), locked.Asset)
                     : null;
                 return null;
             }, cancellationToken);
@@ -356,7 +428,8 @@ public sealed partial class PayoutWithdrawals
             decision.AccountId = row.AccountId;
             decision.Details = JsonConvert.SerializeObject(new
             {
-                payoutId = row.PayoutId, state = row.State.ToString(), btcpay = row.SyncedState, row.Fee, confirmedFee = row.ConfirmedFee, what = Difference(row, row.AccountId)
+                payoutId = row.PayoutId, state = row.State.ToString(), btcpay = row.SyncedState, row.Fee, confirmedFee = row.ConfirmedFee,
+                reportedAmount = row.ReportedAmount, requestAmount = row.RequestAmount, what = Difference(row, row.AccountId)
             });
             db.Decisions.Add(decision);
             row.NotedAt = now;
@@ -385,7 +458,7 @@ public sealed partial class PayoutWithdrawals
         decimal balance;
         try
         {
-            var client = clients.GetClient(read.Account);
+            IWithdrawals client = clients.GetClient(read.Account);
             using var limit = new CancellationTokenSource(MoneyRequests.CallLimit, time);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, cancellationToken);
             IReadOnlyCollection<string> assets = [row.Asset];
@@ -397,18 +470,12 @@ public sealed partial class PayoutWithdrawals
             logger.LogWarning(e, "Withdrawal {RowId}: the balance could not be read for a person's decision.", row.Id);
             return DecisionOutcome.No(string.Format(CultureInfo.InvariantCulture, SettlementDecisions.BalanceUnreadText, ErrorText.Describe(e)));
         }
-        var lower = row.BalanceBefore is not { } before || balance < before;
-        if (lower && !balanceLowerSeen)
-            return new DecisionOutcome
-            {
-                Refusal = string.Format(CultureInfo.InvariantCulture, SettlementDecisions.BalanceLowerText, SettlementPlanner.Plain(balance),
-                    row.BalanceBefore is { } b ? SettlementPlanner.Plain(b) : "not read"),
-                NeedsBalanceBox = true, BalanceBefore = row.BalanceBefore, BalanceNow = balance
-            };
-        return await DecideAsync(storeId, userId, rowId, seenUpdatedAt, action, note, new
-            {
-                balanceBefore = row.BalanceBefore, balanceNow = balance, balanceLowerSeen = lower && balanceLowerSeen
-            },
+        // A withdrawal leaves the wallet deposits arrive in.
+        var reading = await credited.JudgeForPersonAsync(row.AccountKey, row.Asset, row.BalanceBefore, row.BalanceBeforeAt, balance,
+            depositsReachWallet: true, $"Withdrawal {row.Id}", cancellationToken);
+        if (reading.Objects && !balanceLowerSeen)
+            return SettlementDecisions.BalanceRefusal(reading);
+        return await DecideAsync(storeId, userId, rowId, seenUpdatedAt, action, note, SettlementDecisions.BalanceDetails(reading, balanceLowerSeen),
             (locked, now) => open(locked, now) ? null : NotOpenText,
             async (db, locked, _, now) =>
             {
@@ -434,11 +501,11 @@ public sealed partial class PayoutWithdrawals
     /// Why the id a person gave may not be this row's, or null: under a lock on the hold key, it must be no
     /// other withdrawal's of the same exchange account, among the steps and among the payout withdrawals.
     /// </summary>
-    private static async Task<string?> IdTakenAsync(ExchangePayDbContext db, PayoutWithdrawalData row, string externalId, CancellationToken cancellationToken)
+    internal static async Task<string?> IdTakenAsync(ExchangePayDbContext db, PayoutWithdrawalData row, string externalId, CancellationToken cancellationToken)
     {
         // "The same exchange account" is the hold key, as the lock says: an exchange that reports no account
         // id gives two API keys of one account two account keys. Another store's request is not named.
-        await db.Database.ExecuteSqlRawAsync(SettlementDecisions.IdLock, [row.HoldKey], cancellationToken);
+        await NamedLocks.TakeAsync(db, SettlementDecisions.IdLock(row.HoldKey), cancellationToken);
         var otherRun = await (
             from s in db.SettlementSteps.AsNoTracking()
             join r in db.SettlementRuns.AsNoTracking() on s.RunId equals r.Id
@@ -474,7 +541,7 @@ public sealed partial class PayoutWithdrawals
         return new DecisionRead(null, row, account);
     }
 
-    private sealed record Asked(Answer? Answer, decimal? Amount, string? Error);
+    private sealed record Asked(Answer? Answer, decimal? Amount, string? Error, WithdrawalStatus? Listed = null);
 
     /// <summary>Asks the exchange about a withdrawal by the id a person gave. No answer and no error: the exchange cannot answer by that id.</summary>
     private async Task<Asked> AskByIdAsync(AccountData? account, PayoutWithdrawalData row, string externalId, CancellationToken cancellationToken)
@@ -483,11 +550,11 @@ public sealed partial class PayoutWithdrawals
             return new Asked(null, null, AccountGoneText);
         try
         {
-            var client = clients.GetClient(account);
+            IWithdrawals client = clients.GetClient(account);
             using var limit = new CancellationTokenSource(MoneyRequests.CallLimit, time);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, cancellationToken);
             return await client.GetWithdrawalAsync(externalId, row.ClientId, row.Asset, linked.Token) is { } withdrawal
-                ? new Asked(MoneyRequests.FromWithdrawalStatus(withdrawal), withdrawal.Amount, null)
+                ? new Asked(MoneyRequests.FromWithdrawalStatus(withdrawal), withdrawal.Amount, null, withdrawal)
                 : new Asked(null, null, null);
         }
         catch (NotSupportedException)
@@ -530,7 +597,7 @@ public sealed partial class PayoutWithdrawals
         PayoutWithdrawalState? newState = null;
         var refusal = await SettlementSql.TransactAsync<string?>(dbFactory, async db =>
         {
-            await db.Database.ExecuteSqlRawAsync(PayoutLock, [payoutId], CancellationToken.None);
+            await NamedLocks.TakeAsync(db, PayoutLock(payoutId), CancellationToken.None);
             var row = (await db.PayoutWithdrawals.FromSqlRaw(LockRow, rowId).ToListAsync(CancellationToken.None)).SingleOrDefault();
             if (row is null || row.StoreId != storeId)
                 return SettlementDecisions.NotThisStoreText;
@@ -572,7 +639,7 @@ public sealed partial class PayoutWithdrawals
         UserId = userId,
         Action = action,
         PayoutWithdrawalId = rowId,
-        Note = note?.Trim() ?? ""
+        Note = DecisionText.Note(note)
     };
 
     private static void Require(string storeId, string userId, string rowId)

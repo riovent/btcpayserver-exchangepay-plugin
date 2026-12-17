@@ -1,5 +1,7 @@
 using BTCPayServer.Plugins.ExchangePay.Data;
+using ExchangePay.Core;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace BTCPayServer.Plugins.ExchangePay.Services;
 
@@ -22,8 +24,10 @@ public static class AccountLimits
 
     /// <summary>The holder of a run's hold.</summary>
     public static string RunHolder(string runId) => $"run:{runId}";
+    /// <summary>What the holder of a payout withdrawal's hold starts with; the withdrawal's id follows.</summary>
+    public const string PayoutHolderPrefix = "payout:";
     /// <summary>The holder of a payout withdrawal's hold.</summary>
-    public static string PayoutHolder(string payoutWithdrawalId) => $"payout:{payoutWithdrawalId}";
+    public static string PayoutHolder(string payoutWithdrawalId) => PayoutHolderPrefix + payoutWithdrawalId;
 
     /// <summary>Makes the row of a hold key, when it does not exist yet. The column has no default, so the first wait is named here.</summary>
     public static Task EnsureAsync(ExchangePayDbContext db, string holdKey, CancellationToken cancellationToken) =>
@@ -93,5 +97,46 @@ public static class AccountLimits
             return null;
         return await db.ExchangeAccountLimits.AsNoTracking().Where(l => l.HoldKey == holdKey)
             .Select(l => l.WithdrawalLookupNotBefore).FirstOrDefaultAsync(cancellationToken);
+    }
+}
+
+/// <summary>
+/// What an exchange's answer says about its patience, written into the row of a hold key apart from the
+/// work the answer belongs to: on a connection of its own, in no transaction of the caller's, and also
+/// when the caller has stopped waiting. The note never fails the request it is about: when it cannot be
+/// written, that is logged and nothing else happens.
+/// </summary>
+public static class AccountBackoff
+{
+    /// <summary>A request to the hold key was answered: the next "too many requests" waits the first wait again.</summary>
+    public static async Task NoteAnsweredAsync(IDbContextFactory<ExchangePayDbContext> dbFactory, ILogger logger, string holdKey)
+    {
+        try
+        {
+            await using var db = await dbFactory.CreateDbContextAsync(CancellationToken.None);
+            await AccountLimits.NoteAnsweredAsync(db, holdKey, CancellationToken.None);
+        }
+        catch (Exception e)
+        {
+            logger.LogWarning(e, "The back-off of {HoldKey} could not be reset.", holdKey);
+        }
+    }
+
+    /// <summary>A request to the hold key failed. Only an answer that says "too many requests" starts the back-off.</summary>
+    public static Task NoteFailureAsync(IDbContextFactory<ExchangePayDbContext> dbFactory, ILogger logger, string holdKey, Exception exception) =>
+        exception is ExchangeApiException { IsRateLimited: true } ? NoteRateLimitedAsync(dbFactory, logger, holdKey) : Task.CompletedTask;
+
+    /// <summary>The exchange answered "too many requests": the back-off of the hold key starts, or doubles.</summary>
+    public static async Task NoteRateLimitedAsync(IDbContextFactory<ExchangePayDbContext> dbFactory, ILogger logger, string holdKey)
+    {
+        try
+        {
+            await using var db = await dbFactory.CreateDbContextAsync(CancellationToken.None);
+            await AccountLimits.NoteRateLimitedAsync(db, holdKey, CancellationToken.None);
+        }
+        catch (Exception e)
+        {
+            logger.LogWarning(e, "The back-off of {HoldKey} could not be written.", holdKey);
+        }
     }
 }

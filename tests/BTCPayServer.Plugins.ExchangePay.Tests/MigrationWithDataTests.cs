@@ -1,4 +1,5 @@
 using BTCPayServer.Plugins.ExchangePay.Data;
+using BTCPayServer.Plugins.ExchangePay.Services;
 using BTCPayServer.Plugins.ExchangePay.Tests.Support;
 using ExchangePay.Core;
 using ExchangePay.Core.Matching;
@@ -21,6 +22,13 @@ public sealed class MigrationWithDataTests(MigrationWithDataTests.DatabaseOfTheF
     private const string Third = "20261214120000_SettlementLedgerSweep";
     private const string Fourth = "20261215000000_StepPriceBeforeSend";
     private const string Fifth = "20261216100000_ListPages";
+    private const string Sixth = "20261216124450_AccountCatalogues";
+    private const string Seventh = "20261216135354_CreditedSince";
+    private const string Eighth = "20261216161001_PayoutReportedAmount";
+    private const string Ninth = "20261216185552_MoneyTableIndexes";
+    private const string Tenth = "20261216193220_DepositIdIndex";
+    private const string Eleventh = "20261217070610_GiftCards";
+    private const string Twelfth = "20261217111110_GiftCardDecisions";
 
     /// <summary>A database as the first version left it: only its one migration was applied.</summary>
     public sealed class DatabaseOfTheFirstVersion : TestDatabase
@@ -34,7 +42,7 @@ public sealed class MigrationWithDataTests(MigrationWithDataTests.DatabaseOfTheF
         await using (var db = database.CreateContext())
         {
             Assert.Equal([First], await db.Database.GetAppliedMigrationsAsync());
-            Assert.Equal([Second, Third, Fourth, Fifth], await db.Database.GetPendingMigrationsAsync());
+            Assert.Equal([Second, Third, Fourth, Fifth, Sixth, Seventh, Eighth, Ninth, Tenth, Eleventh, Twelfth], await db.Database.GetPendingMigrationsAsync());
         }
         Assert.Equal(0L, await database.ScalarAsync<long>(
             $"SELECT count(*) FROM information_schema.tables WHERE table_schema = '{Schema}' AND table_name = 'SettlementPools'"));
@@ -42,13 +50,14 @@ public sealed class MigrationWithDataTests(MigrationWithDataTests.DatabaseOfTheF
         // The rows are written as SQL: the model of today already has the new columns, the tables of the
         // first version do not.
         var s = $"\"{Schema}\"";
+        const string stored = """[{"asset":"USDT","chain":"TRX","networkId":"tron","minDeposit":1}]""";
         await database.ExecuteAsync($"""
             INSERT INTO {s}."Accounts" ("Id", "StoreId", "Exchange", "Region", "Country", "Label", "Role", "Enabled", "Priority",
                 "Credentials", "AccountUid", "AccountKey", "WebhookToken", "WebhookSecret", "Catalogue", "CatalogueAt", "LastReadAt",
                 "LastUsedAt", "LastError", "LastErrorAt", "AuthFailedAt", "CreatedAt")
             VALUES
                 ('a1', 'store', 'binance', NULL, 'DE', 'Shop', 'Receive', true, 1, 'protected-1', 'uid-1', 'binance:uid-1', 'token',
-                 'secret', '[]', '2026-03-01T12:00:00Z', '2026-03-01T12:00:00Z', '2026-03-01T12:00:00Z', NULL, NULL, NULL, '2026-02-01T08:00:00Z'),
+                 'secret', '{stored}', '2026-03-01T12:00:00Z', '2026-03-01T12:00:00Z', '2026-03-01T12:00:00Z', NULL, NULL, NULL, '2026-02-01T08:00:00Z'),
                 ('a2', 'store', 'kraken', 'eu', NULL, 'Savings', 'Main', false, 2, 'protected-2', NULL, 'kraken:fingerprint', NULL,
                  NULL, NULL, NULL, NULL, NULL, 'the key was rejected', '2026-03-01T12:00:00Z', '2026-03-01T12:00:00Z', '2026-02-02T08:00:00Z');
 
@@ -89,7 +98,7 @@ public sealed class MigrationWithDataTests(MigrationWithDataTests.DatabaseOfTheF
 
         await using (var db = database.CreateContext())
         {
-            Assert.Equal([First, Second, Third, Fourth, Fifth], await db.Database.GetAppliedMigrationsAsync());
+            Assert.Equal([First, Second, Third, Fourth, Fifth, Sixth, Seventh, Eighth, Ninth, Tenth, Eleventh, Twelfth], await db.Database.GetAppliedMigrationsAsync());
             Assert.Empty(await db.Database.GetPendingMigrationsAsync());
             Assert.False(db.Database.HasPendingModelChanges());
 
@@ -98,7 +107,13 @@ public sealed class MigrationWithDataTests(MigrationWithDataTests.DatabaseOfTheF
             Assert.Equal(["a1", "a2"], accounts.Select(a => a.Id));
             Assert.Equal(["protected-1", "protected-2"], accounts.Select(a => a.Credentials));
             Assert.Equal([AccountRole.Receive, AccountRole.Main], accounts.Select(a => a.Role));
-            Assert.Equal("[]", accounts[0].Catalogue);
+            // The list the first account had is in the table of the lists now and says what it said. The
+            // second account had none, and has no row.
+            var list = Assert.Single(await db.AccountCatalogues.AsNoTracking().ToListAsync());
+            Assert.Equal(("a1", 1L), (list.AccountId, list.Stamp));
+            var network = Assert.Single(AccountCatalogues.Parse(list.Networks));
+            Assert.Equal(("USDT", "TRX", "tron", 1m), (network.Asset, network.Chain, network.NetworkId, network.MinDeposit));
+            Assert.Equal(new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero), accounts[0].CatalogueAt);
             Assert.Equal("the key was rejected", accounts[1].LastError);
             // No account that was there before may sell, withdraw or pay payouts: a person has to say so.
             Assert.All(accounts, account =>
@@ -112,6 +127,8 @@ public sealed class MigrationWithDataTests(MigrationWithDataTests.DatabaseOfTheF
                 Assert.Null(account.CapabilitiesAt);
                 Assert.Null(account.KeyChangedAt);
                 Assert.Null(account.MoneyKeyRefusedAt);
+                // Nor does one take gift cards: that too waits for a person.
+                Assert.False(account.TakeGiftCards);
             });
 
             var reservations = await db.Reservations.AsNoTracking().OrderBy(r => r.Id).ToListAsync();
@@ -125,6 +142,10 @@ public sealed class MigrationWithDataTests(MigrationWithDataTests.DatabaseOfTheF
             Assert.Equal(["payment-1", null, null], deposits.Select(d => d.PaymentId));
             // No deposit from before is in a pool: the ledger starts when settlement is switched on.
             Assert.All(deposits, deposit => Assert.Null(deposit.SettlementCounted));
+            // Nor has one a time at which it was seen credited: only a read gives a deposit that time.
+            Assert.All(deposits, deposit => Assert.Null(deposit.CreditedSeenAt));
+            // Each of them is a deposit the exchange listed, so none is kept out of a ledger for good.
+            Assert.All(deposits, deposit => Assert.False(deposit.OutsideLedger));
 
             Assert.Equal("address-1", (await db.AddressCache.AsNoTracking().SingleAsync()).Address);
             Assert.Contains("ExactAmount", (await db.StoreSettings.AsNoTracking().SingleAsync()).Settings);

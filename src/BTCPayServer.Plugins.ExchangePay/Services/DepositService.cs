@@ -1,6 +1,5 @@
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
-using BTCPayServer.Plugins.ExchangePay.Hosting;
 using BTCPayServer.Plugins.ExchangePay.Payments;
 using ExchangePay.Core;
 using ExchangePay.Core.Catalog;
@@ -11,52 +10,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace BTCPayServer.Plugins.ExchangePay.Services;
-
-/// <summary>Which deposits of a store to list.</summary>
-public sealed record DepositFilter
-{
-    public string? AccountId { get; init; }
-    /// <summary>
-    /// Only deposits on this exchange account, through whichever of the store's account rows they were
-    /// first read. A page names an account by this, because it shows a deposit's account by it.
-    /// </summary>
-    public string? AccountKey { get; init; }
-    public string? Asset { get; init; }
-    public string? InvoiceId { get; init; }
-    /// <summary>
-    /// Only the deposits this text names: the deposits of the invoice with exactly this id, and the deposit
-    /// with exactly this id at the exchange on one of the store's accounts. Exact because each of the two
-    /// is then one look into an index, however many deposits there are; a part of an id is not searched for.
-    /// </summary>
-    public string? Search { get; init; }
-    public AttributionKind? Attribution { get; init; }
-    /// <summary>True: only deposits that belong to an invoice. False: only deposits nobody owns.</summary>
-    public bool? Owned { get; init; }
-    public DepositState? State { get; init; }
-    /// <summary>True: only deposits a person set aside. False: only the others.</summary>
-    public bool? SetAside { get; init; }
-    /// <summary>Only deposits that wait for this (<see cref="DepositOutlook.NeedOf"/>).</summary>
-    public DepositNeed? Need { get; init; }
-    public DateTimeOffset? From { get; init; }
-    public DateTimeOffset? To { get; init; }
-    public int Skip { get; init; }
-    public int Take { get; init; } = 50;
-}
-
-/// <param name="Ok">True when the deposit belongs to the invoice now.</param>
-/// <param name="Deposit">The deposit as it stands after the decision. Null when nothing was credited.</param>
-public sealed record AssignResult(bool Ok, string? Error, DepositData? Deposit)
-{
-    /// <summary>
-    /// True when the deposit belongs to the invoice and its payment is not on record: writing it failed
-    /// with an error, so that it is not known whether the invoice has it, or it is on the invoice and
-    /// could not be noted on the deposit. The deposit stays with the invoice, and the payment is made up
-    /// for like every other payment that was never written.
-    /// </summary>
-    public bool PaymentOwed => Ok && Deposit is { PaymentId: null };
-
-    public static AssignResult Failed(string error) => new(false, error, null);
-}
 
 /// <summary>What became of an attempt to write the payment of a deposit that has an owner and no payment.</summary>
 public enum PaymentWriteOutcome
@@ -110,30 +63,42 @@ public sealed record ProcessSummary(int Records, int NewDeposits, int Attributed
 
 /// <summary>
 /// The deposits read from exchange accounts: stores them, decides whose they are, turns them into BTCPay
-/// payments and follows their status. Also what the store's pages need: lists and manual assignment.
+/// payments, follows their status and makes up for a payment that could not be written. This is what the
+/// server does by itself. What the store's pages read is <see cref="DepositQueries"/>, and what a person
+/// decides about a deposit is <see cref="DepositDecisions"/>.
 /// </summary>
 public sealed class DepositService(
     IDbContextFactory<ExchangePayDbContext> dbFactory,
     IPaymentRecorder recorder,
-    IInvoiceLookup invoices,
     ExchangePayAssets assets,
     TimeProvider time,
     ILogger<DepositService> logger,
-    SettlementLedger ledger)
+    SettlementLedger ledger,
+    DepositLocks locks)
 {
-    public const int MaxPageSize = 200;
-    /// <summary>
-    /// The largest page of a list of deposits (<see cref="ListAsync"/>). A caller may ask for one deposit
-    /// more than its page holds: that one tells it that another page follows, without counting the list.
-    /// </summary>
-    public const int MaxListPageSize = 500;
     private const int MaxTextLength = 512;
 
-    // Whatever decides about a deposit or writes its payment runs one at a time per exchange account. A
-    // write from what is stored (a person's decision, a payment that is made up for) then never works on
-    // a row that a read of the account is changing at that moment, and never overtakes what that read
-    // has just learnt from the exchange.
-    private readonly KeyedLock _accountLocks = new();
+    /// <summary>
+    /// The longest id of a deposit that is taken from an exchange. An id is part of a unique index, of the
+    /// id of BTCPay Server's payment and of log lines; the ids the exchanges give have a few dozen
+    /// characters. A longer one, or one with a character that is no text, is not an id this plugin can
+    /// keep: its record is left out, and the other records of the same answer are stored as always.
+    /// </summary>
+    public const int MaxDepositIdLength = 200;
+
+    /// <summary>How often at most the log says that an account's read left records out.</summary>
+    private static readonly TimeSpan LeftOutLogStep = TimeSpan.FromHours(1);
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _leftOutLogged = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// How long the time a deposit was last returned by its exchange may stay as it is while the exchange
+    /// has finished the deposit and says nothing new about it. A read returns every deposit of about the
+    /// last day, every few seconds; writing that time for each of them on every read would write the whole
+    /// day's rows again and again, around the clock. The time of a deposit that is new, that changed or
+    /// that the exchange has not finished is written by every read that returns it.
+    /// </summary>
+    public static readonly TimeSpan LastSeenStep = TimeSpan.FromHours(1);
 
     // ---- Reading -----------------------------------------------------------------------------
 
@@ -153,8 +118,11 @@ public sealed class DepositService(
             return ProcessSummary.Empty;
 
         var wanted = new HashSet<string>(assets.Select(a => a.ToUpperInvariant()), StringComparer.Ordinal);
+        var leftOut = records.Count(r => !string.IsNullOrWhiteSpace(r.DepositId) && !IsUsableId(r.DepositId));
+        if (leftOut > 0)
+            LogLeftOut(account.AccountKey, leftOut);
         var usable = records
-            .Where(r => !string.IsNullOrWhiteSpace(r.DepositId) && !string.IsNullOrWhiteSpace(r.Asset) &&
+            .Where(r => !string.IsNullOrWhiteSpace(r.DepositId) && IsUsableId(r.DepositId) && !string.IsNullOrWhiteSpace(r.Asset) &&
                         wanted.Contains(r.Asset.ToUpperInvariant()))
             .GroupBy(r => r.DepositId, StringComparer.Ordinal).Select(g => g.First())
             .OrderBy(r => r.Timestamp).ThenBy(r => r.DepositId, StringComparer.Ordinal)
@@ -164,7 +132,7 @@ public sealed class DepositService(
 
         seenAt = seenAt.ToUniversalTime();
         var accountKey = account.AccountKey;
-        using var accountLock = await _accountLocks.AcquireAsync(accountKey, cancellationToken);
+        using var accountLock = await locks.AcquireAsync(accountKey, cancellationToken);
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var ids = usable.Select(r => r.DepositId).ToArray();
         var existing = await db.Deposits
@@ -177,7 +145,7 @@ public sealed class DepositService(
         {
             if (existing.TryGetValue(record.DepositId, out var row))
             {
-                touched.Add(new Touched(row, false, Apply(row, record, seenAt)));
+                touched.Add(new Touched(row, false, Apply(row, record, seenAt, false)));
             }
             else
             {
@@ -190,11 +158,20 @@ public sealed class DepositService(
                     Asset = record.Asset.ToUpperInvariant(),
                     FirstSeen = seenAt
                 };
-                Apply(row, record, seenAt);
+                Apply(row, record, seenAt, true);
                 db.Deposits.Add(row);
                 touched.Add(new Touched(row, true, Change.None));
                 added++;
             }
+        }
+        // The time is the database's, taken after the exchange answered: it is held against the time a
+        // balance was asked for, which another server process may have written.
+        var credited = touched.Where(t => (t.IsNew || (t.Change & (Change.State | Change.Amount)) != 0) && IsCredited(t.Row.State)).ToArray();
+        if (credited.Length > 0)
+        {
+            var creditedSeenAt = await db.NowAsync(cancellationToken);
+            foreach (var item in credited)
+                item.Row.CreditedSeenAt = creditedSeenAt;
         }
         await db.SaveChangesAsync(cancellationToken);
         await TakeOverDecisionsAsync(db, touched, cancellationToken);
@@ -205,10 +182,15 @@ public sealed class DepositService(
 
         int attributed = 0, paymentsAdded = 0, paymentsUpdated = 0;
 
-        // Deposits that already belong to an invoice keep it; only their status is followed.
-        foreach (var item in touched.Where(t => t.Row.HasOwner))
+        // Deposits that already belong to an invoice keep it; only their status is followed. Most of what
+        // a read returns is finished and unchanged: nothing is asked of the database for those, and the
+        // claims of the others are read in one statement, however many there are.
+        var followed = touched.Where(t => t.Row.HasOwner && NeedsFollowing(t.Row, t.Change)).ToArray();
+        var claims = await ClaimsOfAsync(db, followed.Select(t => t.Row), cancellationToken);
+        foreach (var item in followed)
         {
-            switch (await FollowAsync(db, item.Row, item.Change, accounts, cancellationToken))
+            var claim = item.Row.ReservationId is { } claimId ? claims.GetValueOrDefault(claimId) : null;
+            switch (await FollowAsync(db, item.Row, item.Change, claim, accounts, cancellationToken))
             {
                 case PaymentRecordOutcome.Added: paymentsAdded++; break;
                 case PaymentRecordOutcome.Updated: paymentsUpdated++; break;
@@ -222,8 +204,24 @@ public sealed class DepositService(
             var reservations = await LoadReservationsAsync(db, accountKey, unowned, cancellationToken);
             var facts = reservations.Values.Select(r => r.ToFacts()).ToArray();
             var ownWithdrawals = await OwnWithdrawalTxIdsAsync(db, unowned, cancellationToken);
+            var creditedThroughAnotherKey = await CreditedThroughAnotherKeyAsync(db, accountKey, unowned, cancellationToken);
+            var besideGiftCards = await BesideGiftCardsAsync(db, accountKey, unowned, cancellationToken);
             foreach (var row in unowned)
             {
+                // The same deposit, read through another API key of its exchange account, already pays an
+                // invoice. It is stored, the rules never credit it a second time, and a person sees why.
+                if (creditedThroughAnotherKey.Contains(row.Id))
+                {
+                    if (row.Attribution != AttributionKind.Unmatched || row.Reason != CreditedThroughAnotherKeyReason)
+                    {
+                        await db.Deposits.Where(d => d.Id == row.Id && d.InvoiceId == null).ExecuteUpdateAsync(s => s
+                            .SetProperty(d => d.Attribution, AttributionKind.Unmatched)
+                            .SetProperty(d => d.Reason, CreditedThroughAnotherKeyReason), cancellationToken);
+                        logger.LogWarning("Deposit {DepositId} on {AccountKey} was not credited to any invoice: {Reason}",
+                            row.DepositId, accountKey, CreditedThroughAnotherKeyReason);
+                    }
+                    continue;
+                }
                 // A deposit with the transaction id of a withdrawal this plugin sent is the merchant's own
                 // money arriving, not a customer's payment. It is stored, the rules never credit it, and it
                 // waits for a person like every other deposit nobody owns.
@@ -239,7 +237,23 @@ public sealed class DepositService(
                     }
                     continue;
                 }
-                var attribution = DepositAttributor.Attribute(ToFacts(row), facts);
+                // A gift card was redeemed into the account at about the time of this deposit, with the
+                // same asset and amount as far as they are known. The card's money has its own row and
+                // its own invoice; should the exchange list it among the deposits as well, this is it,
+                // and the rules must not credit it a second time. They cannot tell, so a person decides.
+                if (besideGiftCards.TryGetValue(row.Id, out var besideGiftCard))
+                {
+                    if (row.Attribution != AttributionKind.Unmatched || row.Reason != besideGiftCard)
+                    {
+                        await db.Deposits.Where(d => d.Id == row.Id && d.InvoiceId == null).ExecuteUpdateAsync(s => s
+                            .SetProperty(d => d.Attribution, AttributionKind.Unmatched)
+                            .SetProperty(d => d.Reason, besideGiftCard), cancellationToken);
+                        logger.LogWarning("Deposit {DepositId} on {AccountKey} was not credited to any invoice: {Reason}",
+                            row.DepositId, accountKey, besideGiftCard);
+                    }
+                    continue;
+                }
+                var attribution = DepositAttributor.Attribute(row.ToFacts(), facts);
                 if (attribution.ReservationId is { } reservationId && reservations.TryGetValue(reservationId, out var reservation))
                 {
                     if (!await TakeOwnershipAsync(db, row, reservation.StoreId, reservation.InvoiceId, reservation.PaymentMethodId,
@@ -267,8 +281,89 @@ public sealed class DepositService(
         return new ProcessSummary(usable.Length, added, attributed, paymentsAdded, paymentsUpdated);
     }
 
+    /// <summary>
+    /// Notes that the exchange returned a deposit at <paramref name="seenAt"/>. A read does not write
+    /// that for every deposit it returns (<see cref="LastSeenStep"/>); a read a person asked for about
+    /// one deposit does, through here.
+    /// </summary>
+    internal async Task NoteSeenAsync(string depositId, DateTimeOffset seenAt, CancellationToken cancellationToken = default)
+    {
+        seenAt = seenAt.ToUniversalTime();
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        await db.Deposits.Where(d => d.Id == depositId && d.LastSeen < seenAt)
+            .ExecuteUpdateAsync(s => s.SetProperty(d => d.LastSeen, seenAt), cancellationToken);
+    }
+
+    /// <summary>
+    /// True for an id of a deposit that can be kept: of a sane length, made of text only, and not one of
+    /// the ids this plugin gives the money of a redeemed gift card (<see cref="GiftCardIdPrefix"/>): a
+    /// read that returned such an id would otherwise change a row that no read may touch.
+    /// </summary>
+    internal static bool IsUsableId(string depositId) =>
+        depositId.Length <= MaxDepositIdLength && !depositId.Any(char.IsControl) &&
+        !depositId.StartsWith(GiftCardIdPrefix, StringComparison.Ordinal);
+
+    private void LogLeftOut(string accountKey, int count)
+    {
+        var now = time.GetUtcNow();
+        if (_leftOutLogged.TryGetValue(accountKey, out var last) && now - last < LeftOutLogStep && now >= last)
+            return;
+        _leftOutLogged[accountKey] = now;
+        logger.LogWarning("{Count} deposits the exchange returned for {AccountKey} were left out: the exchange's id of each has more than {Limit} characters, holds a character that is no text, or begins like the ids this plugin gives the money of a redeemed gift card. Such a deposit is neither stored nor credited. This is said once an hour at most.",
+            count, accountKey, MaxDepositIdLength);
+    }
+
     /// <summary>The reason a deposit carries when it has the transaction id of a withdrawal this plugin sent.</summary>
     public const string OwnWithdrawalReason = "This is a withdrawal this plugin sent.";
+
+    /// <summary>
+    /// The reason a deposit carries when the same deposit was read through another API key of its exchange
+    /// account and belongs to an invoice there.
+    /// </summary>
+    public const string CreditedThroughAnotherKeyReason =
+        "This exchange account is connected with another API key as well, and through that key this deposit already belongs to an invoice. One deposit pays one invoice.";
+
+    /// <summary>
+    /// The rows of the same deposit under another account key of the same exchange that an invoice owns.
+    ///
+    /// An exchange account that names no account id is told apart by its API key, so one such account
+    /// connected with two keys is two accounts to this plugin: each key reads the same history, and each
+    /// read stores the same deposit under its own account key. The same happens after the key of such an
+    /// account was replaced. Without this rule each of those rows could pay an invoice of its own.
+    /// A deposit is the same when the exchange, the exchange's id of it and the asset are the same; where
+    /// both rows know the address it arrived at, that has to be the same as well, because some exchanges
+    /// give a deposit the id of its transaction, and one transaction can pay two accounts.
+    /// </summary>
+    internal static IQueryable<DepositData> OwnedTwins(ExchangePayDbContext db, string accountKey, string depositId, string asset, string? address)
+    {
+        var exchange = AccountService.ExchangeOfKey(accountKey) + ":";
+        return db.Deposits.Where(o => o.DepositId == depositId && o.Asset == asset && o.AccountKey != accountKey &&
+                                      o.AccountKey.StartsWith(exchange) && o.InvoiceId != null &&
+                                      (address == null || o.Address == null || o.Address == address));
+    }
+
+    /// <summary>Which of these ownerless deposits an invoice owns under another account key of the same exchange (<see cref="OwnedTwins"/>).</summary>
+    private static async Task<HashSet<string>> CreditedThroughAnotherKeyAsync(ExchangePayDbContext db, string accountKey,
+        IReadOnlyCollection<DepositData> rows, CancellationToken cancellationToken)
+    {
+        var found = new HashSet<string>(StringComparer.Ordinal);
+        var exchange = AccountService.ExchangeOfKey(accountKey) + ":";
+        var ids = rows.Select(r => r.DepositId).Distinct(StringComparer.Ordinal).ToArray();
+        var owned = await db.Deposits.AsNoTracking()
+            .Where(o => ids.Contains(o.DepositId) && o.AccountKey != accountKey && o.AccountKey.StartsWith(exchange) && o.InvoiceId != null)
+            .Select(o => new { o.DepositId, o.Asset, o.Address })
+            .ToListAsync(cancellationToken);
+        if (owned.Count == 0)
+            return found;
+        foreach (var row in rows)
+        {
+            if (owned.Any(o => string.Equals(o.DepositId, row.DepositId, StringComparison.Ordinal) &&
+                               string.Equals(o.Asset, row.Asset, StringComparison.Ordinal) &&
+                               (row.Address is null || o.Address is null || string.Equals(o.Address, row.Address, StringComparison.Ordinal))))
+                found.Add(row.Id);
+        }
+        return found;
+    }
 
     /// <summary>
     /// Which transaction ids of these deposits are those of withdrawals this plugin sent, from any account
@@ -292,6 +387,69 @@ public sealed class DepositService(
             .Select(w => w.TxId!)
             .ToListAsync(cancellationToken));
         return own;
+    }
+
+    /// <summary>
+    /// The exchange's id of the row that stands for the money of a redeemed gift card begins with this.
+    /// A deposit the exchange returns with such an id is left out (<see cref="IsUsableId"/>), so no read
+    /// ever changes such a row.
+    /// </summary>
+    public const string GiftCardIdPrefix = "gift-card:";
+
+    /// <summary>
+    /// How far the exchange's time of a deposit may lie before and after the moment a gift card's code was
+    /// sent for the deposit to count as possibly the card's money. Before, for clocks that differ; after,
+    /// for an exchange that takes its time to book what it redeemed.
+    /// </summary>
+    public static readonly TimeSpan GiftCardSentAfter = TimeSpan.FromMinutes(2);
+    public static readonly TimeSpan GiftCardSentBefore = TimeSpan.FromMinutes(10);
+
+    /// <summary>The reason a deposit carries that may be the money of a gift card redeemed for the named invoice.</summary>
+    public static string BesideGiftCardReason(string invoiceId) =>
+        $"A gift card was redeemed into this account for invoice {invoiceId} at about the time of this deposit, and the card's money is credited there. " +
+        "The exchange does not say whether this deposit is that money once more or a payment of its own, so it waits for a person.";
+
+    /// <summary>
+    /// The reason a deposit carries that may be the money of a gift card a person said was redeemed for
+    /// the named invoice, while nobody knew what the card held and nothing was written for it.
+    /// </summary>
+    public static string BesideUnwrittenGiftCardReason(string invoiceId) =>
+        $"A gift card was redeemed into this account for invoice {invoiceId} at about the time of this deposit, and nothing was written for it, because what the card held was not known. " +
+        "This deposit may be the card's money, so it waits for a person.";
+
+    /// <summary>
+    /// Which of these ownerless deposits may be the money of a gift card, each with the reason it then
+    /// carries. A card counts from the moment its code is on the way and for as long as it was redeemed or
+    /// may have been; one the exchange turned down, or that was found not redeemed, counts no longer, and
+    /// the next read credits by the rules what it held back.
+    /// </summary>
+    private static async Task<Dictionary<string, string>> BesideGiftCardsAsync(ExchangePayDbContext db, string accountKey,
+        IReadOnlyCollection<DepositData> rows, CancellationToken cancellationToken)
+    {
+        var found = new Dictionary<string, string>(StringComparer.Ordinal);
+        var from = rows.Min(r => r.Timestamp) - GiftCardSentBefore;
+        var to = rows.Max(r => r.Timestamp) + GiftCardSentAfter;
+        var cards = await db.GiftCardRedemptions.AsNoTracking()
+            .Where(g => g.AccountKey == accountKey && g.CreatedAt >= from && g.CreatedAt <= to && g.SentAt != null)
+            .Where(GiftCardPayments.MayHaveCredited)
+            .OrderBy(g => g.CreatedAt)
+            .Select(g => new
+            {
+                g.InvoiceId, SentAt = g.SentAt!.Value, g.Asset, g.Amount,
+                Unwritten = g.State == GiftCardRedemptionState.Redeemed && g.DepositRowId == null
+            })
+            .ToListAsync(cancellationToken);
+        if (cards.Count == 0)
+            return found;
+        foreach (var row in rows)
+        {
+            var card = cards.FirstOrDefault(c => row.Timestamp >= c.SentAt - GiftCardSentAfter && row.Timestamp <= c.SentAt + GiftCardSentBefore &&
+                                                 (c.Asset is null || string.Equals(c.Asset, row.Asset, StringComparison.Ordinal)) &&
+                                                 (c.Amount is null || c.Amount == row.Amount));
+            if (card is not null)
+                found[row.Id] = card.Unwritten ? BesideUnwrittenGiftCardReason(card.InvoiceId) : BesideGiftCardReason(card.InvoiceId);
+        }
+        return found;
     }
 
     /// <summary>
@@ -332,9 +490,14 @@ public sealed class DepositService(
 
     private sealed record Touched(DepositData Row, bool IsNew, Change Change);
 
-    private static Change Apply(DepositData row, DepositRecord record, DateTimeOffset seenAt)
+    private static Change Apply(DepositData row, DepositRecord record, DateTimeOffset seenAt, bool isNew)
     {
         var change = Change.None;
+        // An exchange that names no amount, or less than none, for a deposit it named one for has taken
+        // the deposit back, whatever state it gives: the deposit stops counting and keeps the amount it
+        // had. No payment is ever written with an amount of zero or below.
+        if (!isNew && record.Amount <= 0 && row.Amount > 0)
+            record = record with { Amount = row.Amount, State = DepositState.Failed };
         if (row.State != record.State)
             change |= Change.State;
         if (row.Amount != record.Amount)
@@ -345,6 +508,7 @@ public sealed class DepositService(
             (txId is not null && !string.Equals(row.TxId, txId, StringComparison.Ordinal)))
             change |= Change.Info;
 
+        var details = Details(row);
         row.State = record.State;
         row.Amount = record.Amount;
         row.RawStatus = rawStatus;
@@ -358,27 +522,39 @@ public sealed class DepositService(
         row.Memo = Cut(record.Memo) ?? row.Memo;
         row.Sender = Cut(record.From) ?? row.Sender;
         row.Timestamp = record.Timestamp.ToUniversalTime();
-        row.LastSeen = seenAt;
+        // A deposit that is not credited has no time since when it is. A credited one gets its time, and a
+        // new one with every change of its state or its amount, from the read before it is stored.
+        if (!IsCredited(record.State))
+            row.CreditedSeenAt = null;
+        // A finished deposit the exchange says nothing new about is left as it is, so that the read
+        // writes nothing for it: its time is brought up to date once in a while only.
+        if (isNew || change != Change.None || details != Details(row) || !IsFinal(row.State) ||
+            seenAt - row.LastSeen >= LastSeenStep || row.LastSeen > seenAt)
+            row.LastSeen = seenAt;
         return change;
     }
 
-    private static string? Cut(string? value)
+    /// <summary>What a read may learn about a deposit beyond its state, its amount and its status text.</summary>
+    private static (decimal? Fee, bool IsInternal, string? TxId, string? NetworkId, string? Chain, string? Address, string? Memo,
+        string? Sender, DateTimeOffset Timestamp) Details(DepositData row) =>
+        (row.Fee, row.IsInternal, row.TxId, row.NetworkId, row.Chain, row.Address, row.Memo, row.Sender, row.Timestamp);
+
+    /// <summary>
+    /// A text of the exchange as it is stored: without the characters that are no text (the database
+    /// refuses one of them outright, and a line break would forge a line of the log), trimmed and of a
+    /// sane length.
+    /// </summary>
+    internal static string? Cut(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
             return null;
+        if (value.Any(char.IsControl))
+            value = string.Concat(value.Where(c => !char.IsControl(c)));
         value = value.Trim();
+        if (value.Length == 0)
+            return null;
         return value.Length <= MaxTextLength ? value : value[..MaxTextLength];
     }
-
-    private static DepositFacts ToFacts(DepositData row) => new()
-    {
-        AccountKey = row.AccountKey,
-        Asset = row.Asset,
-        NetworkId = row.NetworkId,
-        Amount = row.Amount,
-        Timestamp = row.Timestamp,
-        FirstSeen = row.FirstSeen
-    };
 
     /// <summary>
     /// The reservations that can matter for the given deposits: every one that still holds its claim or
@@ -390,7 +566,7 @@ public sealed class DepositService(
         DepositData[] deposits, CancellationToken cancellationToken)
     {
         var assets = deposits.Select(d => d.Asset).Distinct(StringComparer.Ordinal).ToArray();
-        var earliest = deposits.Min(d => DepositAttributor.Effective(ToFacts(d)));
+        var earliest = deposits.Min(d => DepositAttributor.Effective(d.ToFacts()));
         var ready = db.Reservations.AsNoTracking()
             .Where(r => r.AccountKey == accountKey && assets.Contains(r.Asset) && r.Address != null);
         var oldestOpenLateWindow = await ready
@@ -409,7 +585,7 @@ public sealed class DepositService(
     /// takes no turn at the account, so another server process can save, between that read and this write,
     /// that the exchange took the deposit back.
     /// </summary>
-    private static async Task<bool> TakeOwnershipAsync(ExchangePayDbContext db, DepositData row, string storeId, string invoiceId,
+    internal static async Task<bool> TakeOwnershipAsync(ExchangePayDbContext db, DepositData row, string storeId, string invoiceId,
         string paymentMethodId, string? reservationId, AttributionKind kind, string reason, bool manual, CancellationToken cancellationToken)
     {
         var free = db.Deposits.Where(d => d.Id == row.Id && d.InvoiceId == null);
@@ -423,15 +599,41 @@ public sealed class DepositService(
         {
             free = free.Where(d => d.SetAsideAt == null);
         }
-        var updated = await free.ExecuteUpdateAsync(s => s
-            .SetProperty(d => d.StoreId, storeId)
-            .SetProperty(d => d.InvoiceId, invoiceId)
-            .SetProperty(d => d.PaymentMethodId, paymentMethodId)
-            .SetProperty(d => d.ReservationId, reservationId)
-            .SetProperty(d => d.Attribution, kind)
-            .SetProperty(d => d.Reason, reason)
-            .SetProperty(d => d.AssignedManually, manual)
-            .SetProperty(d => d.SetAsideAt, (DateTimeOffset?)null), cancellationToken);
+        // One deposit pays one invoice, also where it is stored under two account keys (OwnedTwins). The
+        // rows of one deposit take their owners one after the other: whoever comes second finds the first
+        // and takes nothing. The lock lasts as long as the transaction, and the statement that follows it
+        // sees what the holder before committed, because a statement of a read-committed transaction
+        // reads the database as it is when the statement starts.
+        var twins = OwnedTwins(db, row.AccountKey, row.DepositId, row.Asset, row.Address);
+        free = free.Where(d => !twins.Any());
+        var oneDeposit = "deposit|" + AccountService.ExchangeOfKey(row.AccountKey) + "|" + row.DepositId;
+        async Task<int> TakeAsync()
+        {
+            await NamedLocks.TakeAsync(db, oneDeposit, cancellationToken);
+            return await free.ExecuteUpdateAsync(s => s
+                .SetProperty(d => d.StoreId, storeId)
+                .SetProperty(d => d.InvoiceId, invoiceId)
+                .SetProperty(d => d.PaymentMethodId, paymentMethodId)
+                .SetProperty(d => d.ReservationId, reservationId)
+                .SetProperty(d => d.Attribution, kind)
+                .SetProperty(d => d.Reason, reason)
+                .SetProperty(d => d.AssignedManually, manual)
+                .SetProperty(d => d.SetAsideAt, (DateTimeOffset?)null), cancellationToken);
+        }
+        // Tried again after a connection that broke while committing, the statement can find the row
+        // owned by its own first try and say that nothing was taken. Nothing is lost by that: a deposit
+        // that has its invoice and no payment yet is given its payment at the next pass (ListOwedAsync).
+        var updated = db.Database.CurrentTransaction is not null
+            ? await TakeAsync()
+            : await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+            {
+                await using var transaction = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken);
+                var taken = await TakeAsync();
+                // Not given up between the statement and its commit: a request that ends at that moment
+                // has its deposit credited or not, as the statement says, like before there was a lock.
+                await transaction.CommitAsync(CancellationToken.None);
+                return taken;
+            });
         if (updated == 0)
             return false;
         row.SetAsideAt = null;
@@ -444,6 +646,23 @@ public sealed class DepositService(
         row.AssignedManually = manual;
         return true;
     }
+
+    /// <summary>
+    /// Takes a deposit from the invoice that owns it and puts it back among the deposits that wait for a
+    /// decision, after BTCPay Server answered that this invoice does not get the payment. Only a deposit
+    /// without a payment on record is given back: one whose payment is on an invoice stays where it is.
+    /// </summary>
+    /// <param name="owner">The invoice the deposit was given to.</param>
+    /// <param name="reason">Why it waits again, for the person who decides.</param>
+    internal static Task<int> GiveBackAsync(ExchangePayDbContext db, string rowId, string owner, string reason, CancellationToken cancellationToken) =>
+        db.Deposits.Where(d => d.Id == rowId && d.InvoiceId == owner && d.PaymentId == null).ExecuteUpdateAsync(s => s
+            .SetProperty(d => d.StoreId, (string?)null)
+            .SetProperty(d => d.InvoiceId, (string?)null)
+            .SetProperty(d => d.PaymentMethodId, (string?)null)
+            .SetProperty(d => d.ReservationId, (string?)null)
+            .SetProperty(d => d.Attribution, AttributionKind.Unmatched)
+            .SetProperty(d => d.Reason, reason)
+            .SetProperty(d => d.AssignedManually, false), cancellationToken);
 
     private DepositPayment ToPayment(DepositData row, ReservationData? reservation, IReadOnlyDictionary<string, AccountData> accounts)
     {
@@ -514,7 +733,7 @@ public sealed class DepositService(
     /// <see cref="PaymentRecordOutcome.Added"/> or <see cref="PaymentRecordOutcome.AlreadyRecorded"/> the
     /// row's <see cref="DepositData.PaymentId"/> says whether the payment could be noted on the deposit.
     /// </returns>
-    private async Task<PaymentRecordOutcome?> RecordAsync(ExchangePayDbContext db, DepositData row, ReservationData? reservation,
+    internal async Task<PaymentRecordOutcome?> RecordAsync(ExchangePayDbContext db, DepositData row, ReservationData? reservation,
         IReadOnlyDictionary<string, AccountData> accounts, bool fresh, CancellationToken cancellationToken)
     {
         var payment = ToPayment(row, reservation, accounts);
@@ -671,18 +890,34 @@ public sealed class DepositService(
           ((d.State == DepositState.Settled && d.PaymentStatus != nameof(RecordedPaymentStatus.Settled)) ||
            (d.State == DepositState.Failed && d.PaymentStatus != nameof(RecordedPaymentStatus.Unaccounted)))));
 
-    /// <summary>Brings the payment of an owned deposit in line with what the exchange says now.</summary>
-    private async Task<PaymentRecordOutcome?> FollowAsync(ExchangePayDbContext db, DepositData row, Change change,
-        IReadOnlyDictionary<string, AccountData> accounts, CancellationToken cancellationToken)
+    /// <summary>
+    /// Whether a read that returned an owned deposit leaves anything to do for its payment: there is none
+    /// on record, the exchange says something new, or the payment on record is not the one the deposit's
+    /// state calls for.
+    /// </summary>
+    private static bool NeedsFollowing(DepositData row, Change change) =>
+        row.PaymentId is null || change != Change.None || !PaymentInLine(row.State, row.PaymentStatus);
+
+    /// <summary>The claims these deposits were credited through, by id, read in one statement.</summary>
+    private static async Task<Dictionary<string, ReservationData>> ClaimsOfAsync(ExchangePayDbContext db, IEnumerable<DepositData> rows,
+        CancellationToken cancellationToken)
     {
-        ReservationData? reservation = row.ReservationId is null
-            ? null
-            : await db.Reservations.AsNoTracking().FirstOrDefaultAsync(r => r.Id == row.ReservationId, cancellationToken);
+        var ids = rows.Select(r => r.ReservationId).OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+        if (ids.Length == 0)
+            return new Dictionary<string, ReservationData>(StringComparer.Ordinal);
+        return await db.Reservations.AsNoTracking().Where(r => ids.Contains(r.Id))
+            .ToDictionaryAsync(r => r.Id, StringComparer.Ordinal, cancellationToken);
+    }
+
+    /// <summary>
+    /// Brings the payment of an owned deposit in line with what the exchange says now. Asked only for a
+    /// deposit that <see cref="NeedsFollowing"/>.
+    /// </summary>
+    private async Task<PaymentRecordOutcome?> FollowAsync(ExchangePayDbContext db, DepositData row, Change change,
+        ReservationData? reservation, IReadOnlyDictionary<string, AccountData> accounts, CancellationToken cancellationToken)
+    {
         if (row.PaymentId is null)
             return await RecordAsync(db, row, reservation, accounts, true, cancellationToken);
-
-        if (change == Change.None && PaymentInLine(row.State, row.PaymentStatus))
-            return null;
         var payment = ToPayment(row, reservation, accounts);
         PaymentRecordOutcome outcome;
         // The status the payment has after the update: BTCPay Server keeps a settled payment settled
@@ -781,6 +1016,12 @@ public sealed class DepositService(
     public static bool IsFinal(DepositState state) => state is DepositState.Settled or DepositState.Failed;
 
     /// <summary>
+    /// True for a state in which the exchange has put the amount into the account's balance, final or not.
+    /// A deposit the exchange only announces, holds for its owner to act or took back is not in the balance.
+    /// </summary>
+    public static bool IsCredited(DepositState state) => state is DepositState.Processing or DepositState.Settled;
+
+    /// <summary>
     /// The deposits that belong to an invoice, are final at the exchange and have no payment on record,
     /// oldest first: a write to BTCPay Server failed or was interrupted (its database could not be
     /// reached, this server stopped between giving the deposit its owner and writing the payment, or
@@ -806,18 +1047,10 @@ public sealed class DepositService(
     }
 
     /// <summary>
-    /// Writes the payment of a deposit that belongs to an invoice of the store and has none on record,
-    /// because a person asked for it on the deposit's page.
+    /// Writes the payment of a deposit that has an owner and no payment on record, for the watcher, which
+    /// makes up for such payments by itself, whichever store they belong to.
     /// </summary>
-    /// <param name="depositId">The id of the deposit row, as returned by the lists.</param>
-    public Task<PaymentWriteResult> WritePaymentAsync(string storeId, string depositId, CancellationToken cancellationToken = default)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
-        ArgumentException.ThrowIfNullOrWhiteSpace(depositId);
-        return WriteOwedAsync(storeId, depositId, cancellationToken);
-    }
-
-    /// <summary>The same for the watcher, which makes up for such payments by itself, whichever store they belong to.</summary>
+    /// <param name="depositId">The id of the deposit row.</param>
     internal Task<PaymentWriteResult> WriteOwedPaymentAsync(string depositId, CancellationToken cancellationToken = default) =>
         WriteOwedAsync(null, depositId, cancellationToken);
 
@@ -827,16 +1060,20 @@ public sealed class DepositService(
     /// start (so a payment that was written and not noted is found, not written again), and a deposit
     /// the exchange rejected becomes what it would have become then: a payment that does not count.
     /// </summary>
-    private async Task<PaymentWriteResult> WriteOwedAsync(string? storeId, string depositId, CancellationToken cancellationToken)
+    /// <param name="storeId">
+    /// The store whose person asked for it (<see cref="DepositDecisions.WritePaymentAsync"/>): only a deposit
+    /// that store may see is written. Null for the watcher.
+    /// </param>
+    internal async Task<PaymentWriteResult> WriteOwedAsync(string? storeId, string depositId, CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var visible = storeId is null ? db.Deposits.AsNoTracking() : Visible(db, storeId);
+        var visible = storeId is null ? db.Deposits.AsNoTracking() : DepositQueries.Visible(db, storeId);
         var row = await visible.FirstOrDefaultAsync(d => d.Id == depositId, cancellationToken);
         if (row is null)
             return new PaymentWriteResult(PaymentWriteOutcome.NotFound, null);
         // Read once more behind the lock: a read of the account may have written the payment meanwhile,
         // or learnt that the exchange changed its mind about the deposit.
-        using var accountLock = await _accountLocks.AcquireAsync(row.AccountKey, cancellationToken);
+        using var accountLock = await locks.AcquireAsync(row.AccountKey, cancellationToken);
         row = await visible.FirstOrDefaultAsync(d => d.Id == depositId, cancellationToken);
         if (row is null)
             return new PaymentWriteResult(PaymentWriteOutcome.NotFound, null);
@@ -875,382 +1112,5 @@ public sealed class DepositService(
                 // An error while writing: the invoice may have the payment or not.
                 return new PaymentWriteResult(PaymentWriteOutcome.Failed, row);
         }
-    }
-
-    /// <summary>
-    /// What each of the given deposits still waits for and what the server does about it by itself
-    /// (<see cref="DepositOutlook"/>), by deposit row id. Asks the database only when one of them waits
-    /// for something: which of their exchange accounts have a key that works, and what the watcher reads
-    /// those accounts for on behalf of invoices.
-    /// </summary>
-    public async Task<IReadOnlyDictionary<string, DepositOutlook>> OutlookAsync(IReadOnlyCollection<DepositData> rows,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(rows);
-        var now = time.GetUtcNow();
-        var usable = new HashSet<string>(StringComparer.Ordinal);
-        var reads = new Dictionary<string, InvoiceReads>(StringComparer.Ordinal);
-        var keys = rows.Where(d => DepositOutlook.NeedOf(d) != DepositNeed.Nothing).Select(d => d.AccountKey)
-            .Distinct(StringComparer.Ordinal).ToArray();
-        if (keys.Length > 0)
-        {
-            await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-            // The same two questions the watcher asks when it decides which accounts to read.
-            usable.UnionWith(await db.Accounts.AsNoTracking()
-                .Where(a => keys.Contains(a.AccountKey) && a.AuthFailedAt == null)
-                .Select(a => a.AccountKey).Distinct().ToListAsync(cancellationToken));
-            var groups = await db.Reservations.AsNoTracking()
-                .Where(r => keys.Contains(r.AccountKey) && r.Address != null && (r.Active || r.LateUntil > now))
-                .GroupBy(r => new { r.AccountKey, r.Asset })
-                .Select(g => new { g.Key.AccountKey, g.Key.Asset, From = g.Min(r => r.From) })
-                .ToListAsync(cancellationToken);
-            foreach (var account in groups.GroupBy(g => g.AccountKey, StringComparer.Ordinal))
-                reads[account.Key] = new InvoiceReads(account.Select(g => g.Asset).ToHashSet(StringComparer.Ordinal), account.Min(g => g.From));
-        }
-        var result = new Dictionary<string, DepositOutlook>(StringComparer.Ordinal);
-        foreach (var row in rows)
-            result[row.Id] = DepositOutlook.Of(row, now, usable.Contains(row.AccountKey), reads.GetValueOrDefault(row.AccountKey));
-        return result;
-    }
-
-    /// <summary>
-    /// How many of the store's deposits that wait for <paramref name="need"/> the watcher does nothing for
-    /// by itself: the ones whose <see cref="DepositOutlook.Until"/> is null, counted by the database. A read
-    /// of the account for an invoice can still return such a deposit (<see cref="DepositOutlook.WithInvoiceReads"/>).
-    /// </summary>
-    public async Task<int> CountLeftAloneAsync(string storeId, DepositNeed need, CancellationToken cancellationToken = default)
-    {
-        if (need is not (DepositNeed.Payment or DepositNeed.Read))
-            return 0;
-        // DepositOutlook.Of, which says what the watcher does: both of its bounds count from the first read.
-        var now = time.GetUtcNow();
-        var since = now - DepositWatcher.FollowLimit;
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var waiting = Filter(Visible(db, storeId), new DepositFilter { Need = need });
-        // A missing payment is written from what is stored: no key is needed for that.
-        if (need == DepositNeed.Payment)
-            return await waiting.Where(d => d.FirstSeen <= since).CountAsync(cancellationToken);
-        var reach = now - DepositWatcher.FollowReach;
-        // An account is read while any store has a key for it that the exchange did not refuse.
-        var usable = db.Accounts.Where(a => a.AuthFailedAt == null).Select(a => a.AccountKey);
-        return await waiting
-            .Where(d => !(d.FirstSeen > since && d.Timestamp >= reach && usable.Contains(d.AccountKey)))
-            .CountAsync(cancellationToken);
-    }
-
-    // ---- Store-facing queries --------------------------------------------------------------------
-
-    /// <summary>
-    /// The deposits a store may see, newest first: the ones credited to its invoices, and the ownerless ones
-    /// on its exchange accounts.
-    /// </summary>
-    public async Task<IReadOnlyList<DepositData>> ListAsync(string storeId, DepositFilter? filter = null, CancellationToken cancellationToken = default)
-    {
-        filter ??= new DepositFilter();
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var query = Filter(Visible(db, storeId), filter, await SearchedAccountsAsync(db, storeId, filter, cancellationToken));
-        return await query
-            .OrderByDescending(d => d.FirstSeen).ThenBy(d => d.Id)
-            .Skip(Math.Max(0, filter.Skip)).Take(Math.Clamp(filter.Take, 1, MaxListPageSize + 1))
-            .ToListAsync(cancellationToken);
-    }
-
-    public async Task<int> CountAsync(string storeId, DepositFilter? filter = null, CancellationToken cancellationToken = default)
-    {
-        filter ??= new DepositFilter();
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        return await Filter(Visible(db, storeId), filter, await SearchedAccountsAsync(db, storeId, filter, cancellationToken))
-            .CountAsync(cancellationToken);
-    }
-
-    /// <summary>
-    /// The store's exchange accounts, read only for a search (<see cref="DepositFilter.Search"/>): the
-    /// exchange's id of a deposit is unique within its account and indexed together with it, so the search
-    /// names the accounts it looks in.
-    /// </summary>
-    private static async Task<string[]> SearchedAccountsAsync(ExchangePayDbContext db, string storeId, DepositFilter filter,
-        CancellationToken cancellationToken) =>
-        string.IsNullOrEmpty(filter.Search)
-            ? []
-            : await db.Accounts.AsNoTracking().Where(a => a.StoreId == storeId).Select(a => a.AccountKey).Distinct().ToArrayAsync(cancellationToken);
-
-    /// <summary>
-    /// Deposits on the store's accounts that no invoice owns and no person set aside: the list a person
-    /// decides from.
-    /// </summary>
-    public Task<IReadOnlyList<DepositData>> ListUnmatchedAsync(string storeId, int skip = 0, int take = 50, CancellationToken cancellationToken = default) =>
-        ListAsync(storeId, new DepositFilter { Owned = false, SetAside = false, Skip = skip, Take = take }, cancellationToken);
-
-    public async Task<DepositData?> GetAsync(string storeId, string depositId, CancellationToken cancellationToken = default)
-    {
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        return await Visible(db, storeId).FirstOrDefaultAsync(d => d.Id == depositId, cancellationToken);
-    }
-
-    private static IQueryable<DepositData> Visible(ExchangePayDbContext db, string storeId)
-    {
-        var keys = db.Accounts.Where(a => a.StoreId == storeId).Select(a => a.AccountKey);
-        return db.Deposits.AsNoTracking()
-            .Where(d => d.StoreId == storeId || (d.StoreId == null && keys.Contains(d.AccountKey)));
-    }
-
-    /// <param name="searchedAccounts">The exchange accounts a search looks in (<see cref="SearchedAccountsAsync"/>).</param>
-    private static IQueryable<DepositData> Filter(IQueryable<DepositData> query, DepositFilter filter, string[]? searchedAccounts = null)
-    {
-        if (filter.AccountId is { } accountId)
-            query = query.Where(d => d.AccountId == accountId);
-        if (filter.AccountKey is { } accountKey)
-            query = query.Where(d => d.AccountKey == accountKey);
-        if (!string.IsNullOrEmpty(filter.Search))
-        {
-            var text = filter.Search;
-            var keys = searchedAccounts ?? [];
-            // Both sides are equalities on the first columns of an index (the invoice id; the account
-            // with the exchange's id), so PostgreSQL looks both up and reads no other deposit.
-            query = query.Where(d => d.InvoiceId == text || (keys.Contains(d.AccountKey) && d.DepositId == text));
-        }
-        if (filter.Asset is { } asset)
-        {
-            asset = asset.ToUpperInvariant();
-            query = query.Where(d => d.Asset == asset);
-        }
-        if (filter.InvoiceId is { } invoiceId)
-            query = query.Where(d => d.InvoiceId == invoiceId);
-        if (filter.Attribution is { } attribution)
-            query = query.Where(d => d.Attribution == attribution);
-        if (filter.Owned is { } owned)
-            query = owned ? query.Where(d => d.InvoiceId != null) : query.Where(d => d.InvoiceId == null);
-        if (filter.State is { } state)
-            query = query.Where(d => d.State == state);
-        if (filter.SetAside is { } setAside)
-            query = setAside ? query.Where(d => d.SetAsideAt != null) : query.Where(d => d.SetAsideAt == null);
-        // The same three answers as DepositOutlook.NeedOf, asked of the database.
-        query = filter.Need switch
-        {
-            DepositNeed.Payment => query.Where(d => d.InvoiceId != null && d.PaymentId == null &&
-                                                    (d.State == DepositState.Settled || d.State == DepositState.Failed)),
-            DepositNeed.Read => query.Where(PaymentCanChange),
-            DepositNeed.Nothing => query.Where(d => d.InvoiceId == null ||
-                                                    (d.PaymentId != null &&
-                                                     ((d.State == DepositState.Settled && d.PaymentStatus == nameof(RecordedPaymentStatus.Settled)) ||
-                                                      (d.State == DepositState.Failed && d.PaymentStatus == nameof(RecordedPaymentStatus.Unaccounted))))),
-            _ => query
-        };
-        if (filter.From is { } from)
-        {
-            from = from.ToUniversalTime();
-            query = query.Where(d => d.FirstSeen >= from);
-        }
-        if (filter.To is { } to)
-        {
-            to = to.ToUniversalTime();
-            query = query.Where(d => d.FirstSeen <= to);
-        }
-        return query;
-    }
-
-    // ---- What a person decides -----------------------------------------------------------------
-
-    /// <summary>How far back from a deposit an invoice may have asked for it and still be suggested.</summary>
-    public static readonly TimeSpan CandidateReach = TimeSpan.FromDays(7);
-
-    /// <summary>
-    /// The reservations of the store's invoices that asked for the deposit's asset in the days before it
-    /// arrived, newest first and one per invoice: the invoices a person most likely means. A suggestion,
-    /// never a decision.
-    /// </summary>
-    public async Task<IReadOnlyList<ReservationData>> FindCandidatesAsync(string storeId, DepositData deposit, int take = 10,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(deposit);
-        var arrived = DepositAttributor.Effective(ToFacts(deposit));
-        var from = arrived - CandidateReach;
-        var to = arrived + DepositAttributor.ClockSkew;
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var rows = await db.Reservations.AsNoTracking()
-            .Where(r => r.StoreId == storeId && r.Asset == deposit.Asset && r.Address != null && r.From >= from && r.From <= to)
-            .OrderByDescending(r => r.From).ThenBy(r => r.Id)
-            .Take(MaxPageSize)
-            .ToListAsync(cancellationToken);
-        return rows
-            .GroupBy(r => r.InvoiceId, StringComparer.Ordinal)
-            // The reservation on the account the deposit arrived in says most about the invoice.
-            .Select(g => g.OrderByDescending(r => r.AccountKey == deposit.AccountKey).ThenByDescending(r => r.From).First())
-            .OrderByDescending(r => r.From).ThenBy(r => r.Id, StringComparer.Ordinal)
-            .Take(Math.Clamp(take, 1, MaxPageSize))
-            .ToArray();
-    }
-
-    /// <summary>The assets invoices of the store have asked for through this plugin, each named once.</summary>
-    public async Task<IReadOnlyList<string>> ReservedAssetsAsync(string storeId, CancellationToken cancellationToken = default)
-    {
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        // Asked one asset at a time, each time for the first one after the asset found last: every answer
-        // is one look into an index, so this costs as much as the store has assets. "Which assets" asked in
-        // one statement goes through every reservation the store ever had, and this is asked for every look
-        // at the deposits.
-        var assets = new List<string>();
-        var found = new HashSet<string>(StringComparer.Ordinal);
-        while (true)
-        {
-            var query = db.Reservations.AsNoTracking().Where(r => r.StoreId == storeId);
-            if (assets.Count > 0)
-            {
-                var last = assets[^1];
-                query = query.Where(r => string.Compare(r.Asset, last) > 0);
-            }
-            var next = await query.OrderBy(r => r.Asset).Select(r => r.Asset).FirstOrDefaultAsync(cancellationToken);
-            // An asset named twice would mean the database orders texts in a way that cannot be walked: stop then.
-            if (next is null || !found.Add(next))
-                return assets;
-            assets.Add(next);
-        }
-    }
-
-    /// <summary>
-    /// Sets an ownerless deposit aside because a person said it is not a payment for an invoice, or puts
-    /// it back among the deposits that wait for a decision.
-    /// </summary>
-    /// <returns>False when the store can't see the deposit or an invoice owns it.</returns>
-    public async Task<bool> SetAsideAsync(string storeId, string depositId, bool aside, CancellationToken cancellationToken = default)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
-        ArgumentException.ThrowIfNullOrWhiteSpace(depositId);
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var row = await Visible(db, storeId).FirstOrDefaultAsync(d => d.Id == depositId, cancellationToken);
-        if (row is null || row.HasOwner)
-            return false;
-        DateTimeOffset? at = aside ? row.SetAsideAt ?? time.GetUtcNow() : null;
-        var updated = await db.Deposits.Where(d => d.Id == row.Id && d.InvoiceId == null)
-            .ExecuteUpdateAsync(s => s.SetProperty(d => d.SetAsideAt, at), cancellationToken);
-        if (updated > 0)
-            logger.LogInformation("Store {StoreId}: deposit {DepositId} was {Action} by hand", storeId, row.DepositId,
-                aside ? "set aside" : "put back among the deposits to decide on");
-        return updated > 0;
-    }
-
-    /// <summary>
-    /// Why a person can't credit the deposit to an invoice right now. Null when nothing about the deposit
-    /// itself stands in the way.
-    /// </summary>
-    public static string? WhyNotAssignable(DepositData deposit)
-    {
-        ArgumentNullException.ThrowIfNull(deposit);
-        if (deposit.HasOwner)
-            return $"The deposit already belongs to invoice {deposit.InvoiceId}.";
-        if (deposit.Amount <= 0)
-            return "The deposit has no amount.";
-        return deposit.State switch
-        {
-            DepositState.Settled => null,
-            DepositState.Failed => "The exchange rejected or returned this deposit, so it can't be credited.",
-            DepositState.Held => "The exchange is holding this deposit until the account's owner acts. Sign in at the exchange and complete what it asks for; the deposit can be credited after that.",
-            _ => "The exchange has not finished this deposit yet. It can be credited once the exchange counts it as final."
-        };
-    }
-
-    // ---- Manual assignment ---------------------------------------------------------------------
-
-    /// <summary>
-    /// Credits an ownerless deposit to an invoice of the store because a person said so. The deposit must be
-    /// on one of the store's accounts and final at the exchange, and the invoice must accept the deposit's
-    /// asset through this plugin. A deposit the exchange has not finished is refused: after a decision by
-    /// hand nothing may be left that can still fail, because an unfinished deposit is only followed for a
-    /// limited time. The deposit is given back to the deposits that wait for a decision only when BTCPay
-    /// Server answered that the invoice does not get the payment. When writing the payment ends in an
-    /// error the deposit stays with the invoice (<see cref="AssignResult.PaymentOwed"/>).
-    /// </summary>
-    /// <param name="depositId">The id of the deposit row, as returned by the lists.</param>
-    public async Task<AssignResult> AssignDepositAsync(string storeId, string depositId, string invoiceId, CancellationToken cancellationToken = default)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
-        ArgumentException.ThrowIfNullOrWhiteSpace(depositId);
-        ArgumentException.ThrowIfNullOrWhiteSpace(invoiceId);
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var row = await Visible(db, storeId).FirstOrDefaultAsync(d => d.Id == depositId, cancellationToken);
-        if (row is null)
-            return AssignResult.Failed("The deposit was not found.");
-        // Decided on the deposit as it stands once no read of its account is at work on it: a read that
-        // has just learnt that the exchange rejected the deposit must not be overtaken by this decision.
-        using var accountLock = await _accountLocks.AcquireAsync(row.AccountKey, cancellationToken);
-        row = await Visible(db, storeId).FirstOrDefaultAsync(d => d.Id == depositId, cancellationToken);
-        if (row is null)
-            return AssignResult.Failed("The deposit was not found.");
-        if (WhyNotAssignable(row) is { } obstacle)
-            return AssignResult.Failed(obstacle);
-
-        var invoice = await invoices.GetAsync(invoiceId, cancellationToken);
-        if (invoice is null || !string.Equals(invoice.StoreId, storeId, StringComparison.Ordinal))
-            return AssignResult.Failed("The invoice was not found in this store.");
-        var paymentMethodId = ExchangePayAssets.IdOf(row.Asset);
-        if (!invoice.PaymentMethodIds.Contains(paymentMethodId, StringComparer.OrdinalIgnoreCase))
-            return AssignResult.Failed($"The invoice does not accept {row.Asset} through ExchangePay.");
-
-        // The reservation the invoice had on this account, when there was one, gives the payment its address.
-        var reservations = await db.Reservations.AsNoTracking()
-            .Where(r => r.InvoiceId == invoiceId && r.PaymentMethodId == paymentMethodId && r.Address != null)
-            .OrderByDescending(r => r.CreatedAt)
-            .ToListAsync(cancellationToken);
-        var reservation = reservations.FirstOrDefault(r => r.AccountKey == row.AccountKey) ?? reservations.FirstOrDefault();
-
-        if (!await TakeOwnershipAsync(db, row, storeId, invoice.Id, paymentMethodId, reservation?.Id, AttributionKind.Matched,
-                "Credited to the invoice by hand.", true, cancellationToken))
-        {
-            // The deposit is not what this decision went by any more. The person is told what it is now.
-            var changed = await db.Deposits.AsNoTracking().FirstOrDefaultAsync(d => d.Id == depositId, cancellationToken);
-            if (changed is null)
-                return AssignResult.Failed("The deposit was not found.");
-            if (changed.HasOwner)
-                return AssignResult.Failed("The deposit was credited to an invoice in the meantime.");
-            return AssignResult.Failed(WhyNotAssignable(changed) ??
-                "What the exchange reports about this deposit changed while it was being credited, so nothing was credited. Have a look at the deposit as it is now and decide again.");
-        }
-        // The deposit has its owner. What follows belongs to that and does not end with the request: a
-        // request that is given up at this point would leave the deposit without its payment.
-        var uncancelled = CancellationToken.None;
-        // The payment is written from the row as it stands with its owner: another server process may have
-        // saved more about the deposit since this request read it.
-        row = await db.Deposits.AsNoTracking().FirstOrDefaultAsync(d => d.Id == depositId, uncancelled) ?? row;
-
-        var accounts = await db.Accounts.AsNoTracking().Where(a => a.AccountKey == row.AccountKey)
-            .ToDictionaryAsync(a => a.Id, StringComparer.Ordinal, uncancelled);
-        var outcome = await RecordAsync(db, row, reservation, accounts, false, uncancelled);
-        if (outcome is PaymentRecordOutcome.Conflict or PaymentRecordOutcome.InvoiceUnavailable)
-        {
-            // BTCPay Server answered, and the answer is that this invoice does not get the payment:
-            // nothing was credited, and the deposit waits for a decision again.
-            var owner = invoice.Id;
-            await db.Deposits.Where(d => d.Id == row.Id && d.InvoiceId == owner && d.PaymentId == null).ExecuteUpdateAsync(s => s
-                .SetProperty(d => d.StoreId, (string?)null)
-                .SetProperty(d => d.InvoiceId, (string?)null)
-                .SetProperty(d => d.PaymentMethodId, (string?)null)
-                .SetProperty(d => d.ReservationId, (string?)null)
-                .SetProperty(d => d.Attribution, AttributionKind.Unmatched)
-                .SetProperty(d => d.Reason, "Crediting it to an invoice by hand failed, so it waits for a decision again.")
-                .SetProperty(d => d.AssignedManually, false), uncancelled);
-            return AssignResult.Failed(outcome == PaymentRecordOutcome.Conflict
-                ? "A payment for this deposit already exists on another invoice."
-                : $"Invoice {invoice.Id} can't take the payment: it no longer exists, or it can no longer be paid with {row.Asset} through ExchangePay.");
-        }
-        logger.LogInformation("Store {StoreId}: deposit {DepositId} was assigned by hand to invoice {InvoiceId}", storeId, row.DepositId, invoice.Id);
-        if (row.PaymentId is null)
-        {
-            // An error, and no answer: the invoice may have the payment or not. The deposit is not given
-            // back, because a deposit without an owner whose payment is on an invoice could be credited or
-            // set aside a second time. It stays with the invoice, and the payment is made up for: the next
-            // try finds it under its id or writes it.
-            logger.LogWarning("Store {StoreId}: deposit {DepositId} belongs to invoice {InvoiceId} now, but its payment is not on record. It is made up for like every payment that was never written.",
-                storeId, row.DepositId, invoice.Id);
-        }
-        try
-        {
-            await recorder.WriteInvoiceLogAsync(invoice.Id,
-                $"Deposit {row.DepositId} ({row.Amount} {row.Asset}) was assigned to this invoice by hand.", false, uncancelled);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            logger.LogWarning(ex, "Invoice {InvoiceId}: the note about a manual assignment could not be written", invoice.Id);
-        }
-        return new AssignResult(true, null, await db.Deposits.AsNoTracking().FirstOrDefaultAsync(d => d.Id == row.Id, uncancelled) ?? row);
     }
 }

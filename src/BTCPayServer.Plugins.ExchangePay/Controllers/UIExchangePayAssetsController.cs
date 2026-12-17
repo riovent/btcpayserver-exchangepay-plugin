@@ -3,6 +3,7 @@ using BTCPayServer.Models;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Models;
 using BTCPayServer.Plugins.ExchangePay.Services;
+using ExchangePay.Core.Catalog;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Localization;
@@ -17,6 +18,7 @@ public sealed class UIExchangePayAssetsController(
     ExchangePayAssets assets,
     AccountService accounts,
     IStoreGateway stores,
+    StoreNames names,
     IStringLocalizer stringLocalizer)
     : ExchangePayStoreController(stringLocalizer)
 {
@@ -34,7 +36,8 @@ public sealed class UIExchangePayAssetsController(
     {
         var all = await accounts.ListAsync(StoreId, HttpContext.RequestAborted);
         var receiving = all.Where(a => a.CanReceive).ToList();
-        var rows = StoreAssets.Describe(CurrentStore, assets.All, receiving).Select(AssetRowViewModel.From).ToList();
+        var book = await NamesAsync();
+        var rows = StoreAssets.Describe(CurrentStore, assets.All, receiving, book).Select(AssetRowViewModel.From).ToList();
         var askable = Askable(receiving);
         var listed = rows.Select(r => r.Code).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var list = Read(skip, count, searchText, state);
@@ -56,7 +59,7 @@ public sealed class UIExchangePayAssetsController(
             // An asset on the list was asked about already, so only the others can be asked for.
             OtherAssets = askable.Count == 0
                 ? []
-                : assets.All.Where(a => !listed.Contains(a.Code)).Select(a => new OtherAssetViewModel(a.Code, a.Name)).ToList()
+                : assets.All.Where(a => !listed.Contains(a.Code)).Select(a => new OtherAssetViewModel(a.Code, book.Asset(a.Code))).ToList()
         };
         // The pager makes its links from the address of the request; what the page made of it goes over it.
         model.PaginationQuery = model.Route(page: false).ToDictionary(pair => pair.Key, pair => (object)pair.Value);
@@ -131,7 +134,8 @@ public sealed class UIExchangePayAssetsController(
             return back;
         }
 
-        var state = StoreAssets.DescribeOne(store, definition, await ReceivingAsync());
+        var book = await NamesAsync();
+        var state = StoreAssets.DescribeOne(store, definition, await ReceivingAsync(), book);
         if (state.Offered.Count == 0)
         {
             if (failed.Count > 0)
@@ -149,7 +153,7 @@ public sealed class UIExchangePayAssetsController(
 
         if (StoreAssets.SetAccepted(store, definition.Code, true))
             await stores.SaveAsync(store, HttpContext.RequestAborted);
-        var now = StoreAssets.DescribeOne(store, definition, await ReceivingAsync());
+        var now = StoreAssets.DescribeOne(store, definition, await ReceivingAsync(), book);
         if (now.Payable.Count == 0)
         {
             // Only possible when the store kept networks chosen for the asset from an earlier time.
@@ -211,8 +215,9 @@ public sealed class UIExchangePayAssetsController(
         if (assets.Catalog.Find(asset) is not { } definition)
             return NotFound();
         var receiving = await ReceivingAsync();
-        var state = StoreAssets.DescribeOne(CurrentStore, definition, receiving);
-        return Page("EditAsset", AssetViewModel.From(StoreId, state, AssetInput.From(state), receiving.Count));
+        var book = await NamesAsync();
+        var state = StoreAssets.DescribeOne(CurrentStore, definition, receiving, book);
+        return Page("EditAsset", AssetViewModel.From(StoreId, state, AssetInput.From(state), receiving.Count, book));
     }
 
     [HttpPost("assets/{asset}")]
@@ -222,7 +227,8 @@ public sealed class UIExchangePayAssetsController(
             return NotFound();
         var store = CurrentStore;
         var receiving = await ReceivingAsync();
-        var state = StoreAssets.DescribeOne(store, definition, receiving);
+        var book = await NamesAsync();
+        var state = StoreAssets.DescribeOne(store, definition, receiving, book);
 
         var errors = new List<(string Text, object[] Values)>();
         var networks = input.Read(state, errors);
@@ -234,7 +240,7 @@ public sealed class UIExchangePayAssetsController(
             ModelState.Clear();
             foreach (var (text, values) in errors)
                 ModelState.AddModelError(string.Empty, StringLocalizer[text, values].Value);
-            return Page("EditAsset", AssetViewModel.From(StoreId, state, input, receiving.Count));
+            return Page("EditAsset", AssetViewModel.From(StoreId, state, input, receiving.Count, book));
         }
 
         // The settings first: accepting needs them, and settings that could not be read are replaced.
@@ -243,7 +249,7 @@ public sealed class UIExchangePayAssetsController(
         if (changed)
             await stores.SaveAsync(store, HttpContext.RequestAborted);
 
-        var now = StoreAssets.DescribeOne(store, definition, receiving);
+        var now = StoreAssets.DescribeOne(store, definition, receiving, book);
         if (now is { Accepted: true, Payable.Count: 0 })
             Warn(StringLocalizer["{0} was saved.", definition.Code].Value, [NotPayable(now)]);
         else if (now.Accepted)
@@ -291,6 +297,9 @@ public sealed class UIExchangePayAssetsController(
         ? StringLocalizer["No account that can receive takes {0} right now. A new invoice can still show {0} in its checkout, but a payer who picks it there gets no address to pay to until one does.", asset.Asset.Code].Value
         : StringLocalizer["No account that can receive takes {0} on a network you chose. A new invoice can still show {0} in its checkout, but a payer who picks it there gets no address to pay to until one does.", asset.Asset.Code].Value;
 
+    /// <summary>What the store calls its assets and networks.</summary>
+    private Task<NameBook> NamesAsync() => names.GetAsync(StoreId, HttpContext.RequestAborted);
+
     private async Task<List<AccountView>> ReceivingAsync() =>
         (await accounts.ListAsync(StoreId, HttpContext.RequestAborted)).Where(a => a.CanReceive).ToList();
 
@@ -299,5 +308,5 @@ public sealed class UIExchangePayAssetsController(
     /// asked about each asset on its own.
     /// </summary>
     private static List<AccountView> Askable(IEnumerable<AccountView> receiving) =>
-        receiving.Where(a => AccountService.DescribesAssetsOneByOne(a.Exchange)).ToList();
+        receiving.Where(a => CatalogueReader.DescribesAssetsOneByOne(a.Exchange)).ToList();
 }

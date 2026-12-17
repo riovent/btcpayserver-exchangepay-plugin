@@ -1,4 +1,5 @@
 @using BTCPayServer.Client
+@using BTCPayServer.Plugins.ExchangePay.Presenters
 @using BTCPayServer.Plugins.ExchangePay.Services
 @model PayoutWithdrawalsViewModel
 @{
@@ -79,6 +80,43 @@
         <p>
             <a asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-route-storeId="@Model.StoreId" id="PayoutsBackToEnded" text-translate="true">Back to the ended withdrawals</a>
         </p>
+        @{ var openFilter = Model.OpenFilter; }
+        @if (Model.Open.Count > 0 || openFilter.Active || openPager.Total > 0)
+        {
+            <form method="get" asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-route-storeId="@Model.StoreId" asp-fragment="@PayoutPages.OpenFragment" id="PayoutsOpenFilter" class="d-flex flex-wrap align-items-end gap-3 mb-3">
+                @foreach (var (name, value) in openPager.Cleared())
+                {
+                    <input type="hidden" name="@name" value="@value" />
+                }
+                <div>
+                    <label for="PayoutsOpenState" class="form-label" text-translate="true">State</label>
+                    <select id="PayoutsOpenState" name="state" class="form-select w-auto">
+                        <option value="" text-translate="true">Every state</option>
+                        @foreach (var state in PayoutPages.OpenStates)
+                        {
+                            <option value="@state" selected="@(openFilter.State == state)">@StringLocalizer[PayoutPages.StateText(state)]</option>
+                        }
+                    </select>
+                </div>
+                <div>
+                    <label for="PayoutsOpenAsset" class="form-label" text-translate="true">Asset</label>
+                    <select id="PayoutsOpenAsset" name="asset" class="form-select w-auto">
+                        <option value="" text-translate="true">Every asset</option>
+                        @foreach (var asset in openFilter.Assets)
+                        {
+                            <option value="@asset" selected="@(asset == openFilter.Asset)">@asset</option>
+                        }
+                    </select>
+                </div>
+                <div class="d-flex align-items-center gap-3">
+                    <button type="submit" class="btn btn-secondary" id="PayoutsOpenFilterSubmit" text-translate="true">Filter</button>
+                    @if (openFilter.Active)
+                    {
+                        <a asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-all-route-data="@OfStore(openPager.Cleared())" asp-fragment="@PayoutPages.OpenFragment" id="PayoutsOpenClear" text-translate="true">Clear filters</a>
+                    }
+                </div>
+            </form>
+        }
         @if (Model.Open.Count > 0)
         {
             await Rows(Model.Open, "PayoutsOpen", false);
@@ -88,6 +126,13 @@
             <p class="text-secondary" id="PayoutsOpenBeyond">
                 <span text-translate="true">There is no withdrawal this far back.</span>
                 <a asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-all-route-data="@OfStore(openPager.Values(0, openPager.Count))" asp-fragment="@PayoutPages.OpenFragment" text-translate="true">Back to the first page</a>
+            </p>
+        }
+        else if (openFilter.Active)
+        {
+            <p class="text-secondary" id="PayoutsOpenNoMatch">
+                <span text-translate="true">No withdrawal that has not ended matches these filters.</span>
+                <a asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-all-route-data="@OfStore(openPager.Cleared())" asp-fragment="@PayoutPages.OpenFragment" text-translate="true">Clear filters</a>
             </p>
         }
         else

@@ -24,6 +24,11 @@ public sealed class PromptNetwork
 public sealed class ExchangePayPromptDetails
 {
     public string? Asset { get; set; }
+    /// <summary>
+    /// The name of the asset as the store showed it when the prompt was made. Null on a prompt made before
+    /// names were kept; the name that comes with the plugin is shown then.
+    /// </summary>
+    public string? AssetName { get; set; }
     public List<PromptNetwork> Networks { get; set; } = [];
 
     /// <summary>The reservation behind the address shown. Null until a network was picked.</summary>
@@ -44,6 +49,14 @@ public sealed class ExchangePayPromptDetails
     public string? Exchange { get; set; }
     public string? AccountId { get; set; }
     public string? AccountLabel { get; set; }
+
+    /// <summary>
+    /// The exchanges whose gift cards the store took when the prompt was made, by their ids: what the
+    /// checkout offers beside a deposit. Left out where there is none, so a prompt of a store that takes no
+    /// gift card is stored as it always was.
+    /// </summary>
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public List<string>? GiftCards { get; set; }
 
     [JsonIgnore]
     public bool HasSelection => !string.IsNullOrEmpty(Address) && !string.IsNullOrEmpty(NetworkId);

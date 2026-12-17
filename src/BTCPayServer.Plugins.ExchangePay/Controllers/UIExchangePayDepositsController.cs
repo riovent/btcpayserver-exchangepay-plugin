@@ -1,7 +1,6 @@
 using System.Globalization;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
-using BTCPayServer.Plugins.ExchangePay.Hosting;
 using BTCPayServer.Plugins.ExchangePay.Models;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using ExchangePay.Core;
@@ -17,12 +16,14 @@ namespace BTCPayServer.Plugins.ExchangePay.Controllers;
 /// which invoice a deposit goes that the rules could not credit, and which deposits are not payments at all.
 /// </summary>
 public sealed class UIExchangePayDepositsController(
-    DepositService deposits,
+    DepositQueries deposits,
+    DepositDecisions decisions,
     AccountService accounts,
-    IAccountHistoryReader reader,
+    DepositReader reader,
     IInvoiceLookup invoices,
     ExchangePayAssets assets,
     TimeProvider time,
+    StoreNames names,
     IStringLocalizer stringLocalizer)
     : ExchangePayStoreController(stringLocalizer)
 {
@@ -54,7 +55,9 @@ public sealed class UIExchangePayDepositsController(
         var lookAssets = await LookAssetsAsync(cancellationToken);
         var narrowing = Narrow(byKey, account, asset, state, from, to, searchText, timezone);
         count = ListPaging.SizeOf(count);
-        skip = Math.Max(0, skip);
+        // The address says where the page starts, and a page further back costs the database every row
+        // before it. Beyond the list's reach the page says to narrow the list instead.
+        skip = ListPagerViewModel.StartOf(skip);
 
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var each in DepositLists.All)
@@ -73,6 +76,11 @@ public sealed class UIExchangePayDepositsController(
             rows = rows.Take(count).ToList();
         else if (total is null && (rows.Count > 0 || skip == 0))
             total = skip + rows.Count;
+        // The last page the list leads to: the pager offers no page further on, which it does where no
+        // total says that one follows, and the page says how to see older deposits.
+        var atReach = more && skip >= ListPagerViewModel.Reach;
+        if (atReach)
+            total = null;
 
         // Only the two lists of deposits that wait for something say what the server still does about each.
         var outlooks = DepositLists.Waiting(list) ? await deposits.OutlookAsync(rows, cancellationToken) : null;
@@ -88,11 +96,12 @@ public sealed class UIExchangePayDepositsController(
             ViewData.SetPageTimeZone(zone);
 
         var shownAssets = lookAssets.Concat(rows.Select(d => d.Asset)).Append(narrowing.Asset).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var book = await names.GetAsync(StoreId, cancellationToken);
         var model = new DepositsViewModel
         {
             StoreId = StoreId,
             Show = list,
-            Deposits = rows.Select(d => DepositRowViewModel.From(d, byKey, outlooks?[d.Id])).ToList(),
+            Deposits = rows.Select(d => DepositRowViewModel.From(d, byKey, outlooks?[d.Id], book)).ToList(),
             OpenCount = counts[DepositLists.Open],
             AsideCount = counts[DepositLists.Aside],
             CreditedCount = counts[DepositLists.Credited],
@@ -101,6 +110,7 @@ public sealed class UIExchangePayDepositsController(
             Skip = skip,
             Count = count,
             Total = total,
+            AtReach = atReach,
             SearchText = narrowing.Search,
             Account = narrowing.Account,
             Asset = narrowing.Asset,
@@ -198,16 +208,14 @@ public sealed class UIExchangePayDepositsController(
             return back;
         }
 
-        var arrived = deposit.Timestamp < deposit.FirstSeen ? deposit.Timestamp : deposit.FirstSeen;
-        var from = arrived - DepositAttributor.ClockSkew - DepositWatcher.HistoryMargin;
         try
         {
             using var deadline = ExchangeDeadline();
-            var result = await reader.ReadAsync(new HistoryRead(deposit.AccountKey, from, time.GetUtcNow(), [deposit.Asset]), deadline.Token);
+            var read = await reader.ReadAgainAsync(deposit, deadline.Token);
             var now = await deposits.GetAsync(StoreId, depositId, cancellationToken);
             if (now is null)
                 return RedirectToAction(nameof(Deposits), new { storeId = StoreId });
-            if (now.LastSeen < result.SeenAt)
+            if (!read.Returned)
                 Warn(StringLocalizer["\"{0}\" did not return this deposit, so this read changed nothing about it.", account.Label].Value, []);
             else
                 SayWhatTheReadLeft(deposit, now, account.Label);
@@ -277,7 +285,7 @@ public sealed class UIExchangePayDepositsController(
         if (await deposits.GetAsync(StoreId, depositId, cancellationToken) is null)
             return NotFound();
         var back = RedirectToAction(nameof(Deposit), new { storeId = StoreId, depositId });
-        var result = await deposits.WritePaymentAsync(StoreId, depositId, cancellationToken);
+        var result = await decisions.WritePaymentAsync(StoreId, depositId, cancellationToken);
         if (result.Deposit is not { } deposit)
             return NotFound();
         var invoiceId = deposit.InvoiceId ?? "";
@@ -319,16 +327,19 @@ public sealed class UIExchangePayDepositsController(
 
     /// <summary>
     /// Credits a deposit to an invoice because a person said so. The first request only shows what is about
-    /// to happen; nothing is written until the person confirms on that page.
+    /// to happen; nothing is written until the person confirms on that page. The confirmation carries what
+    /// that page showed (<paramref name="shown"/>): one that carries nothing, or what is no longer so, shows
+    /// the page again as things are now and writes nothing, so that the decision is always taken on what
+    /// was read.
     /// </summary>
     [HttpPost("deposits/{depositId}/assign")]
-    public async Task<IActionResult> Assign(string depositId, string? invoiceId, bool confirmed = false)
+    public async Task<IActionResult> Assign(string depositId, string? invoiceId, bool confirmed = false, string? shown = null)
     {
         var cancellationToken = HttpContext.RequestAborted;
         if (await deposits.GetAsync(StoreId, depositId, cancellationToken) is not { } deposit)
             return NotFound();
         var back = RedirectToAction(nameof(Deposit), new { storeId = StoreId, depositId });
-        if (DepositService.WhyNotAssignable(deposit) is { } obstacle)
+        if (DepositDecisions.WhyNotAssignable(deposit) is { } obstacle)
         {
             Failure(obstacle);
             return back;
@@ -351,20 +362,27 @@ public sealed class UIExchangePayDepositsController(
             return back;
         }
 
-        var row = DepositRowViewModel.From(deposit, ByKey(await accounts.ListAsync(StoreId, cancellationToken)));
+        var row = DepositRowViewModel.From(deposit, ByKey(await accounts.ListAsync(StoreId, cancellationToken)),
+            names: await names.GetAsync(StoreId, cancellationToken));
+        var page = new AssignDepositViewModel
+        {
+            StoreId = StoreId,
+            Deposit = row,
+            InvoiceId = invoice.Id,
+            Stage = invoice.Stage,
+            Price = invoice.Price,
+            Currency = invoice.Currency,
+            CreatedAt = invoice.CreatedAt
+        };
         if (!confirmed)
-            return Page("AssignDeposit", new AssignDepositViewModel
-            {
-                StoreId = StoreId,
-                Deposit = row,
-                InvoiceId = invoice.Id,
-                Stage = invoice.Stage,
-                Price = invoice.Price,
-                Currency = invoice.Currency,
-                CreatedAt = invoice.CreatedAt
-            });
+            return Page("AssignDeposit", page);
+        if (!string.Equals(shown, page.Shown, StringComparison.Ordinal))
+        {
+            Failure(StringLocalizer[AssignDepositViewModel.ChangedText].Value);
+            return Page("AssignDeposit", page);
+        }
 
-        var result = await deposits.AssignDepositAsync(StoreId, depositId, invoice.Id, cancellationToken);
+        var result = await decisions.AssignDepositAsync(StoreId, depositId, invoice.Id, deposit.Amount, cancellationToken);
         if (!result.Ok || result.Deposit is not { } credited)
             Failure(StringLocalizer["The deposit was not credited: {0}", result.Error ?? ""].Value);
         else if (result.PaymentOwed)
@@ -389,7 +407,7 @@ public sealed class UIExchangePayDepositsController(
         var cancellationToken = HttpContext.RequestAborted;
         if (await deposits.GetAsync(StoreId, depositId, cancellationToken) is not { } deposit)
             return NotFound();
-        if (!await deposits.SetAsideAsync(StoreId, depositId, aside, cancellationToken))
+        if (!await decisions.SetAsideAsync(StoreId, depositId, aside, cancellationToken))
         {
             // Only a deposit without an invoice is set aside or put back. This one may have got its
             // invoice after the page was opened, so the invoice is taken from the deposit as it is now.
@@ -545,6 +563,7 @@ public sealed class UIExchangePayDepositsController(
     {
         var all = await accounts.ListAsync(StoreId, cancellationToken);
         var byKey = ByKey(all);
+        var book = await names.GetAsync(StoreId, cancellationToken);
         var candidates = new List<DepositCandidateViewModel>();
         if (!deposit.HasOwner)
         {
@@ -564,7 +583,7 @@ public sealed class UIExchangePayDepositsController(
                     CreatedAt = invoice.CreatedAt,
                     AskedAt = reservation.From,
                     ExpectedAmount = reservation.ExpectedAmount,
-                    NetworkName = NetworkCatalog.DisplayName(reservation.NetworkId, reservation.Chain),
+                    NetworkName = book.Network(reservation.NetworkId, reservation.Chain),
                     SameAccount = reservation.AccountKey == deposit.AccountKey
                 });
             }
@@ -572,8 +591,8 @@ public sealed class UIExchangePayDepositsController(
         return new DepositViewModel
         {
             StoreId = StoreId,
-            Deposit = DepositRowViewModel.From(deposit, byKey, (await deposits.OutlookAsync([deposit], cancellationToken))[deposit.Id]),
-            Obstacle = deposit.HasOwner ? null : DepositService.WhyNotAssignable(deposit),
+            Deposit = DepositRowViewModel.From(deposit, byKey, (await deposits.OutlookAsync([deposit], cancellationToken))[deposit.Id], book),
+            Obstacle = deposit.HasOwner ? null : DepositDecisions.WhyNotAssignable(deposit),
             CanRead = Readable(all).Any(a => a.AccountKey == deposit.AccountKey),
             Candidates = candidates
         };
@@ -584,5 +603,5 @@ public sealed class UIExchangePayDepositsController(
 public static class DepositText
 {
     /// <summary>The amount as the exchange gave it, without zeros at the end and without digit grouping.</summary>
-    public static string Amount(decimal amount) => amount.ToString("0.############################", CultureInfo.InvariantCulture);
+    public static string Amount(decimal amount) => Digits.Plain(amount);
 }

@@ -6,6 +6,23 @@ namespace BTCPayServer.Plugins.ExchangePay.Models;
 /// <summary>The page "Settlement".</summary>
 public sealed class SettlementPageViewModel
 {
+    /// <summary>The title, the question and the word to type of the dialog that asks before a new ledger.</summary>
+    public const string NewLedgerTitle = "Start a new ledger";
+    public const string NewLedgerQuestion =
+        "Every pool of this store is brought to zero. What was credited until now is no longer sold or sent on by the plugin; " +
+        "it stays on the exchange accounts as it is. Only payments credited from now on are settled. This cannot be taken back.";
+    public const string NewLedgerWord = "Start";
+    /// <summary>
+    /// How many rows of one kind "Needs you" lists. What waits beyond them is counted in one line that
+    /// leads to the list they are in, narrowed to them.
+    /// </summary>
+    public const int NeedsYouLength = 20;
+    /// <summary>The parts of the page its lists are in: the links of a list leave the browser there.</summary>
+    public const string PoolsFragment = "Pools";
+    public const string DestinationsFragment = "Destinations";
+    public const string OpenFragment = "Open";
+    public const string AwaitedFragment = "Awaited";
+
     public required string StoreId { get; init; }
     public bool Enabled { get; init; }
     public bool Convert { get; init; }
@@ -14,11 +31,24 @@ public sealed class SettlementPageViewModel
     /// <summary>A person paused the store: the page offers "Resume" instead of "Pause".</summary>
     public bool PausedByPerson { get; init; }
     public IReadOnlyList<PauseRowViewModel> Pauses { get; init; } = [];
+    /// <summary>What waits for a person, no more of a kind than <see cref="NeedsYouLength"/>.</summary>
     public IReadOnlyList<NeedsYouRowViewModel> NeedsYou { get; init; } = [];
+    /// <summary>What waits for a person beyond the rows of "Needs you", by kind, with where the rest is listed.</summary>
+    public IReadOnlyList<NeedsYouMoreViewModel> MoreNeedsYou { get; init; } = [];
+    /// <summary>The page of the pools that was asked for.</summary>
     public IReadOnlyList<PoolRowViewModel> Pools { get; init; } = [];
+    /// <summary>What the pools were narrowed to.</summary>
+    public PoolFilterViewModel PoolFilter { get; init; } = new();
+    /// <summary>Where in the pools the page is, and what its links carry.</summary>
+    public ListPagerViewModel? PoolPager { get; init; }
     /// <summary>The store's deposits counted since the ledger started that are not final after 14 days.</summary>
     public int NotFinalDeposits { get; init; }
+    /// <summary>The page of the open runs that was asked for, the oldest first.</summary>
     public IReadOnlyList<RunRowViewModel> OpenRuns { get; init; } = [];
+    /// <summary>What the open runs were narrowed to.</summary>
+    public OpenRunFilterViewModel OpenFilter { get; init; } = new();
+    /// <summary>Where in the open runs the page is, and what its links carry.</summary>
+    public ListPagerViewModel? OpenPager { get; init; }
     /// <summary>
     /// The transfers that left and whose arrival at the main account is still awaited. They are shown
     /// whatever page and filter the ended runs have, because "It arrived" is decided from their line.
@@ -42,8 +72,17 @@ public sealed class SettlementPageViewModel
     public bool ConfirmsAddresses { get; init; }
     /// <summary>The label of the main account the settings name; null when none is named or it is gone.</summary>
     public string? MainAccountLabel { get; init; }
-    /// <summary>The main accounts' addresses transfers go to, one per asset and network.</summary>
+    /// <summary>The page that was asked for of the main accounts' addresses transfers go to, one per asset and network.</summary>
     public IReadOnlyList<DestinationRowViewModel> Destinations { get; init; } = [];
+    /// <summary>What the addresses were narrowed to.</summary>
+    public DestinationFilterViewModel DestinationFilter { get; init; } = new();
+    /// <summary>Where in the addresses the page is, and what its links carry.</summary>
+    public ListPagerViewModel? DestinationPager { get; init; }
+    /// <summary>
+    /// How many of the store's receiving accounts, and of the exchanges they are at, have a value of their
+    /// own for selling or for transfers. What the page says about the store's settings does not hold for them.
+    /// </summary>
+    public int OwnSettlementSettings { get; init; }
 }
 
 /// <summary>A main account's address that transfers are sent to, with its state.</summary>
@@ -115,7 +154,87 @@ public sealed class NeedsYouRowViewModel
     /// <summary>The <c>UpdatedAt</c> of the run the row was made for, in UTC ticks.</summary>
     public long RunSeen { get; init; }
     public string? DestinationId { get; init; }
+    /// <summary>
+    /// What the address of the page carries so that the address the row speaks of is on it: the list of
+    /// the addresses without its filters, at the page the address is on. Null for a row of another kind.
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? DestinationPage { get; init; }
     public string? PayoutWithdrawalId { get; init; }
+}
+
+/// <summary>What waits for a person beyond the rows "Needs you" lists: how many of which kind, and where they are listed.</summary>
+public sealed class NeedsYouMoreViewModel
+{
+    /// <summary>The kind the rows are of.</summary>
+    public NeedsYouKind Kind { get; init; }
+    public int Count { get; init; }
+    /// <summary>The part of the page the rest is listed in.</summary>
+    public required string Fragment { get; init; }
+    /// <summary>What the address of the page carries so that the list shows them, the store aside.</summary>
+    public required IReadOnlyDictionary<string, string> Values { get; init; }
+}
+
+/// <summary>Which pools the list shows.</summary>
+public static class PoolShows
+{
+    /// <summary>Something is in them: available, reserved or missing.</summary>
+    public const string Funds = "funds";
+    /// <summary>They wait for a person: three runs in a row failed, or something is missing.</summary>
+    public const string Needs = "needs";
+    public static readonly IReadOnlyList<string> All = [Funds, Needs];
+}
+
+/// <summary>What the pools of the page "Settlement" are narrowed to.</summary>
+public sealed class PoolFilterViewModel
+{
+    /// <summary>The store's exchange accounts that have a pool.</summary>
+    public IReadOnlyList<KeyValuePair<string, string>> Accounts { get; init; } = [];
+    /// <summary>The id of the account whose pools are shown; null for every account.</summary>
+    public string? Account { get; init; }
+    /// <summary>The assets the store has a pool of.</summary>
+    public IReadOnlyList<string> Assets { get; init; } = [];
+    public string? Asset { get; init; }
+    /// <summary>One of <see cref="PoolShows"/>; null for every pool.</summary>
+    public string? Show { get; init; }
+    /// <summary>How many pools the store has, whatever the list is narrowed to.</summary>
+    public int Of { get; init; }
+
+    public bool Active => Account is not null || Asset is not null || Show is not null;
+    /// <summary>The form is worth its place: there is more than one pool to choose among, or the list is narrowed.</summary>
+    public bool Offered => Of > 1 || Active;
+}
+
+/// <summary>What the main account's addresses of the page "Settlement" are narrowed to.</summary>
+public sealed class DestinationFilterViewModel
+{
+    /// <summary>The word the address carries for "only the addresses that wait for a person".</summary>
+    public const string Needs = "needs";
+
+    /// <summary>The assets the store has an address in use for.</summary>
+    public IReadOnlyList<string> Assets { get; init; } = [];
+    public string? Asset { get; init; }
+    /// <summary>Only the addresses that wait to be confirmed or replaced.</summary>
+    public bool NeedsOnly { get; init; }
+    /// <summary>How many addresses in use the store has, whatever the list is narrowed to.</summary>
+    public int Of { get; init; }
+
+    public bool Active => Asset is not null || NeedsOnly;
+    public bool Offered => Of > 1 || Active;
+}
+
+/// <summary>What the open runs of the page "Settlement" are narrowed to.</summary>
+public sealed class OpenRunFilterViewModel
+{
+    /// <summary>The states a run that has not ended can be in, in the order a run goes through them.</summary>
+    public static readonly IReadOnlyList<SettlementRunState> States =
+        [SettlementRunState.AwaitingApproval, SettlementRunState.Ready, SettlementRunState.Running, SettlementRunState.NeedsPerson];
+
+    public SettlementRunState? State { get; init; }
+    /// <summary>How many open runs the store has, whatever the list is narrowed to.</summary>
+    public int Of { get; init; }
+
+    public bool Active => State is not null;
+    public bool Offered => Of > 1 || Active;
 }
 
 public sealed class PoolRowViewModel
@@ -201,6 +320,8 @@ public sealed class StepRowViewModel
     public decimal? Fee { get; init; }
     public string? FeeAsset { get; init; }
     public string? TxId { get; init; }
+    /// <summary>Where the transaction can be looked at on its network; null when there is no such place.</summary>
+    public string? TxLink { get; init; }
     public decimal? BalanceBefore { get; init; }
     public decimal? PriceBeforeSend { get; init; }
     /// <summary>For a sale that sold something: what it brought for each unit sold.</summary>
@@ -238,14 +359,27 @@ public sealed class StepFollowUpViewModel
     /// <summary>StepHappened: the exchange cannot look the request up by the id; the person gives the figures.</summary>
     public bool NeedsWord { get; init; }
     public string? ExternalId { get; init; }
+    /// <summary>
+    /// StepHappened: the exchange lists the id for a withdrawal that differs from this one; the form takes
+    /// the decision only with its box ticked.
+    /// </summary>
+    public bool NeedsDifferenceBox { get; init; }
+    /// <summary>The note the first form carried, kept for the second.</summary>
+    public string? Note { get; init; }
     /// <summary>The figures are those of a sale.</summary>
     public bool IsSale { get; init; }
-    /// <summary>StepDidNotHappen or StepFailedAtExchange: the balance is lower than before the request.</summary>
+    /// <summary>StepDidNotHappen or StepFailedAtExchange: the balance does not show that nothing left the account.</summary>
     public bool NeedsBalanceBox { get; init; }
     /// <summary>Which of the two decisions the box is for.</summary>
     public bool FailedAtExchange { get; init; }
     public decimal? BalanceBefore { get; init; }
     public decimal? BalanceNow { get; init; }
+    /// <summary>What deposits put into the balance since the request, when they were read.</summary>
+    public decimal? CreditedSince { get; init; }
+    /// <summary>What was credited to the account since the request could not be counted.</summary>
+    public bool DepositsUncounted { get; init; }
+    /// <summary>What the balance would be at least, had nothing left the account. Null unless deposits were counted.</summary>
+    public decimal? BalanceExpected => BalanceBefore + CreditedSince;
 }
 
 /// <summary>
@@ -268,6 +402,13 @@ public sealed class ListPagerViewModel
 
     public static int StartOf(int skip) => Math.Clamp(skip, 0, Reach);
 
+    /// <summary>
+    /// Where a page starts in a list that was read whole and has <paramref name="total"/> rows. A start
+    /// beyond the last row is the start of the last page: rows leave such a list while a person looks at
+    /// it, and that should not leave an empty page.
+    /// </summary>
+    public static int StartOfWhole(int skip, int size, int total) => total <= 0 ? 0 : Math.Clamp(skip, 0, (total - 1) / size * size);
+
     public required string Controller { get; init; }
     public required string Action { get; init; }
     public required string StoreId { get; init; }
@@ -287,6 +428,17 @@ public sealed class ListPagerViewModel
     public bool HasNext { get; init; }
     /// <summary>What the address carries besides the page: the filters that are set.</summary>
     public IReadOnlyDictionary<string, string> Query { get; init; } = new Dictionary<string, string>();
+    /// <summary>
+    /// The names the address gives the start and the size of this list. A page with more than one list
+    /// gives each list names of its own, so that one list is paged without moving another.
+    /// </summary>
+    public string SkipName { get; init; } = "skip";
+    public string CountName { get; init; } = "count";
+    /// <summary>
+    /// What the address carries for the other lists of the same page: their filters, their starts and their
+    /// sizes. Every link and every form of this list keeps it.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> Others { get; init; } = new Dictionary<string, string>();
 
     /// <summary>The page was asked for beyond the last row.</summary>
     public bool BeyondEnd => Skip > 0 && Shown == 0;
@@ -297,21 +449,53 @@ public sealed class ListPagerViewModel
     /// <summary>What the address of a page of this list carries, the store aside.</summary>
     public Dictionary<string, string> Values(int skip, int count)
     {
-        var values = new Dictionary<string, string>(Query, StringComparer.Ordinal);
+        var values = new Dictionary<string, string>(Others, StringComparer.Ordinal);
+        foreach (var (name, value) in Query)
+            values[name] = value;
         if (skip > 0)
-            values["skip"] = skip.ToString(CultureInfo.InvariantCulture);
+            values[SkipName] = skip.ToString(CultureInfo.InvariantCulture);
         if (count != DefaultSize)
-            values["count"] = count.ToString(CultureInfo.InvariantCulture);
+            values[CountName] = count.ToString(CultureInfo.InvariantCulture);
         return values;
     }
 
-    /// <summary>What the address of the list without its filters carries: the size of a page and nothing else.</summary>
+    /// <summary>
+    /// What the address of the list without its filters carries: the size of a page, and what the other
+    /// lists of the page have. A form that narrows the list sends the same along with its fields.
+    /// </summary>
     public Dictionary<string, string> Cleared()
     {
-        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        var values = new Dictionary<string, string>(Others, StringComparer.Ordinal);
         if (Count != DefaultSize)
-            values["count"] = Count.ToString(CultureInfo.InvariantCulture);
+            values[CountName] = Count.ToString(CultureInfo.InvariantCulture);
         return values;
+    }
+
+    /// <summary>
+    /// The pager of a list that was read whole and is shown a page at a time: <paramref name="total"/> is
+    /// how many rows the narrowed list has. The page starts where <see cref="StartOfWhole"/> says.
+    /// </summary>
+    public static ListPagerViewModel OfWhole(string controller, string action, string storeId, string fragment, string skipName, string countName,
+        int skip, int count, int total, IReadOnlyDictionary<string, string> query, IReadOnlyDictionary<string, string> others)
+    {
+        var size = SizeOf(count);
+        var start = StartOfWhole(skip, size, total);
+        return new ListPagerViewModel
+        {
+            Controller = controller,
+            Action = action,
+            StoreId = storeId,
+            Fragment = fragment,
+            SkipName = skipName,
+            CountName = countName,
+            Skip = start,
+            Count = size,
+            Shown = Math.Clamp(total - start, 0, size),
+            Total = total,
+            HasNext = start + size < total,
+            Query = query,
+            Others = others
+        };
     }
 }
 
@@ -406,6 +590,50 @@ public sealed class DayRangeViewModel
 /// </summary>
 public sealed record RunListQuery(string? Account = null, string? Kind = null, string? State = null,
     string? From = null, string? To = null, string? TimeZone = null, int Skip = 0, int Count = 0);
+
+/// <summary>
+/// The names the address of the page "Settlement" gives what its lists are narrowed to and where each of
+/// them is. The ended runs came first and keep the plain names; every other list has names of its own.
+/// </summary>
+public static class SettlementListNames
+{
+    public const string PoolAccount = "poolAccount";
+    public const string PoolAsset = "poolAsset";
+    public const string PoolShow = "poolShow";
+    public const string PoolSkip = "poolSkip";
+    public const string PoolCount = "poolCount";
+    public const string DestAsset = "destAsset";
+    public const string DestShow = "destShow";
+    public const string DestSkip = "destSkip";
+    public const string DestCount = "destCount";
+    public const string OpenState = "openState";
+    public const string OpenSkip = "openSkip";
+    public const string OpenCount = "openCount";
+    public const string Account = "account";
+    public const string Kind = "kind";
+    public const string State = "state";
+    public const string From = "from";
+    public const string To = "to";
+    public const string TimeZone = "tz";
+    public const string Skip = "skip";
+    public const string Count = "count";
+
+    /// <summary>Every name, in the order the page has its lists.</summary>
+    public static readonly IReadOnlyList<string> All =
+    [
+        PoolAccount, PoolAsset, PoolShow, PoolSkip, PoolCount, DestAsset, DestShow, DestSkip, DestCount, OpenState, OpenSkip, OpenCount,
+        Account, Kind, State, From, To, TimeZone, Skip, Count
+    ];
+}
+
+/// <summary>
+/// What the address of the page "Settlement" asked of its lists beside the ended runs: the pools, the main
+/// account's addresses and the open runs. Nothing in it is believed; what cannot be read narrows nothing.
+/// </summary>
+public sealed record SettlementListsQuery(
+    string? PoolAccount = null, string? PoolAsset = null, string? PoolShow = null, int PoolSkip = 0, int PoolCount = 0,
+    string? DestAsset = null, string? DestShow = null, int DestSkip = 0, int DestCount = 0,
+    string? OpenState = null, int OpenSkip = 0, int OpenCount = 0);
 
 /// <summary>What the ended runs of the page "Settlement" are narrowed to.</summary>
 public sealed class RunFilterViewModel

@@ -176,6 +176,29 @@ public class BitgetClientTests
     }
 
     [Fact]
+    public async Task A_deposit_list_that_does_not_end_is_given_up()
+    {
+        string Row(long id) =>
+            $$"""{"orderId":"{{id}}","tradeId":"tx{{id}}","coin":"USDT","type":"deposit","size":"1","status":"success","toAddress":"TXabc","dest":"on_chain","chain":"TRC20","cTime":"{{Ms(Now.AddMinutes(-1))}}","uTime":"{{Ms(Now)}}"}""";
+        // Full pages, each older than the id it was asked with: the list moves on and never ends.
+        var http = new FakeHttp().On(r =>
+        {
+            var below = long.TryParse(System.Web.HttpUtility.ParseQueryString(r.RequestUri!.Query)["idLessThan"], out var id) ? id : 10_000_000;
+            return Ok($"[{string.Join(",", Enumerable.Range(1, BitgetClient.PageSize).Select(i => Row(below - i)))}]");
+        });
+        var (client, _) = Create(http);
+
+        var ex = await Assert.ThrowsAsync<ExchangeApiException>(() => client.GetDepositsAsync(new DepositQuery { From = Now.AddHours(-1), To = Now }));
+
+        var most = Exchanges.ExchangeClientBase.MaxPagesOf(BitgetClient.PageSize);
+        Assert.Equal(ExchangeKind.Bitget, ex.Exchange);
+        Assert.EndsWith($": The list did not end within {most} pages, so it could not be read to its end.", ex.Message);
+        // What was read so far is not handed out as the history, and a list cut short proves nothing.
+        Assert.True(ex.OutcomeUnknown);
+        Assert.Equal(most, http.Requests.Count);
+    }
+
+    [Fact]
     public async Task Pages_backwards_from_the_oldest_id_until_a_short_page()
     {
         string Row(long id) =>
@@ -341,6 +364,17 @@ public class BitgetClientTests
         Assert.False(req.Headers.ContainsKey("ACCESS-KEY"));
         Assert.False(req.Headers.ContainsKey("ACCESS-SIGN"));
         Assert.False(req.Headers.ContainsKey("ACCESS-PASSPHRASE"));
+    }
+
+    [Fact]
+    public async Task The_coin_list_names_no_asset_so_none_is_made_up()
+    {
+        var (client, _) = Create(new FakeHttp().On("/api/v2/spot/public/coins", Coins));
+        var networks = await client.GetAssetNetworksAsync();
+
+        // Bitget's list has codes only. A name comes from another account of the store or the built-in list.
+        Assert.NotEmpty(networks);
+        Assert.All(networks, n => Assert.Null(n.AssetName));
     }
 
     [Fact]

@@ -34,6 +34,7 @@ Selling, sending and payouts move money, and they are newer than the rest. Read
 Contents: [Supported exchanges](#supported-exchanges) ·
 [Requirements](#requirements) ·
 [Installing](#installing) ·
+[Removing](#removing) ·
 [Setting up a store](#setting-up-a-store) ·
 [The two modes](#the-two-modes) ·
 [How a payment is found](#how-a-payment-is-found) ·
@@ -74,6 +75,18 @@ list there. A package file `BTCPayServer.Plugins.ExchangePay.btcpay` can be uplo
 page ("Upload Plugin"); [docs/releasing.md](docs/releasing.md) has the commands that build one.
 The server has to be restarted after either way.
 
+## Removing
+
+BTCPay Server's "Uninstall" takes the plugin's files away and leaves its data in the database: its
+own tables with the API keys of the exchange accounts, and its names in the stores, the invoices
+and the payouts. To remove the data too, use the plugin's page "Remove ExchangePay from this
+server" before you uninstall. Who may change the server's settings finds it at the bottom of the
+plugin's Settings page. It lists what it will remove and what stays, takes the data away for every
+store and then tells BTCPay Server to uninstall the plugin at its next start.
+
+[docs/removing.md](docs/removing.md) has the steps, what stays and why, and a script for a server
+from which the plugin is already uninstalled.
+
 ## Setting up a store
 
 After the installation the navigation of a store has an entry "ExchangePay", for the people who may
@@ -103,6 +116,18 @@ the same test, and an account whose key failed it is not saved. After saving, th
 which assets and networks the account offers. It reads them again by itself about every half
 hour, and "Refresh" does it at once.
 
+"See its assets and networks" on the account's page, and "Assets" in the list of accounts, open
+the list of everything the account lists at the exchange: each asset on each network, as it was
+last read. A line shows the exchange's own figures where the exchange reports them: whether
+deposits and withdrawals are open, the smallest deposit, the confirmations before a deposit is
+credited, the withdrawal fee, the smallest withdrawal and its decimals, the contract address, and
+whether a memo or tag is needed. For an account payers are sent to, each line also says what the
+store does with it: payers can pay on it, or it is not offered and why (the exchange takes no
+deposits on it, the store does not accept the asset or accepts it on other networks only, the
+account lists the network under a second code). The list can be searched, narrowed to an asset, a
+network or a state, ordered by asset or by network, and is shown a page at a time. Opening it asks
+the exchange nothing; "Refresh" there reads the account again and comes back to the same list.
+
 A store can have up to 50 accounts, also several at one exchange. Their order on the Accounts page
 matters: by default an invoice is given the first free account from the top. Change the order by
 dragging a row or with the arrows.
@@ -111,6 +136,17 @@ The list can be searched by label or exchange name and narrowed to the main acco
 that receive payments, and to the accounts that are enabled, disabled or whose key the exchange
 refused. The number in front of an account is its place among all of them. In a narrowed list an
 account changes places with the accounts shown only; the others keep their places.
+
+When an exchange does not carry out a request, the plugin shows what the exchange answered and
+puts no words of its own in their place: the exchange's name, its own message, its error code and,
+where the answer came with an error status, that status, as in
+`OKX: Invalid OK-ACCESS-KEY (code 50111) [HTTP 401]`. Where an exchange spreads its reason over
+several fields or lists several errors, all of them are shown. Where it sends a code without a
+message, the text says so, and where it answers with a web page instead of data, the words of that
+page are shown. The exchange's API documentation explains its codes. No part of an account's key
+appears in such a text. The plugin speaks in its own words only where no exchange answered: the
+exchange could not be reached or did not answer in time. A payer never sees an exchange's error;
+the checkout only says that the network or asset cannot be used right now.
 
 #### What the key needs
 
@@ -236,11 +272,17 @@ invoice holds the account then, it goes to the invoice that held the account las
 ## How a payment is found
 
 1. The payer picks the asset in the checkout and is asked "Which network will you send USDT on?".
-   Each network is one large button. With more than six networks the list has a search field above
-   it and scrolls within the checkout instead of growing; typing a part of a network's name
-   narrows it. After the pick the checkout shows the address, the amount and, where the network
-   needs one, the memo or tag. The payer can change the network until a payment was received; the
-   network in use is marked, and in a long list it stands first.
+   Where the store gave the asset a name of its own, the question says both, as in "Dollar Tether
+   (USDT)". Each network is one large button. With more than six networks the list has a search
+   field above it and scrolls within the checkout instead of growing; typing a part of a network's
+   name narrows it. After the pick the checkout shows one line with the asset and the network and
+   "Change" beside it, then the amount, the QR code, the address and, where the network needs one,
+   the memo or tag. A press on a row or on its copy button copies what the row shows, and the row
+   says that it was copied. "Show full address" opens the whole address in groups of four
+   characters. The payer can change the network until a payment was received; the network in use
+   is marked, and in a long list it stands first. A pick that gets no answer within 30 seconds is
+   given up and can be tried again with one press. The layout is the same on a phone, a tablet and
+   a desktop: BTCPay Server's payment box is between 256 and 320 pixels wide on all of them.
 2. While an invoice waits on an account, the server reads the account's deposit history with the
    account's key. It does so every 15 seconds unless the setting says otherwise, and never more
    often than the plugin allows for that exchange.
@@ -301,6 +343,44 @@ id" finds a deposit by the whole id of its invoice or by the whole id the exchan
 deposit, and says which list holds it. A transaction id is not searched for. "With an invoice" and
 "Set aside" grow without end, so the page counts them only when you search; without a search it
 moves through them page by page.
+
+## Gift cards
+
+**New and experimental, and off until you switch it on.** It has been tested against simulated
+exchanges only.
+
+Two of the exchanges redeem a gift card through their API: Binance (a Binance Gift Card) and
+WhiteBIT (a WhiteBIT Code). An account at one of them can take such a card as a payment. Switch it
+on for each account, on the account's form, with "Payers may pay invoices with a ...". The form
+names what the exchange's own terms say about such cards; read them first. Binance's terms for
+gift cards say that a card must not be given or received as payment for goods or services without
+Binance's written consent. A main account takes no gift cards.
+
+The checkout of the store's invoices then has a step where the payer types what is on the card:
+its redemption code and its number at Binance, its code and, where it has one, its passphrase at
+WhiteBIT. The plugin redeems the card into the account and writes what it held on the invoice as
+one payment.
+
+- **A card is redeemed whole.** A card that holds less than is due leaves the rest to be paid, by
+  any payment method of the invoice or by another card. A card that holds more is credited whole,
+  and the plugin gives nothing back.
+- **The asset has to be one the invoice takes through ExchangePay.** Binance lets a card be read
+  by its number before it is redeemed, so a card in another asset is turned down and stays the
+  payer's. What a WhiteBIT Code holds is known only after it was applied: a code in another asset
+  is in your account all the same, and waits on the Deposits page under "To decide".
+- **A code is not kept.** The plugin stores a digest of it and its last four characters. Where the
+  outcome has to be looked up afterwards, the code is kept encrypted until the outcome is known.
+- **A lost answer is looked up.** When the exchange does not answer, the plugin does not send the
+  code again; it looks up what became of the card. When that cannot be found out, the entry waits
+  for you.
+
+The page "Gift cards" lists every card payers entered and what became of it, the newest first, and
+can be narrowed by state, by account and by invoice. An entry that waits for you is named first.
+Look at the account at the exchange and say on the entry's page whether the exchange redeemed the
+code. If it did and the plugin knows what the card held, that amount is written on the invoice; if
+the plugin does not know it, the entry is closed, no money is written, and you settle the invoice
+in BTCPay Server yourself. If it did not, the entry is closed and the code can be entered again.
+The store's dashboard shows how many entries wait.
 
 ## Settlement
 
@@ -439,7 +519,11 @@ account's verified address list before OKX sends to it.
 payout method `<ASSET>-EXCHANGEPAY`, for example `USDT-EXCHANGEPAY`, for the assets that account
 can withdraw, in pull payments and in the refund dialog. The recipient gives the destination as
 `network:address`, for example `tron:T...` or `TRC20:T...`, and adds `?memo=...` where the
-receiving side needs a memo or tag.
+receiving side needs a memo or tag. An address and a memo are taken in plain letters, digits and
+signs only, and the spaces around a memo are dropped. A Tron address has to pass the check it
+carries in itself, and so has an address of `0x` and forty hexadecimal digits that mixes capital
+and small letters; written in small letters only, such an address carries no check. Every other
+address is checked by the exchange when the withdrawal is requested.
 
 **Paying.** A payout is paid only when a person who may manage the store's payouts selects it on
 BTCPay Server's payouts page and presses "Send". Nothing is paid automatically, and there is no
@@ -538,6 +622,10 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
   simulated exchanges only, and a mistake there costs money. They are off by default. Switch them
   on with small limits, look at the first runs, and send the first payout from each exchange to
   an address of your own.
+- **Gift cards are new.** Redeeming a Binance Gift Card or a WhiteBIT Code has been tested against
+  simulated exchanges only, and nothing was tried at a real exchange. They are off by default. An
+  exchange can lock an account out of redeeming after several wrong codes, and anyone at the
+  checkout can type wrong codes (see [Gift cards](#gift-cards)).
 - **Sales are market orders.** The price is the market's at that moment, within the "Largest price
   gap" of the settings, and the exchange's trading fee applies. Nothing is bought back, no order
   is cancelled, and amounts below the exchange's minimum stay where they are.
@@ -616,6 +704,29 @@ The plugin's tests need a PostgreSQL 16 server. They take its connection string 
 environment variable `EXCHANGEPAY_TEST_POSTGRES`; without it they use
 `Host=127.0.0.1;Port=5432;Username=postgres;Password=postgres`. They create and drop their own
 databases. No test contacts an exchange.
+
+**Database migrations.** The plugin keeps its tables in a schema of its own and BTCPay Server
+brings them up to date when it starts. The migrations are made with the Entity Framework Core
+tools and never written by hand. `Data/Configurations` holds one class for each table: its key,
+its checks and its indexes. After changing the model there,
+
+```
+scripts/migrations.sh add NameOfTheChange
+```
+
+compares the model with the snapshot and writes the migration, the model it leads to and the new
+snapshot. It is `dotnet ef migrations add` with the three options the tools need here:
+`--project src/BTCPayServer.Plugins.ExchangePay --startup-project tools/ExchangePay.Migrations
+--context ExchangePayDbContext`. The tools' version is pinned in `dotnet-tools.json`
+(`dotnet tool restore`), and none of this needs a database. `scripts/migrations.sh` alone lists
+the other commands: `check` fails when the model changed and no migration says so, `script`
+prints the SQL, `update` brings a database of your own to any migration and back (it takes the
+connection string from the environment variable `EXCHANGEPAY_MIGRATIONS_DATABASE` or asks for it,
+and never as an argument, because arguments show in the process list). What the model
+cannot describe, such as a trigger, is added to the migration as plain SQL and taken back in its
+`Down`. A migration that was released is never changed; a correction is a new migration. The
+tests hold every migration to what the tools write for its model, take each one back, and
+compare the database the migrations build with the one the model describes.
 
 **Running the plugin inside BTCPay Server.** A Debug build of BTCPay Server loads a plugin
 straight from its build output. Set `BTCPAY_DEBUG_PLUGINS` to the full path of

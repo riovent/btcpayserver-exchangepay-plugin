@@ -102,6 +102,8 @@ public sealed class LoadViewModel
     public MatchMode Mode { get; init; }
     public LockScope Scope { get; init; }
     public int MaxAmountSlots { get; init; }
+    /// <summary>An exchange or an account that receives has a rule or a number of steps of its own.</summary>
+    public bool OwnRules { get; init; }
     /// <summary>Null when what is held could not be read.</summary>
     public IReadOnlyList<AssetLoad>? Assets { get; init; }
 }

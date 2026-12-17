@@ -1,6 +1,9 @@
 @using BTCPayServer.Client
+@using BTCPayServer.Plugins.ExchangePay.Services
 @model BTCPayServer.Components.MainNav.MainNavViewModel
-@if (Model.Store is not null)
+@inject RemovalState Removal
+@* Once the plugin's data is being removed its pages answer "not found", so the menu stops leading to them. *@
+@if (Model.Store is not null && !Removal.Begun)
 {
     <li class="nav-item" permission="@Policies.CanModifyStoreSettings">
         <a layout-menu-item="@ExchangePayConstants.NavItemId" asp-area="" asp-controller="UIExchangePayOverview" asp-action="Overview" asp-route-storeId="@Model.Store.Id">

@@ -2,10 +2,12 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
+using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Controllers;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Models;
 using BTCPayServer.Plugins.ExchangePay.Payouts;
+using BTCPayServer.Plugins.ExchangePay.Presenters;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using BTCPayServer.Plugins.ExchangePay.Tests.Support;
 using Microsoft.AspNetCore.Authorization;
@@ -175,6 +177,140 @@ public sealed partial class PayoutWithdrawalTests
             nameof(UIExchangePayPayoutsController.Withdrawal));
         var row = Assert.Single(await RowsAsync());
         Assert.Equal((setup.Account.Id, 1m), (row.AccountId, row.ConfirmedFee));
+    }
+
+    /// <summary>A paying account whose exchange offers USDT on one network, and what it says about a memo there.</summary>
+    private Task<Setup> OneNetworkAsync(string network, bool? exchangeSays, string exchange = "okx") =>
+        SetupAsync(exchange, configure: fake => fake.ClearNetworks()
+            .Offer("USDT", network, network == "ton" ? "TON" : "TRX", withdrawFee: 1m, withdrawMin: 5m, withdrawPrecision: 2, memoRequired: exchangeSays));
+
+    private static string WithMemo(string network) => (network == "ton" ? "ton:" + TonAddress : Destination) + "?memo=778899";
+
+    private static async Task OwnerSaysAsync(Setup setup, string network, bool? memo)
+    {
+        if (memo is not null)
+            Assert.Empty(await setup.Host.Settings.ChangeNamesAsync(Store, n => n.Networks[network] = new NetworkNameSettings { Memo = memo }));
+    }
+
+    [Fact]
+    public async Task A_memo_on_a_network_where_none_is_known_is_warned_about_and_sent_as_it_was_given()
+    {
+        var setup = await SetupAsync();
+        setup.Gateway.Put(Store, "p1", "USDT", 25m, WithMemo("tron"));
+
+        var (model, view) = await SendPageAsync(setup, "p1");
+
+        var payout = Assert.Single(model.Payouts);
+        Assert.True(payout.CanSend);
+        Assert.True(Assert.Single(payout.Offers).MemoNotExpected);
+        Assert.True(payout.MemoNotExpected);
+        Assert.Equal("778899", FactOf(view, "#Payout-0 table", "Memo"));
+        Assert.Equal(string.Format(PayoutPages.MemoNotExpectedText, payout.Network), view.TextOf("#Payout-0 .payout-memo-warning"));
+        Assert.StartsWith("No memo is known on Tron", view.TextOf("#Payout-0 .payout-memo-warning"));
+        Assert.Empty(view.DeadEnds);
+
+        // A warning and no refusal: the press sends the address and the memo as the payout names them.
+        var controller = PayoutPage(setup);
+        Pages.Redirect(await controller.SendPayouts(Posted(view)), nameof(UIExchangePayPayoutsController.Withdrawal));
+        var row = Assert.Single(await RowsAsync());
+        Assert.Equal((TronAddress, "778899"), (row.Address, row.Memo));
+        await PassAsync(setup);
+        var request = Assert.Single(Withdrawals(setup));
+        Assert.Equal((TronAddress, "778899"), (request.Address, request.Memo));
+    }
+
+    [Theory]
+    [InlineData("tron", null, null)]
+    [InlineData("tron", false, null)]
+    [InlineData("tron", null, false)]
+    // The plugin's list knows a memo on TON; the store's own names say otherwise and come first.
+    [InlineData("ton", null, false)]
+    [InlineData("ton", false, false)]
+    public async Task A_memo_is_warned_about_where_neither_the_exchange_nor_the_names_know_one_on_the_network(string network, bool? exchangeSays, bool? ownerSays)
+    {
+        var setup = await OneNetworkAsync(network, exchangeSays);
+        await OwnerSaysAsync(setup, network, ownerSays);
+        setup.Gateway.Put(Store, "p1", "USDT", 25m, WithMemo(network));
+
+        var (model, view) = await SendPageAsync(setup, "p1");
+
+        var payout = Assert.Single(model.Payouts);
+        Assert.True(payout.CanSend);
+        Assert.True(payout.MemoNotExpected);
+        Assert.Equal(string.Format(PayoutPages.MemoNotExpectedText, payout.Network), view.TextOf("#Payout-0 .payout-memo-warning"));
+    }
+
+    [Theory]
+    // The exchange asks for one there.
+    [InlineData("tron", true, null)]
+    [InlineData("ton", true, false)]
+    // The store's own names know one.
+    [InlineData("tron", null, true)]
+    [InlineData("tron", false, true)]
+    // The plugin's list knows one. An exchange that asks for none does not say that the network takes none.
+    [InlineData("ton", null, null)]
+    [InlineData("ton", false, null)]
+    public async Task A_memo_is_not_warned_about_where_the_exchange_or_the_names_know_one_on_the_network(string network, bool? exchangeSays, bool? ownerSays)
+    {
+        var setup = await OneNetworkAsync(network, exchangeSays);
+        await OwnerSaysAsync(setup, network, ownerSays);
+        setup.Gateway.Put(Store, "p1", "USDT", 25m, WithMemo(network));
+
+        var (model, view) = await SendPageAsync(setup, "p1");
+
+        var payout = Assert.Single(model.Payouts);
+        Assert.True(payout.CanSend);
+        Assert.False(Assert.Single(payout.Offers).MemoNotExpected);
+        Assert.False(payout.MemoNotExpected);
+        Assert.Equal("778899", FactOf(view, "#Payout-0 table", "Memo"));
+        Assert.False(view.Has(".payout-memo-warning"));
+    }
+
+    [Theory]
+    [InlineData("tron")]
+    [InlineData("ton")]
+    public async Task A_payout_without_a_memo_is_never_warned_about_one(string network)
+    {
+        var setup = await OneNetworkAsync(network, exchangeSays: null);
+        setup.Gateway.Put(Store, "p1", "USDT", 25m, network == "ton" ? "ton:" + TonAddress : Destination);
+
+        var (model, view) = await SendPageAsync(setup, "p1");
+
+        var payout = Assert.Single(model.Payouts);
+        Assert.True(payout.CanSend);
+        Assert.False(payout.MemoNotExpected);
+        Assert.False(view.Has(".payout-memo-warning"));
+    }
+
+    [Fact]
+    public async Task A_memo_one_of_the_accounts_that_can_pay_knows_on_the_network_is_not_warned_about()
+    {
+        var setup = await OneNetworkAsync("tron", exchangeSays: null);
+        var knows = await AddPayingAsync(setup.Host, Store, "whitebit", 1000m, fake =>
+            fake.ClearNetworks().Offer("USDT", "tron", "TRX", withdrawFee: 0.5m, withdrawMin: 5m, withdrawPrecision: 2, memoRequired: true), uid: "uid-knows");
+        setup.Gateway.Put(Store, "p1", "USDT", 25m, WithMemo("tron"));
+
+        var (model, view) = await SendPageAsync(setup, "p1");
+
+        var payout = Assert.Single(model.Payouts);
+        Assert.Equal([(knows.Id, false), (setup.Account.Id, true)], payout.Offers.Select(o => (o.AccountId, o.MemoNotExpected)));
+        Assert.False(payout.MemoNotExpected);
+        Assert.False(view.Has(".payout-memo-warning"));
+    }
+
+    [Fact]
+    public async Task Each_payout_on_the_Send_page_has_its_own_warning_about_its_memo()
+    {
+        var setup = await SetupAsync();
+        setup.Gateway.Put(Store, "plain", "USDT", 25m, Destination);
+        setup.Gateway.Put(Store, "memo", "USDT", 30m, WithMemo("tron"));
+
+        var (model, view) = await SendPageAsync(setup, "plain", "memo");
+
+        Assert.Equal([("plain", false), ("memo", true)], model.Payouts.Select(p => (p.PayoutId, p.MemoNotExpected)));
+        Assert.False(view.Has("#Payout-0 .payout-memo-warning"));
+        Assert.True(view.Has("#Payout-1 .payout-memo-warning"));
+        Assert.Equal(1, view.Count(".payout-memo-warning"));
     }
 
     [Fact]
@@ -501,6 +637,9 @@ public sealed partial class PayoutWithdrawalTests
         Assert.Equal((1000m, 974m), (asked.FollowUp!.BalanceBefore, asked.FollowUp.BalanceNow));
         Assert.Contains("Before the request: 1000. Now: 974.", view.TextOf("#BalanceBox"));
         Assert.Contains("I have looked at the withdrawal history of OKX. This request is not there. The balance is lower for another reason.", view.TextOf("#BalanceBox"));
+        // A lower balance says enough: what was credited since is neither counted nor shown.
+        Assert.False(view.Has("#CreditedSince"));
+        Assert.False(view.Has("#DepositsUncounted"));
         Assert.Equal($"/plugins/{Store}/exchangepay/payouts/withdrawals/{row.Id}/not-happened", view.Attribute("#BalanceBox form", "action"));
         Assert.True(view.Has("#WithdrawalErrors li"));
         Assert.Null(view.Section("PageHeadContent") is { } head && head.Contains("refresh") ? head : null);
@@ -530,12 +669,12 @@ public sealed partial class PayoutWithdrawalTests
         var (page, _) = await WithdrawalPageAsync(setup, row.Id);
 
         var empty = PayoutPage(setup);
-        Pages.Redirect(await empty.Happened(row.Id, page.Seen, " ", null), nameof(UIExchangePayPayoutsController.Withdrawal));
-        Assert.Equal(SettlementDecisions.NoIdText, Pages.StatusText(empty));
+        Pages.Redirect(await empty.Happened(row.Id, page.Seen, " ", false, null), nameof(UIExchangePayPayoutsController.Withdrawal));
+        Assert.Equal(DecisionText.NoIdText, Pages.StatusText(empty));
 
         // The exchange cannot show the withdrawal by its id: the second form takes the person's word.
         var controller = PayoutPage(setup);
-        var result = await controller.Happened(row.Id, page.Seen, " wd-777 ", null);
+        var result = await controller.Happened(row.Id, page.Seen, " wd-777 ", false, null);
         var (asked, view) = await WithdrawalPageAsync(setup, row.Id, result, controller);
         Assert.True(asked.FollowUp is { NeedsWord: true, ExternalId: "wd-777" });
         Assert.Equal("wd-777", view.Attribute("#ByWord input[name=externalId]", "value"));
@@ -568,7 +707,7 @@ public sealed partial class PayoutWithdrawalTests
         var (page, _) = await WithdrawalPageAsync(setup, row.Id);
 
         var controller = PayoutPage(setup);
-        Pages.Redirect(await controller.Happened(row.Id, page.Seen, own, null), nameof(UIExchangePayPayoutsController.Withdrawal));
+        Pages.Redirect(await controller.Happened(row.Id, page.Seen, own, false, null), nameof(UIExchangePayPayoutsController.Withdrawal));
         Assert.Equal("The withdrawal is settled as the exchange shows it.", Pages.StatusText(controller));
         Assert.Equal(own, (await RowAsync(row.Id)).ExternalId);
         Assert.NotEqual(PayoutWithdrawalState.Unknown, (await RowAsync(row.Id)).State);
@@ -669,6 +808,52 @@ public sealed partial class PayoutWithdrawalTests
         Assert.Equal("The withdrawal is settled as failed at the exchange. Nothing left the account for it.", Pages.StatusText(controller));
         Assert.Equal(PayoutWithdrawalState.Failed, (await RowAsync(row.Id)).State);
         Assert.Contains("The withdrawal failed at the exchange, payer@example.com", (await WithdrawalPageAsync(setup, row.Id)).View.TextOf("#Decisions"));
+    }
+
+    // ---- The way to the transaction -------------------------------------------------------------------
+
+    [Fact]
+    public async Task A_withdrawal_that_was_sent_links_to_its_transaction_in_the_block_explorer_of_its_network()
+    {
+        const string txId = "9f3c2b7a1d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5061728394a5b6c7d8e";
+        const string link = "a.exchangepay-tx-link";
+        var setup = await SetupAsync();
+        async Task<string> SentAsync(string payoutId, string id)
+        {
+            var started = await StartAsync(setup, payoutId, 25m);
+            await PassAsync(setup);
+            setup.Money.Change((await RowAsync(started.RowId!)).ClientId,
+                r => { r.WithdrawalState = global::ExchangePay.Core.WithdrawalState.Completed; r.TxId = id; r.Fee = 1m; });
+            await AgeAsync(TimeSpan.FromMinutes(1));
+            await PassAsync(setup);
+            Assert.Equal(PayoutWithdrawalState.Completed, (await RowAsync(started.RowId!)).State);
+            return started.RowId!;
+        }
+        var onChain = await SentAsync("p1", txId);
+        // An exchange also writes ids there that no block explorer knows.
+        var words = await SentAsync("p2", "0xabc");
+
+        var (model, view) = await WithdrawalPageAsync(setup, onChain);
+        Assert.Equal(("Tron (TRC20)", txId, "https://tronscan.org/#/transaction/" + txId), (model.Network, model.TxId, model.TxLink));
+        var shown = Assert.Single(view.Parts(link));
+        Assert.Equal(("https://tronscan.org/#/transaction/" + txId, "_blank", "noreferrer noopener", "Open in the block explorer"),
+            (shown.Attribute("href"), shown.Attribute("target"), shown.Attribute("rel"), shown.Text));
+        Assert.Empty(view.DeadEnds);
+
+        (model, view) = await WithdrawalPageAsync(setup, words);
+        Assert.Equal(("0xabc", null), (model.TxId, model.TxLink));
+        Assert.False(view.Has(link));
+        Assert.Contains("0xabc", view.Text);
+
+        // The store's owner names the network and gives it another explorer: the page follows.
+        Assert.Empty(await setup.Host.Settings.ChangeNamesAsync(Store, n =>
+            n.Networks["tron"] = new NetworkNameSettings { Name = "My Tron", TxUrl = "https://explorer.example/tx/{0}" }));
+
+        (model, view) = await WithdrawalPageAsync(setup, onChain);
+        Assert.Equal(("My Tron", "https://explorer.example/tx/" + txId), (model.Network, model.TxLink));
+        Assert.Equal("https://explorer.example/tx/" + txId, view.Attribute(link, "href"));
+        Assert.DoesNotContain("tronscan", view.Html);
+        Assert.Null((await WithdrawalPageAsync(setup, words)).Model.TxLink);
     }
 
     // ---- The list, the Settlement page and who may see what -------------------------------------------
@@ -1281,7 +1466,7 @@ public sealed partial class PayoutWithdrawalTests
         Assert.Equal(deciding.OrderBy(r => r.CreatedAt).Take(50).Select(r => r.Id), Ids(model.NeedsYou));
         Assert.Equal(15, model.NeedsYouMore);
         Assert.Equal(50, view.Count("#NeedsYou li"));
-        Assert.Equal("15 more need you. They are listed here, the oldest first, as these are dealt with.", view.TextOf("#NeedsYouMore"));
+        Assert.StartsWith("15 more need you. These are the oldest.", view.TextOf("#NeedsYouMore"));
         // Four are on their way and may still be answered: the page keeps loading itself.
         Assert.True(model.Refreshes);
         Assert.Empty(view.DeadEnds);

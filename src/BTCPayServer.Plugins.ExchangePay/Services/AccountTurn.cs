@@ -42,7 +42,7 @@ internal sealed class AccountTurn : IAsyncDisposable
     /// <param name="limit">How long to wait for another process. After that an <see cref="AccountBusyException"/> says who is in the way.</param>
     public static async Task<AccountTurn> TakeAsync(ExchangePayDbContext db, string accountKey, TimeSpan limit, CancellationToken cancellationToken)
     {
-        var id = ReservationService.LockId("deposits|" + accountKey);
+        var id = NamedLocks.Id("deposits|" + accountKey);
         await db.Database.OpenConnectionAsync(cancellationToken);
         var connection = db.Database.GetDbConnection();
         DbTransaction? transaction = null;

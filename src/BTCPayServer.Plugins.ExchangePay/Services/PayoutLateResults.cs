@@ -141,7 +141,7 @@ public sealed class PayoutLateResults(
             }
             if (account is null)
                 throw new AccountUnavailableException("The exchange account of this withdrawal no longer exists.");
-            var client = clients.GetClient(account);
+            IWithdrawals client = clients.GetClient(account);
             using var limit = new CancellationTokenSource(MoneyRequests.CallLimit, time);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, cancellationToken);
             answer = await client.GetWithdrawalAsync(row.ExternalId, row.ClientId, row.Asset, linked.Token) is { } status
@@ -159,7 +159,9 @@ public sealed class PayoutLateResults(
 
         if (row.State == PayoutWithdrawalState.NotSent)
         {
-            if (answer is null)
+            // Asked by the exchange's own id, most exchanges answer for a withdrawal they do not list with
+            // "not listed" and not with nothing. Either way the exchange does not show it: nothing turned up.
+            if (answer is null || MoneyRequests.SaysNotListed(answer))
             {
                 await NotFoundAsync(row, scheduled, next: null);
                 return Looked.NotFound;
@@ -228,7 +230,7 @@ public sealed class PayoutLateResults(
     {
         var settled = await SettlementSql.TransactAsync(dbFactory, async db =>
         {
-            await db.Database.ExecuteSqlRawAsync(PayoutWithdrawals.PayoutLock, [row.PayoutId], CancellationToken.None);
+            await NamedLocks.TakeAsync(db, PayoutWithdrawals.PayoutLock(row.PayoutId), CancellationToken.None);
             var locked = (await db.PayoutWithdrawals.FromSqlRaw(PayoutWithdrawals.LockRow, row.Id).ToListAsync(CancellationToken.None)).SingleOrDefault();
             var now = await db.NowAsync(CancellationToken.None);
             if (locked is null || locked.State != row.State || locked.LookupUntil is not { } until || until <= now)
@@ -241,10 +243,7 @@ public sealed class PayoutLateResults(
                 or PayoutWithdrawalState.Unknown or PayoutWithdrawalState.Completed);
             var was = locked.State;
 
-            locked.ExternalId = answer.ExternalId ?? locked.ExternalId;
-            locked.RawStatus = answer.RawStatus ?? locked.RawStatus;
-            locked.Fee = answer.Fee ?? locked.Fee;
-            locked.TxId = answer.TxId ?? locked.TxId;
+            PayoutWithdrawals.KeepFigures(locked, answer);
             locked.AnsweredAt ??= now;
             locked.LastLookupAt = now;
             locked.LookupCount = 0;
@@ -332,10 +331,7 @@ public sealed class PayoutLateResults(
     /// </summary>
     internal static async Task EndDuplicateAsync(ExchangePayDbContext db, PayoutWithdrawalData row, Answer answer, DateTimeOffset now)
     {
-        row.ExternalId = answer.ExternalId ?? row.ExternalId;
-        row.RawStatus = answer.RawStatus ?? row.RawStatus;
-        row.Fee = answer.Fee ?? row.Fee;
-        row.TxId = answer.TxId ?? row.TxId;
+        PayoutWithdrawals.KeepFigures(row, answer);
         row.LastLookupAt = now;
         row.LookupCount++;
         row.NextLookupAt = null;

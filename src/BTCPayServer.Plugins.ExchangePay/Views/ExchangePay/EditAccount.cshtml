@@ -171,7 +171,7 @@
                         <div class="form-group mb-0">
                             <label for="SettlementTarget" class="form-label" text-translate="true">Sell for</label>
                             <select id="SettlementTarget" name="SettlementTarget" class="form-select w-auto">
-                                <option value="" selected="@(selling.SettlementTarget.Length == 0)">@StringLocalizer["The store's choice ({0})", selling.StoreTarget]</option>
+                                <option value="" selected="@(selling.SettlementTarget.Length == 0)">@(selling.TargetFromExchange ? StringLocalizer["The choice for {0} ({1})", Model.ExchangeName, selling.StoreTarget] : StringLocalizer["The store's choice ({0})", selling.StoreTarget])</option>
                                 @foreach (var code in selling.Targets)
                                 {
                                     <option value="@code" selected="@string.Equals(code, selling.SettlementTarget, StringComparison.OrdinalIgnoreCase)">@code</option>
@@ -180,7 +180,7 @@
                             <div class="form-text" text-translate="true">Choose another asset when this exchange does not trade the store's choice for you. Some exchanges do not offer USDT to customers in the EEA; USDC is the usual choice there.</div>
                             @if (selling.SecondFactorMayBeAsked)
                             {
-                                <div class="form-text" id="SecondFactorNote" text-translate="true">Where Coinbase asks for a second factor for a sale, every sale needs you to look.</div>
+                                <div class="form-text" id="SecondFactorNote">@StringLocalizer["Where {0} asks for a second factor for a sale, every sale needs you to look.", Model.ExchangeName]</div>
                             }
                         </div>
                     }
@@ -273,6 +273,58 @@
                                 </span>
                             </label>
                         </div>
+                    }
+                </div>
+            }
+
+            @if (Model.GiftCards is { } giftCards)
+            {
+                <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Gift cards</h3>
+                <div class="settings-section" id="GiftCards">
+                    @if (!giftCards.CanTake)
+                    {
+                        <p class="mb-0" id="GiftCardsWhyNot">@giftCards.WhyNot</p>
+                    }
+                    else
+                    {
+                        <input type="hidden" name="GiftCardsShown" value="true" />
+                        <div class="alert alert-warning" role="alert" id="GiftCardsExperimental" text-translate="true">New: tested against simulated exchanges only. No gift card was redeemed at an exchange with this plugin yet. Try it first with a card of a small amount of your own.</div>
+                        <div class="form-group">
+                            <label class="d-flex align-items-center mb-0">
+                                <input id="TakeGiftCards" name="TakeGiftCards" type="checkbox" value="true" class="btcpay-toggle me-3" checked="@giftCards.TakeGiftCards" />
+                                <span>
+                                    <span id="GiftCardsSwitchLabel">@StringLocalizer["Payers may pay invoices with a {0}", giftCards.ProductName]</span>
+                                    <span class="form-text d-block">@StringLocalizer["The checkout of the store's invoices then has a step where a payer types the card's {0}. The plugin redeems the card into this account with the account's key, and what the card held is written on the invoice as a payment.", giftCards.CodeLabel]</span>
+                                    <span class="form-text d-block" text-translate="true">A card is redeemed whole. A card that holds less than is due leaves the rest to be paid, by any payment method of the invoice. A card that holds more is credited whole, and the plugin gives nothing back.</span>
+                                    <span class="form-text d-block" text-translate="true">Switching this on asks the exchange nothing: whether the key may redeem shows with the first card a payer enters.</span>
+                                </span>
+                            </label>
+                        </div>
+                        <p class="form-text" id="GiftCardsPageHint">
+                            <span text-translate="true">Every card payers entered, and what became of it, is listed on the page</span>
+                            <a asp-controller="UIExchangePayGiftCards" asp-action="GiftCards" asp-route-storeId="@Model.StoreId" text-translate="true">Gift cards</a>.
+                        </p>
+                        @if (giftCards.Notes.Count > 0)
+                        {
+                            <div class="alert alert-info mb-0" role="alert" id="GiftCardsNotes">
+                                <strong text-translate="true">Before you switch this on</strong>
+                                <ul class="mb-0 mt-2">
+                                    @foreach (var note in giftCards.Notes)
+                                    {
+                                        <li>@note</li>
+                                    }
+                                </ul>
+                            </div>
+                        }
+                        @if (giftCards.KeyHints.Count > 0)
+                        {
+                            <ul class="text-secondary mt-3 mb-0" id="GiftCardsKeyHints">
+                                @foreach (var hint in giftCards.KeyHints)
+                                {
+                                    <li>@hint</li>
+                                }
+                            </ul>
+                        }
                     }
                 </div>
             }
@@ -401,6 +453,30 @@
 {
     <div class="row">
         <div class="col-xl-8 col-xxl-constrain">
+            <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Settings of its own</h3>
+            <div class="settings-section" id="OwnSettings">
+                <p text-translate="true">The store's settings hold for every account. This account, and all accounts at its exchange, can have other values: how long it is kept for an invoice, how often it is read, what and how much it sells and sends.</p>
+                <p id="OwnSettingsState">
+                    @if (Model.OwnValues > 0)
+                    {
+                        <span id="OwnValuesCount">@StringLocalizer["This account has {0} value(s) of its own.", Model.OwnValues]</span>
+                    }
+                    else
+                    {
+                        <span id="NoOwnValues" text-translate="true">This account has no value of its own.</span>
+                    }
+                    @if (Model.ExchangeOwnValues > 0)
+                    {
+                        <span id="ExchangeOwnValuesCount">@StringLocalizer["{0} has {1} value(s) of its own in this store, which hold for this account where it has none.", Model.ExchangeName, Model.ExchangeOwnValues]</span>
+                    }
+                </p>
+                <a asp-controller="UIExchangePayOwnSettings" asp-action="AccountSettings" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.Id" class="btn btn-secondary" role="button" id="EditOwnSettings" text-translate="true">Settings of this account</a>
+                <a asp-controller="UIExchangePayOwnSettings" asp-action="ExchangeSettings" asp-route-storeId="@Model.StoreId" asp-route-exchange="@Model.Exchange" class="btn btn-link" role="button" id="EditExchangeSettings">@StringLocalizer["Settings of all {0} accounts", Model.ExchangeName]</a>
+            </div>
+        </div>
+    </div>
+    <div class="row">
+        <div class="col-xl-8 col-xxl-constrain">
             <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Assets and networks</h3>
             <div class="settings-section">
                 <p>
@@ -414,6 +490,7 @@
                         <span text-translate="true">The assets and networks of this account have not been read yet.</span>
                     }
                 </p>
+                <a asp-action="AccountAssets" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.Id" class="btn btn-secondary me-2" role="button" id="AccountAssetsLink" text-translate="true">See its assets and networks</a>
                 <form method="post" asp-action="RefreshAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.Id" class="d-inline">
                     <button type="submit" id="RefreshAccount" class="btn btn-secondary" text-translate="true">Refresh</button>
                 </form>

@@ -10,6 +10,7 @@ using BTCPayServer.Abstractions.Services;
 using BTCPayServer.Data;
 using BTCPayServer.Hosting;
 using BTCPayServer.Logging;
+using BTCPayServer.Plugins.ExchangePay.Services;
 using BTCPayServer.Plugins.Translations;
 using BTCPayServer.Security;
 using BTCPayServer.Services;
@@ -26,6 +27,7 @@ using Microsoft.AspNetCore.Mvc.Localization;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.Mvc.Razor;
 using Microsoft.AspNetCore.Mvc.Rendering;
+using Microsoft.AspNetCore.Mvc.Routing;
 using Microsoft.AspNetCore.Mvc.ViewEngines;
 using Microsoft.AspNetCore.Mvc.ViewFeatures;
 using Microsoft.AspNetCore.Routing;
@@ -109,6 +111,9 @@ internal sealed partial class ViewRenderer : IDisposable
         AddBTCPayViewServices(services);
         services.Replace(ServiceDescriptor.Singleton<IAuthorizationService, Visitor>());
         configure?.Invoke(services);
+        // The plugin's link in a store's menu asks whether the plugin is being removed. A test that
+        // renders it during a removal hands its own state in above.
+        services.TryAddSingleton<RemovalState>();
 
         _services = services.BuildServiceProvider();
 
@@ -188,14 +193,59 @@ internal sealed partial class ViewRenderer : IDisposable
     /// <param name="view">The path of the view, like <c>/Views/ExchangePay/Overview.cshtml</c>, or its name.</param>
     /// <param name="partial">True renders the view alone: no view start runs and no layout is asked for.</param>
     /// <param name="viewData">What the action left for the view beside the model.</param>
-    public async Task<RenderedView> RenderAsync(Controller controller, string action, string view, object? model,
+    public Task<RenderedView> RenderAsync(Controller controller, string action, string view, object? model,
         bool partial = false, ViewDataDictionary? viewData = null)
     {
         var http = controller.ControllerContext.HttpContext
             ?? throw new XunitException("The controller has no request. Pages.Arm gives it one.");
-        var endpoint = EndpointOf(controller.GetType(), action);
-        var descriptor = endpoint.Metadata.GetRequiredMetadata<ControllerActionDescriptor>();
+        return RenderAsync(http, controller.GetType(), action, controller.ModelState, controller.TempData, viewData ?? controller.ViewData, view, model, partial);
+    }
 
+    /// <summary>
+    /// Renders a partial of the plugin the way one of BTCPay Server's own pages does at a place where
+    /// plugins add to it: the request is at that page's action, so the partial's links start from there.
+    /// </summary>
+    /// <param name="controller">The controller of BTCPay Server's page. It is not made: only its routes are used.</param>
+    public Task<RenderedView> RenderOnAsync(HttpContext http, Type controller, string action, string view, object? model) =>
+        RenderAsync(http, controller, action, new ModelStateDictionary(), new TempDataDictionary(http, new MemoryTempData()), null, view, model, partial: true);
+
+    /// <summary>
+    /// Hands over what makes the addresses on a page of this action: the routes are the plugin's and
+    /// BTCPay Server's, and the request is where routing would have left it.
+    /// </summary>
+    public async Task<T> WithUrlsAsync<T>(HttpContext http, Type controller, string action, Func<IUrlHelper, Task<T>> use)
+    {
+        using var scope = _services.CreateScope();
+        var before = http.RequestServices;
+        http.RequestServices = scope.ServiceProvider;
+        try
+        {
+            var context = At(http, controller, action, new ModelStateDictionary());
+            return await use(scope.ServiceProvider.GetRequiredService<IUrlHelperFactory>().GetUrlHelper(context));
+        }
+        finally
+        {
+            http.RequestServices = before;
+        }
+    }
+
+    /// <summary>Puts the request where routing would have left it: at the action, with the values of its route.</summary>
+    private ActionContext At(HttpContext http, Type controller, string action, ModelStateDictionary modelState)
+    {
+        var endpoint = EndpointOf(controller, action);
+        var descriptor = endpoint.Metadata.GetRequiredMetadata<ControllerActionDescriptor>();
+        http.SetEndpoint(endpoint);
+        foreach (var (key, value) in descriptor.RouteValues)
+        {
+            if (!string.IsNullOrEmpty(value))
+                http.Request.RouteValues[key] = value;
+        }
+        return new ActionContext(http, new RouteData(http.Request.RouteValues), descriptor, modelState);
+    }
+
+    private async Task<RenderedView> RenderAsync(HttpContext http, Type controller, string action, ModelStateDictionary modelState,
+        ITempDataDictionary tempData, ViewDataDictionary? viewData, string view, object? model, bool partial)
+    {
         using var scope = _services.CreateScope();
         var provider = scope.ServiceProvider;
         var before = http.RequestServices;
@@ -204,14 +254,7 @@ internal sealed partial class ViewRenderer : IDisposable
         accessor.HttpContext = http;
         try
         {
-            // Where routing would have left the request: at the action, with the values of its route.
-            http.SetEndpoint(endpoint);
-            foreach (var (key, value) in descriptor.RouteValues)
-            {
-                if (!string.IsNullOrEmpty(value))
-                    http.Request.RouteValues[key] = value;
-            }
-            var context = new ActionContext(http, new RouteData(http.Request.RouteValues), descriptor, controller.ModelState);
+            var context = At(http, controller, action, modelState);
 
             var engine = provider.GetRequiredService<IRazorViewEngine>();
             var found = engine.GetView(executingFilePath: null, view, isMainPage: !partial);
@@ -231,13 +274,13 @@ internal sealed partial class ViewRenderer : IDisposable
                 provider.GetRequiredService<DiagnosticListener>());
 
             // The view data as MVC makes it for a controller: with the metadata of the model's properties.
-            var data = new ViewDataDictionary(provider.GetRequiredService<IModelMetadataProvider>(), controller.ModelState);
-            foreach (var (key, value) in viewData ?? controller.ViewData)
+            var data = new ViewDataDictionary(provider.GetRequiredService<IModelMetadataProvider>(), modelState);
+            foreach (var (key, value) in viewData?.ToArray() ?? [])
                 data[key] = value;
             data.Model = model;
 
             await using var writer = new StringWriter();
-            var viewContext = new ViewContext(context, rendering, data, controller.TempData, writer,
+            var viewContext = new ViewContext(context, rendering, data, tempData, writer,
                 provider.GetRequiredService<IOptions<MvcViewOptions>>().Value.HtmlHelperOptions);
             try
             {

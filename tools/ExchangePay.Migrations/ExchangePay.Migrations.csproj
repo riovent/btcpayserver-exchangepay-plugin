@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    The startup project of the Entity Framework Core tools ("dotnet ef"), for the people who work on
+    the plugin. The plugin itself cannot be it: a plugin does not carry BTCPay Server with it, and the
+    tools have to load both. This project carries both and the tools' design package. Its one class
+    hands the tools the plugin's context, pointed at a database of the developer's own when
+    "scripts/migrations.sh update" names one. It is no part of the plugin and is not packed with it.
+    How it is used: scripts/migrations.sh, and the README under "Development".
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <!-- A library that can be started: the tools need the runtime's files beside it, and no entry point to run. -->
+    <OutputType>Library</OutputType>
+    <GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles>
+    <LangVersion>14</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <Configurations>Release;Debug;Altcoins-Debug</Configurations>
+    <RootNamespace>ExchangePay.Migrations</RootNamespace>
+    <AssemblyName>ExchangePay.Migrations</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The same version as the Entity Framework Core BTCPay Server is built with, and as dotnet-tools.json. -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.16" />
+    <!--
+      BTCPay Server is built with a newer compiler package than the design package asks for, and the
+      compiler's packages only work together in one version. These two lift the design package's
+      side to the version BTCPay Server uses.
+    -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.12.0" />
+    <PackageReference Include="Microsoft.CodeAnalysis.Workspaces.MSBuild" Version="5.12.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\BTCPayServer.Plugins.ExchangePay\BTCPayServer.Plugins.ExchangePay.csproj" />
+    <ProjectReference Include="..\..\submodules\btcpayserver\BTCPayServer\BTCPayServer.csproj">
+      <Properties>StaticWebAssetsEnabled=false</Properties>
+    </ProjectReference>
+  </ItemGroup>
+</Project>

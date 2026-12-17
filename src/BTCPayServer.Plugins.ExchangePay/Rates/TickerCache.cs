@@ -25,6 +25,13 @@ public sealed class TickerCache(IHttpClientFactory httpClientFactory, TimeProvid
     public static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
 
     /// <summary>
+    /// The largest price list that is taken from an exchange, in bytes. The real lists are between a few
+    /// hundred kilobytes and a few megabytes, and a list is read into memory whole. A larger answer is a
+    /// failed read like any other: that exchange is left out of the median and asked again the next time.
+    /// </summary>
+    public const int MaxAnswerBytes = 16 * 1024 * 1024;
+
+    /// <summary>
     /// Registers the <see cref="HttpClient"/> the public prices are read through. It is not the client of the
     /// exchange accounts: a price read is public and unsigned, and this client is never given a key, so
     /// nothing of an account can travel with one of its requests, wherever the request ends.
@@ -40,14 +47,23 @@ public sealed class TickerCache(IHttpClientFactory httpClientFactory, TimeProvid
     /// No cookie is kept either, so every read is the same request: it depends on nothing an earlier answer
     /// left behind.
     /// </para>
+    /// <para>
+    /// An answer of more than <see cref="MaxAnswerBytes"/> is not taken.
+    /// </para>
     /// </summary>
     internal static void AddHttpClient(IServiceCollection services) =>
-        services.AddHttpClient(ExchangePayConstants.TickerHttpClient, client => client.Timeout = RequestTimeout)
+        services.AddHttpClient(ExchangePayConstants.TickerHttpClient, client =>
+            {
+                client.Timeout = RequestTimeout;
+                client.MaxResponseContentBufferSize = MaxAnswerBytes;
+            })
             .UseSocketsHttpHandler((handler, _) =>
             {
                 handler.AllowAutoRedirect = false;
                 handler.UseCookies = false;
-            });
+            })
+            // As for the exchange clients' own: no log of requests that the plugin did not word itself.
+            .RemoveAllLoggers();
 
     private sealed record Entry(Lazy<Task<IReadOnlyList<Ticker>>> Tickers, DateTimeOffset StartedAt);
 
@@ -112,6 +128,12 @@ public sealed class TickerCache(IHttpClientFactory httpClientFactory, TimeProvid
             // not make this one go away.
             throw new PriceRequestRedirectedException(source.DisplayName, status, ex);
         }
+        catch (HttpRequestException ex) when (ex.HttpRequestError == HttpRequestError.ConfigurationLimitExceeded)
+        {
+            // The client takes no answer above its limit. The exchange was reached here too, so say what
+            // happened and not that it could not be reached.
+            throw new PriceAnswerTooLargeException(source.DisplayName, ex);
+        }
     }
 
     /// <summary>The answers the transport would have followed, had it been allowed to.</summary>
@@ -128,3 +150,11 @@ public sealed class PriceRequestRedirectedException(string exchange, HttpStatusC
     : HttpRequestException(
         $"{exchange} answered the price request with a redirect ({(int)status}), which is not followed: " +
         "its prices are only read from the address the plugin names.", inner, status);
+
+/// <summary>
+/// An exchange answered the request for its public prices with more than <see cref="TickerCache.MaxAnswerBytes"/>,
+/// which is not read (see <see cref="TickerCache.AddHttpClient"/>). The message is the plugin's own.
+/// </summary>
+public sealed class PriceAnswerTooLargeException(string exchange, Exception inner)
+    : HttpRequestException(
+        $"{exchange}'s answer to the price request is larger than this server takes, so it was not read.", inner);

@@ -51,7 +51,7 @@ public sealed class SettlementChecks(
     public const string SentMeanwhileText = "A request left this account while its balance was read. Try again.";
 
     private const string Schema = ExchangePayConstants.DatabaseSchema;
-    private const string HourlyLock = "SELECT pg_try_advisory_xact_lock(hashtext('exchangepay-hourly')) AS \"Value\"";
+    private const string HourlyLock = "hourly";
     private const string WriteHourly =
         $"INSERT INTO \"{Schema}\".\"PluginState\" (\"Key\", \"Value\") VALUES ({{0}}, {{1}}) " +
         "ON CONFLICT (\"Key\") DO UPDATE SET \"Value\" = EXCLUDED.\"Value\"";
@@ -92,7 +92,7 @@ public sealed class SettlementChecks(
     {
         var mine = await SettlementSql.TransactAsync(dbFactory, async db =>
         {
-            if (!await db.Database.SqlQueryRaw<bool>(HourlyLock).SingleAsync(cancellationToken))
+            if (!await NamedLocks.TryTakeAsync(db, HourlyLock, cancellationToken))
                 return false;
             var now = await db.NowAsync(cancellationToken);
             var last = await db.PluginState.AsNoTracking().Where(s => s.Key == HourlyKey).Select(s => s.Value).FirstOrDefaultAsync(cancellationToken);

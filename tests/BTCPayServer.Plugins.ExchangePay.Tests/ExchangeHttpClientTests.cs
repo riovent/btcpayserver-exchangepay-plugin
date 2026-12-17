@@ -7,10 +7,12 @@ using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Hosting;
 using BTCPayServer.Plugins.ExchangePay.Rates;
 using BTCPayServer.Plugins.ExchangePay.Services;
+using BTCPayServer.Plugins.ExchangePay.Tests.Support;
 using ExchangePay.Core;
 using ExchangePay.Core.Exchanges;
 using ExchangePay.Core.Rates;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace BTCPayServer.Plugins.ExchangePay.Tests;
 
@@ -19,16 +21,17 @@ namespace BTCPayServer.Plugins.ExchangePay.Tests;
 /// exchange client decides itself what to do after a failure, because a request can move money; nothing
 /// between the client and the wire may send it again: no handler that retries, no redirect that is followed.
 /// The second client, the one the exchanges' public prices are read through, has nothing of an account and
-/// reads a price only from the address the plugin names. Neither keeps a cookie.
+/// reads a price only from the address the plugin names. Neither keeps a cookie, and neither takes an
+/// answer above its limit.
 /// The requests of these tests end in memory, not on a network.
 /// </summary>
 public sealed class ExchangeHttpClientTests
 {
+    // The one handler the HTTP client factory always puts there: it keeps the transport alive. Its two
+    // handlers that log every request are taken out of both clients.
     private static readonly string[] HandlersOfTheFactory =
     [
-        "Microsoft.Extensions.Http.LifetimeTrackingHttpMessageHandler",
-        "Microsoft.Extensions.Http.Logging.LoggingScopeHttpMessageHandler",
-        "Microsoft.Extensions.Http.Logging.LoggingHttpMessageHandler"
+        "Microsoft.Extensions.Http.LifetimeTrackingHttpMessageHandler"
     ];
 
     /// <summary>One of the plugin's clients as the plugin registers it, with what lies between it and the wire.</summary>
@@ -36,10 +39,15 @@ public sealed class ExchangeHttpClientTests
     {
         private readonly ServiceProvider _services;
 
-        public Wired(string client = ExchangePayConstants.ExchangeHttpClient)
+        public Wired(string client = ExchangePayConstants.ExchangeHttpClient, CapturedLogs? logs = null)
         {
             var services = new ServiceCollection();
-            services.AddLogging();
+            services.AddLogging(logging =>
+            {
+                // Everything a server could be set to write, down to the finest level.
+                if (logs is not null)
+                    logging.SetMinimumLevel(LogLevel.Trace).AddProvider(logs);
+            });
             ExchangePayPlugin.AddServices(services, ExchangePayAssets.FromConfiguration(null));
             _services = services.BuildServiceProvider();
             Factory = _services.GetRequiredService<IHttpClientFactory>();
@@ -208,8 +216,8 @@ public sealed class ExchangeHttpClientTests
     {
         using var wired = new Wired();
 
-        // Only what the HTTP client factory always puts there (keeping the handler alive, and logging) and the
-        // plugin's own handler that stops the transport's second try. A handler that retries, hedges, breaks
+        // Only what the HTTP client factory always puts there (keeping the handler alive) and the plugin's
+        // own handler that stops the transport's second try. A handler that retries, hedges, breaks
         // a circuit or does anything else would show up here.
         var unknown = wired.Between.Where(h => h is not SendOnceHandler).Select(h => h.GetType().FullName!)
             .Where(name => !HandlersOfTheFactory.Contains(name)).ToList();
@@ -395,6 +403,35 @@ public sealed class ExchangeHttpClientTests
         Assert.Equal(1, exchange.Connections);
     }
 
+    // ---- What is written about a request ---------------------------------------------------------
+
+    /// <summary>
+    /// The HTTP client factory logs every request with its whole address, and some exchanges take the key
+    /// and the signature in the address. Whether that is written depends on how the server's logging is
+    /// set, which is not the plugin's to decide, so neither client has that log at all.
+    /// </summary>
+    [Theory]
+    [InlineData(ExchangePayConstants.ExchangeHttpClient)]
+    [InlineData(ExchangePayConstants.TickerHttpClient)]
+    public async Task Nothing_is_logged_about_a_request_however_the_server_s_logging_is_set(string client)
+    {
+        var logs = new CapturedLogs();
+        using var wired = new Wired(client, logs);
+        var exchange = wired.Connect(Answer(200, "OK"), Answer(500, "Internal Server Error"));
+
+        using (await wired.Client.GetAsync("http://exchange.invalid/api/v3/account?apiKey=key-4f1c9a77&signature=5f2b8d1c9e"))
+        using (await wired.Client.GetAsync("http://exchange.invalid/api/v3/account?apiKey=key-4f1c9a77&signature=5f2b8d1c9e"))
+        {
+        }
+
+        Assert.Equal(2, exchange.Requests.Count);
+        Assert.DoesNotContain(wired.Between, h => h.GetType().FullName!.Contains("Logging", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs.Lines, l => l.Category.StartsWith("System.Net.Http", StringComparison.Ordinal));
+        Assert.DoesNotContain("exchange.invalid", logs.Everything);
+        Assert.DoesNotContain("key-4f1c9a77", logs.Everything);
+        Assert.DoesNotContain("5f2b8d1c9e", logs.Everything);
+    }
+
     // ---- The client for the exchanges' public prices ------------------------------------------------
 
     [Fact]
@@ -464,6 +501,101 @@ public sealed class ExchangeHttpClientTests
         Assert.Equal("Pretend answered the price request with a redirect (302), which is not followed: " +
                      "its prices are only read from the address the plugin names.", failure.Message);
         Assert.Equal(HttpStatusCode.Found, failure.StatusCode);
+        Assert.Single(exchange.Requests);
+    }
+
+    // ---- How large an answer may be -----------------------------------------------------------------
+
+    /// <summary>The head of an answer that says how long its body is, and no more than the start of that body.</summary>
+    private static string SaysItsLength(long bytes) =>
+        $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {bytes}\r\n\r\n[";
+
+    /// <summary>An answer that is sent in pieces and so does not say how long it is.</summary>
+    private static string InOnePieceOf(int bytes) =>
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n" +
+        $"{bytes:x}\r\n{new string(' ', bytes)}\r\n0\r\n\r\n";
+
+    [Fact]
+    public void Neither_client_takes_an_answer_of_any_size()
+    {
+        using var exchange = new Wired();
+        using var prices = new Wired(ExchangePayConstants.TickerHttpClient);
+
+        Assert.Equal(32 * 1024 * 1024, ExchangeClientFactory.MaxAnswerBytes);
+        Assert.Equal(ExchangeClientFactory.MaxAnswerBytes, exchange.Client.MaxResponseContentBufferSize);
+        Assert.Equal(16 * 1024 * 1024, TickerCache.MaxAnswerBytes);
+        Assert.Equal(TickerCache.MaxAnswerBytes, prices.Client.MaxResponseContentBufferSize);
+        // Every client the factory hands out has the limit, not only the first.
+        Assert.Equal(ExchangeClientFactory.MaxAnswerBytes,
+            exchange.Factory.CreateClient(ExchangePayConstants.ExchangeHttpClient).MaxResponseContentBufferSize);
+        Assert.Equal(TickerCache.MaxAnswerBytes,
+            prices.Factory.CreateClient(ExchangePayConstants.TickerHttpClient).MaxResponseContentBufferSize);
+    }
+
+    [Fact]
+    public async Task An_answer_of_an_exchange_that_says_it_is_one_byte_too_long_is_given_up_before_its_body_is_read()
+    {
+        using var wired = new Wired();
+        var exchange = wired.Connect(SaysItsLength(ExchangeClientFactory.MaxAnswerBytes + 1L), Answer(200, "OK"), Answer(200, "OK"));
+
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => wired.Client.SendAsync(Withdrawal()));
+
+        // By this the exchange client knows the failure: it reports that the outcome is not known.
+        Assert.Equal(HttpRequestError.ConfigurationLimitExceeded, failure.HttpRequestError);
+        // The request is not sent again for it.
+        Assert.Single(exchange.Requests);
+    }
+
+    [Fact]
+    public async Task An_answer_of_an_exchange_that_does_not_say_its_length_is_given_up_once_it_is_too_long()
+    {
+        using var wired = new Wired();
+        var exchange = wired.Connect(InOnePieceOf(ExchangeClientFactory.MaxAnswerBytes + 1), Answer(200, "OK"), Answer(200, "OK"));
+
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => wired.Client.SendAsync(Withdrawal()));
+
+        Assert.Equal(HttpRequestError.ConfigurationLimitExceeded, failure.HttpRequestError);
+        Assert.Single(exchange.Requests);
+    }
+
+    [Fact]
+    public async Task An_exchange_whose_price_list_says_it_is_too_long_gives_no_prices_after_one_request_and_says_why()
+    {
+        using var wired = new Wired(ExchangePayConstants.TickerHttpClient);
+        var exchange = wired.Connect(SaysItsLength(TickerCache.MaxAnswerBytes + 1L), Answer(200, "OK", "[]"), Answer(200, "OK", "[]"));
+        var cache = new TickerCache(wired.Factory, TimeProvider.System);
+
+        var failure = await Assert.ThrowsAsync<PriceAnswerTooLargeException>(
+            () => cache.GetAsync(new ReadsLikeTheRealSources(), TestContext.Current.CancellationToken));
+
+        Assert.Equal("Pretend's answer to the price request is larger than this server takes, so it was not read.", failure.Message);
+        Assert.Single(exchange.Requests);
+    }
+
+    [Fact]
+    public async Task A_price_list_that_does_not_say_its_length_is_given_up_once_it_is_too_long()
+    {
+        using var wired = new Wired(ExchangePayConstants.TickerHttpClient);
+        var exchange = wired.Connect(InOnePieceOf(TickerCache.MaxAnswerBytes + 1), Answer(200, "OK", "[]"), Answer(200, "OK", "[]"));
+        var cache = new TickerCache(wired.Factory, TimeProvider.System);
+
+        var failure = await Assert.ThrowsAsync<PriceAnswerTooLargeException>(
+            () => cache.GetAsync(new ReadsLikeTheRealSources(), TestContext.Current.CancellationToken));
+
+        Assert.Equal("Pretend's answer to the price request is larger than this server takes, so it was not read.", failure.Message);
+        Assert.Single(exchange.Requests);
+    }
+
+    [Fact]
+    public async Task A_price_list_of_exactly_the_limit_is_read()
+    {
+        using var wired = new Wired(ExchangePayConstants.TickerHttpClient);
+        var exchange = wired.Connect(InOnePieceOf(TickerCache.MaxAnswerBytes));
+
+        using var response = await wired.Client.GetAsync("http://prices.invalid/tickers", TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(TickerCache.MaxAnswerBytes, (await response.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken)).Length);
         Assert.Single(exchange.Requests);
     }
 

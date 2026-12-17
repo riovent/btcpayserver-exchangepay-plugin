@@ -20,13 +20,20 @@ public static class ExchangePayConstants
     public const string CheckoutPartial = "ExchangePay/ExchangePayCheckout";
     public const string PaymentDataPartial = "ExchangePay/ViewExchangePayPaymentData";
     public const string StoreNavPartial = "ExchangePay/StoreNav";
+    /// <summary>The plugin's box on a store's dashboard, and its line in the list a store without a wallet is shown there.</summary>
+    public const string DashboardBoxPartial = "ExchangePay/DashboardBox";
+    public const string DashboardSetupLinePartial = "ExchangePay/DashboardSetupLine";
 
     /// <summary>Id of the plugin's entry in the store navigation; every page of the plugin marks it active.</summary>
     public const string NavItemId = "ExchangePay";
     /// <summary>Folder of the store pages. Views are named by their full path so no other plugin's view can stand in.</summary>
     public const string PageViews = "/Views/ExchangePay/";
     public const string StoreRoutePrefix = "plugins/{storeId}/exchangepay";
+    /// <summary>The page that removes the plugin's data from the whole server. It belongs to no store.</summary>
+    public const string RemovalRoute = "plugins/exchangepay/remove";
     public const string NetworkRoute = "i/{invoiceId}/exchangepay/{paymentMethodId}/network";
+    /// <summary>Where a payer's gift card is taken. It belongs to the invoice and to none of its payment methods.</summary>
+    public const string GiftCardRoute = "i/{invoiceId}/exchangepay/gift-card";
     /// <summary>
     /// The address an exchange calls about deposits. Its last part is the account's token, a secret, and it
     /// is in the address because the only exchange that calls takes an address and nothing with it: where a
@@ -45,4 +52,6 @@ public static class ExchangePayConstants
 
     /// <summary>Throttling key prefix of the public network endpoint.</summary>
     public const string NetworkThrottleScope = "exchangepay-network";
+    /// <summary>Throttling key prefix of the public gift-card endpoint.</summary>
+    public const string GiftCardThrottleScope = "exchangepay-gift-card";
 }

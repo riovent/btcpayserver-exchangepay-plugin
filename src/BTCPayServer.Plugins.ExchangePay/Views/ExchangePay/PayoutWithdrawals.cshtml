@@ -1,7 +1,13 @@
+@using BTCPayServer.Plugins.ExchangePay.Presenters
 @using BTCPayServer.Plugins.ExchangePay.Services
 @model PayoutWithdrawalsViewModel
 @{
     ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Payout withdrawals"]).SetCategory(WellKnownCategories.Store));
+    Dictionary<string, string> OfStore(Dictionary<string, string> values)
+    {
+        values["storeId"] = Model.StoreId;
+        return values;
+    }
 }
 @section PageHeadContent {
     @if (Model.Refreshes && Model.Pager is { } pager)
@@ -28,6 +34,21 @@
         {
             <p class="text-secondary" id="NoWithdrawals" text-translate="true">No payout has been sent from an exchange account yet.</p>
         }
+        @if (Model.ShowsNeeds && Model.Pager is { } needsPager && Model.NeedsYou.Count == 0)
+        {
+            <h3 class="mt-4 mb-3" id="@PayoutPages.NeedsFragment" text-translate="true">Needs you</h3>
+            @if (needsPager.Skip > 0 && needsPager.Total > 0)
+            {
+                <p class="text-secondary" id="NeedsYouBeyond">
+                    <span text-translate="true">There is no withdrawal this far back.</span>
+                    <a asp-action="Withdrawals" asp-all-route-data="@OfStore(needsPager.Values(0, needsPager.Count))" asp-fragment="@PayoutPages.NeedsFragment" text-translate="true">Back to the first page</a>
+                </p>
+            }
+            else
+            {
+                <p class="text-secondary" id="NeedsYouNone" text-translate="true">No withdrawal needs you.</p>
+            }
+        }
         @if (Model.NeedsYou.Count > 0)
         {
             <h3 class="mt-4 mb-3" text-translate="true">Needs you</h3>
@@ -48,10 +69,20 @@
             </ul>
             @if (Model.NeedsYouMore > 0)
             {
-                <p class="text-secondary" id="NeedsYouMore">@StringLocalizer["{0} more need you. They are listed here, the oldest first, as these are dealt with.", Model.NeedsYouMore]</p>
+                <p class="text-secondary" id="NeedsYouMore">
+                    @StringLocalizer["{0} more need you. These are the oldest.", Model.NeedsYouMore]
+                    <a asp-action="Withdrawals" asp-route-storeId="@Model.StoreId" asp-route-show="@PayoutPages.NeedsList" asp-fragment="@PayoutPages.NeedsFragment" text-translate="true">Page through all of them</a>
+                </p>
             }
         }
-        @if (Model.Any)
+        @if (Model.ShowsNeeds && Model.Pager is { } needsList)
+        {
+            <partial name="/Views/ExchangePay/_RunsPager.cshtml" model="needsList" />
+            <p>
+                <a asp-action="Withdrawals" asp-route-storeId="@Model.StoreId" id="PayoutsBackFromNeeds" text-translate="true">Back to all withdrawals</a>
+            </p>
+        }
+        else if (Model.Any)
         {
             <h3 class="mt-4 mb-3" text-translate="true">Withdrawals</h3>
             <partial name="/Views/ExchangePay/_PayoutWithdrawalRows.cshtml" model="Model" />

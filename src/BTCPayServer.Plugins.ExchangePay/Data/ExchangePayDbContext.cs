@@ -28,6 +28,8 @@ public class ExchangePayDbContext : BasePluginDbContext<ExchangePayDbContext>
     public const string UncountedIndex = "IX_Deposits_Uncounted";
     /// <summary>The index of the ledger's sweep that holds the counted deposits that no longer count as they are counted.</summary>
     public const string MiscountedIndex = "IX_Deposits_Miscounted";
+    /// <summary>The deposits of an account in an asset, by the time this server first read them as credited.</summary>
+    public const string CreditedIndex = "IX_Deposits_Credited";
     /// <summary>
     /// The condition of <see cref="UncountedIndex"/>: what <c>SettlementLedger.Counts</c> asks of a deposit
     /// apart from its store's ledger start, for a deposit that is not counted. The sweep's query repeats it
@@ -35,7 +37,7 @@ public class ExchangePayDbContext : BasePluginDbContext<ExchangePayDbContext>
     /// </summary>
     public const string UncountedCondition =
         "\"SettlementCounted\" IS NULL AND \"InvoiceId\" IS NOT NULL AND \"PaymentId\" IS NOT NULL AND \"State\" = 'Settled' " +
-        "AND \"PaymentStatus\" = 'Settled' AND \"Amount\" > 0";
+        "AND \"PaymentStatus\" = 'Settled' AND \"Amount\" > 0 AND NOT \"OutsideLedger\"";
     /// <summary>
     /// The condition of <see cref="MiscountedIndex"/>: a counted deposit that no longer counts, or not with
     /// the amount it was counted with. The ledger start is not in it, because starting a ledger clears the
@@ -43,7 +45,18 @@ public class ExchangePayDbContext : BasePluginDbContext<ExchangePayDbContext>
     /// </summary>
     public const string MiscountedCondition =
         "\"SettlementCounted\" IS NOT NULL AND (\"InvoiceId\" IS NULL OR \"PaymentId\" IS NULL OR \"State\" <> 'Settled' " +
-        "OR \"PaymentStatus\" IS NULL OR \"PaymentStatus\" <> 'Settled' OR \"SettlementCounted\" <> \"Amount\")";
+        "OR \"PaymentStatus\" IS NULL OR \"PaymentStatus\" <> 'Settled' OR \"SettlementCounted\" <> \"Amount\" OR \"OutsideLedger\")";
+    /// <summary>The unique index against sending a gift card's code twice: one row per account and code that was redeemed or may have been.</summary>
+    public const string OpenGiftCardIndex = "IX_GiftCardRedemptions_OpenCode";
+    /// <summary>
+    /// The condition of <see cref="OpenGiftCardIndex"/>, by the names the states are stored under: every
+    /// state in which the code was redeemed, or nobody knows yet that it was not.
+    /// </summary>
+    public const string OpenGiftCardCondition = "\"State\" IN ('Sending', 'Unknown', 'Undecided', 'Redeemed')";
+    /// <summary>The index that holds only the gift cards whose outcome is still looked up.</summary>
+    public const string LookedUpGiftCardIndex = "IX_GiftCardRedemptions_LookedUp";
+    /// <summary>The condition of <see cref="LookedUpGiftCardIndex"/>: the two states in which the code was sent and no outcome is known.</summary>
+    public const string LookedUpGiftCardCondition = "\"State\" IN ('Sending', 'Unknown')";
 
     // What the database itself refuses for settlement and payouts, whatever the code does. Each name is
     // the one PostgreSQL reports when it refuses a row.
@@ -80,18 +93,68 @@ public class ExchangePayDbContext : BasePluginDbContext<ExchangePayDbContext>
     /// <summary>The index that holds only the payout withdrawals that show a difference nobody noted.</summary>
     public const string UnnotedPayoutIndex = "IX_PayoutWithdrawals_Unnoted";
     /// <summary>
-    /// The condition of <see cref="UnnotedPayoutIndex"/>: what <c>PayoutWithdrawals.Difference</c> finds on
-    /// a row nobody noted, by the names the states, BTCPay's marks, the fee mode and a person's figure are
-    /// stored under. The pages' query repeats it word for word, because PostgreSQL uses the index only for
-    /// a query whose own condition includes it. PayoutWithdrawalTests fails when the two no longer agree.
+    /// What the stored column "Unnoted" of a payout withdrawal is computed from: what
+    /// <c>PayoutWithdrawals.Difference</c> finds on a row nobody noted, by the names the states, BTCPay's
+    /// marks, the fee mode, a person's figure and the exchange's figures are stored under.
+    /// PayoutWithdrawalTests fails when the two no longer agree. It is a column, and not only the condition
+    /// of <see cref="UnnotedPayoutIndex"/>, because PostgreSQL knows how many rows hold a value and cannot
+    /// tell how many meet a condition that holds one column against another: asked by the condition it
+    /// read every withdrawal of every store to count a handful. A row without a mark of BTCPay or
+    /// without a figure makes a part of the condition neither true nor false, and the column holds no
+    /// such answer: whatever is not true is stored as false. The amount with the fee is written for both
+    /// fee modes as <c>PayoutWithdrawals.WithFee</c> computes it, the reported fee before the confirmed
+    /// one. With the fee out of the amount that choice decides nothing here, because a reported fee other
+    /// than the confirmed one is a difference already; it is kept so that the two rules read alike.
     /// </summary>
     public const string UnnotedPayoutCondition =
-        "\"NotedAt\" IS NULL AND (\"State\" = 'Duplicate' OR (\"State\" = 'Failed' AND \"SyncedState\" = 'Completed') " +
+        "COALESCE(\"NotedAt\" IS NULL AND (\"State\" = 'Duplicate' OR (\"State\" = 'Failed' AND \"SyncedState\" = 'Completed') " +
         "OR (\"SyncedState\" = 'Cancelled' AND \"State\" IN ('Sending', 'Accepted', 'Unknown', 'Completed')) " +
         "OR (\"State\" = 'Completed' AND ((\"RawStatus\" = 'amount that left given by a person' AND \"Error\" IS NOT NULL) " +
-        "OR (\"FeeMode\" = 'FromAmount' AND \"Fee\" IS NOT NULL AND \"Fee\" <> \"ConfirmedFee\"))))";
+        "OR (\"Fee\" IS NOT NULL AND ((\"FeeMode\" = 'FromAmount' AND \"Fee\" <> \"ConfirmedFee\") " +
+        "OR (\"FeeMode\" = 'OnTop' AND \"Fee\" > \"ConfirmedFee\"))) " +
+        "OR (\"ReportedAmount\" IS NOT NULL AND \"ReportedAmount\" <> \"RequestAmount\" AND \"ReportedAmount\" <> " +
+        "CASE \"FeeMode\" WHEN 'OnTop' THEN \"RequestAmount\" + COALESCE(\"Fee\", \"ConfirmedFee\") " +
+        "ELSE \"RequestAmount\" - COALESCE(\"Fee\", \"ConfirmedFee\") END)))), FALSE)";
+
+    // Runs, their steps and the withdrawals that pay payouts are kept for good. The indexes below hold
+    // the few rows a question is about, so that what the worker, the checks and a press on Send ask
+    // costs the same however long a server has run. MoneyQueryPlanTests asks PostgreSQL about each.
+    /// <summary>The index that holds only the ended payout withdrawals BTCPay Server has not heard the end of, in the order the worker takes them.</summary>
+    public const string UnsyncedPayoutIndex = "IX_PayoutWithdrawals_Unsynced";
+    /// <summary>
+    /// The condition of <see cref="UnsyncedPayoutIndex"/>, written as the worker's question reaches
+    /// PostgreSQL: the index is used only while the two say the same, which MoneyQueryPlanTests holds.
+    /// </summary>
+    public const string UnsyncedPayoutCondition = "\"SyncedState\" IS NULL OR \"SyncedState\" = 'InProgress'";
+    /// <summary>The index that holds only the payout withdrawals that have not ended, by their exchange account.</summary>
+    public const string OpenPayoutsOfAccountIndex = "IX_PayoutWithdrawals_Open";
+    /// <summary>The index over the last day of the lookups for payout withdrawals that ended without having left.</summary>
+    public const string LookedForPayoutIndex = "IX_PayoutWithdrawals_LookedFor";
+    /// <summary>The index that finds every withdrawal of a payout, whatever its state, by the payout's id alone.</summary>
+    public const string PayoutRowsIndex = "IX_PayoutWithdrawals_EveryPayoutId";
+    /// <summary>The index over the transaction ids of the payout withdrawals in lower case, as a deposit is held against them.</summary>
+    public const string PayoutTxIdIndex = "IX_PayoutWithdrawals_TxIdLower";
+    /// <summary>The index that holds only the runs that have not ended, by their exchange account.</summary>
+    public const string OpenRunsOfAccountIndex = "IX_SettlementRuns_Open";
+    /// <summary>The index that holds only the transfers whose arrival is not awaited yet.</summary>
+    public const string NotAwaitedRunIndex = "IX_SettlementRuns_NotAwaited";
+    /// <summary>
+    /// What the stored column "NotAwaited" of a run is computed from: a transfer to a main account whose
+    /// arrival nobody awaits yet, by the names the kind and the arrival state are stored under.
+    /// MoneyTableIndexesMigrationTests fails when the column and the two properties no longer agree.
+    /// It is a column, and not only the condition of <see cref="NotAwaitedRunIndex"/>, because
+    /// PostgreSQL multiplies the shares of two values to guess how many rows have both: with a third
+    /// of the runs transfers and two thirds of all runs not awaited, it expected thousands of rows
+    /// where there is none, and read every run and every step on each pass of the worker to find them.
+    /// </summary>
+    public const string NotAwaitedRunCondition = "COALESCE(\"Kind\" = 'Forward' AND \"ArrivalState\" = 'None', FALSE)";
+    /// <summary>The index over the last day of the lookups for steps that were settled as not sent.</summary>
+    public const string LookedForStepIndex = "IX_SettlementSteps_LookedFor";
+    /// <summary>The index over the transaction ids of the withdrawals to a main account in lower case, as a deposit is held against them.</summary>
+    public const string StepTxIdIndex = "IX_SettlementSteps_TxIdLower";
 
     public DbSet<AccountData> Accounts => Set<AccountData>();
+    public DbSet<AccountCatalogueData> AccountCatalogues => Set<AccountCatalogueData>();
     public DbSet<ReservationData> Reservations => Set<ReservationData>();
     public DbSet<DepositData> Deposits => Set<DepositData>();
     public DbSet<AddressCacheData> AddressCache => Set<AddressCacheData>();
@@ -106,6 +169,7 @@ public class ExchangePayDbContext : BasePluginDbContext<ExchangePayDbContext>
     public DbSet<ExchangeAccountLimitData> ExchangeAccountLimits => Set<ExchangeAccountLimitData>();
     public DbSet<PayoutWithdrawalData> PayoutWithdrawals => Set<PayoutWithdrawalData>();
     public DbSet<PluginStateData> PluginState => Set<PluginStateData>();
+    public DbSet<GiftCardRedemptionData> GiftCardRedemptions => Set<GiftCardRedemptionData>();
 
     /// <summary>
     /// The database's clock, as of the start of the transaction when there is one. A time that is compared
@@ -119,231 +183,11 @@ public class ExchangePayDbContext : BasePluginDbContext<ExchangePayDbContext>
         base.OnModelCreating(modelBuilder);
         modelBuilder.HasDefaultSchema(ExchangePayConstants.DatabaseSchema);
 
-        modelBuilder.Entity<AccountData>(e =>
-        {
-            e.ToTable("Accounts");
-            e.HasKey(a => a.Id);
-            e.Property(a => a.Role).HasConversion<string>();
-            e.Property(a => a.Catalogue).HasColumnType("jsonb");
-            e.Property(a => a.ForwardNetworks).HasColumnType("jsonb");
-            e.Property(a => a.Capabilities).HasColumnType("jsonb");
-            e.HasIndex(a => new { a.StoreId, a.Priority });
-            e.HasIndex(a => a.AccountKey);
-        });
-
-        modelBuilder.Entity<ReservationData>(e =>
-        {
-            e.ToTable("Reservations");
-            e.HasKey(r => r.Id);
-            e.Property(r => r.Mode).HasConversion<string>();
-            e.Property(r => r.Scope).HasConversion<string>();
-            // The backstop: whatever the code does, two active reservations never share a claim. The
-            // migration adds a second one that this model cannot describe, an exclusion constraint
-            // (ClaimExclusion) that also refuses two active claims that overlap without being the same.
-            e.HasIndex(r => r.LockKey).IsUnique().HasFilter("\"Active\"");
-            e.HasIndex(r => r.BucketKey).HasFilter("\"Active\"");
-            e.HasIndex(r => r.InvoiceId);
-            e.HasIndex(r => new { r.AccountKey, r.LateUntil });
-            e.HasIndex(r => r.ReleaseAt).HasFilter("\"Active\"");
-            e.HasIndex(r => new { r.StoreId, r.Active });
-            // Reservations are kept for good, so what runs all the time must not read all of them. The
-            // deposit watcher asks every two seconds for the claims that are held or whose late window is
-            // open, on every account: the held ones come from an index over active rows, the late ones from
-            // this one.
-            e.HasIndex(r => r.LateUntil);
-            // Crediting a deposit asks for the reservations of one account that are held or were given back
-            // after a point in time. Without this it reads every reservation the account ever had.
-            e.HasIndex(r => new { r.AccountKey, r.ReleasedAt });
-            // Every new invoice asks when each account that could take it last took a reservation for the
-            // asset: the end of this index.
-            e.HasIndex(r => new { r.AccountKey, r.Asset, r.CreatedAt });
-            // The page of a deposit nobody owns suggests the store's invoices that asked for its asset in
-            // the days before it arrived, and the deposits page asks which assets the store's invoices
-            // ever asked for.
-            e.HasIndex(r => new { r.StoreId, r.Asset, r.From });
-        });
-
-        modelBuilder.Entity<DepositData>(e =>
-        {
-            e.ToTable("Deposits");
-            e.HasKey(d => d.Id);
-            e.Property(d => d.State).HasConversion<string>();
-            e.Property(d => d.Attribution).HasConversion<string>();
-            // A deposit is stored once per exchange account, whichever store read it.
-            e.HasIndex(d => new { d.AccountKey, d.DepositId }).IsUnique();
-            e.HasIndex(d => new { d.AccountKey, d.Timestamp });
-            e.HasIndex(d => d.InvoiceId);
-            e.HasIndex(d => d.ReservationId);
-            e.HasIndex(d => d.Attribution);
-            // Deposits are kept for good as well. What waits for something is a handful of them: the ones
-            // whose payment can still change, the ones whose payment was never written, and the ones
-            // nobody owns and no person decided about. The deposit watcher asks for the first two again
-            // and again, the pages count and list all three, so each has an index that holds those rows
-            // and no others. The conditions are SQL and repeat what DepositService.PaymentCanChange,
-            // DepositService.ListOwedAsync and the filters of DepositService's lists say: PostgreSQL uses
-            // such an index only for a query whose own condition includes the index's. QueryPlanTests
-            // fails when the two no longer agree.
-            e.HasIndex(d => d.FirstSeen, UnfinishedIndex)
-                .HasFilter("\"InvoiceId\" IS NOT NULL AND (\"State\" IN ('Pending', 'Processing', 'Held') OR (\"PaymentId\" IS NOT NULL AND ((\"State\" = 'Settled' AND (\"PaymentStatus\" <> 'Settled' OR \"PaymentStatus\" IS NULL)) OR (\"State\" = 'Failed' AND (\"PaymentStatus\" <> 'Unaccounted' OR \"PaymentStatus\" IS NULL)))))");
-            e.HasIndex(d => d.FirstSeen, PaymentOwedIndex)
-                .HasFilter("\"InvoiceId\" IS NOT NULL AND \"PaymentId\" IS NULL");
-            e.HasIndex(d => d.FirstSeen, UndecidedIndex)
-                .HasFilter("\"InvoiceId\" IS NULL AND \"SetAsideAt\" IS NULL");
-            // Every list of deposits is shown newest first, a page at a time.
-            e.HasIndex(d => d.FirstSeen);
-            // The ledger's sweep (SettlementLedger.SweepAsync) asks every five minutes which deposits the
-            // ledger counts wrongly. Nearly none do; these two indexes hold those and no others, the first
-            // by store and time, so that the deposits from before a store's ledger started are not read.
-            e.HasIndex(d => new { d.StoreId, d.FirstSeen }, UncountedIndex).HasFilter(UncountedCondition);
-            e.HasIndex(d => d.Id, MiscountedIndex).HasFilter(MiscountedCondition);
-        });
-
-        modelBuilder.Entity<AddressCacheData>(e =>
-        {
-            e.ToTable("AddressCache");
-            e.HasKey(a => new { a.AccountId, a.Asset, a.Chain });
-        });
-
-        modelBuilder.Entity<StoreSettingsData>(e =>
-        {
-            e.ToTable("StoreSettings");
-            e.HasKey(s => s.StoreId);
-            e.Property(s => s.Settings).HasColumnType("jsonb");
-        });
-
-        // Settlement and payouts. The rules that keep an amount from being sold, sent or paid twice are
-        // put into the database here, as constraints and unique indexes, so they hold in every server
-        // process and after every crash. The conditions of the indexes are SQL and name states as they
-        // are stored; MigrationTests fails when a name no longer matches its enum.
-        modelBuilder.Entity<SettlementPoolData>(e =>
-        {
-            e.ToTable("SettlementPools", t =>
-            {
-                t.HasCheckConstraint(PoolNotNegativeCheck, "\"Available\" >= 0 AND \"Reserved\" >= 0 AND \"Shortfall\" >= 0");
-                t.HasCheckConstraint(PoolAvailableOrShortfallCheck, "\"Available\" = 0 OR \"Shortfall\" = 0");
-            });
-            e.HasKey(p => p.Id);
-            e.HasIndex(p => new { p.StoreId, p.AccountKey, p.Asset }).IsUnique();
-            // The worker asks every few seconds which pools are due. Most pools have nothing due.
-            e.HasIndex(p => p.PlanAfter).HasFilter("\"PlanAfter\" IS NOT NULL");
-        });
-
-        modelBuilder.Entity<SettlementEntryData>(e =>
-        {
-            e.ToTable("SettlementEntries");
-            e.HasKey(x => x.Id);
-            e.Property(x => x.Kind).HasConversion<string>();
-            // The ledger of one pool, in the order it was written, and its sum for the hourly check.
-            e.HasIndex(x => new { x.PoolId, x.Id });
-            // A finished step or payout is booked once: a second booking of the same kind is refused,
-            // also when two processes book the same result at the same moment.
-            e.HasIndex(x => new { x.StepId, x.Kind }).IsUnique().HasFilter("\"StepId\" IS NOT NULL");
-            e.HasIndex(x => new { x.PayoutWithdrawalId, x.Kind }).IsUnique().HasFilter("\"PayoutWithdrawalId\" IS NOT NULL");
-        });
-
-        modelBuilder.Entity<SettlementRunData>(e =>
-        {
-            e.ToTable("SettlementRuns");
-            e.HasKey(r => r.Id);
-            e.Property(r => r.Kind).HasConversion<string>();
-            e.Property(r => r.State).HasConversion<string>();
-            e.Property(r => r.ArrivalState).HasConversion<string>();
-            // One run at a time per pool: two runs would both count on the same amount.
-            e.HasIndex(r => r.PoolId).IsUnique().HasFilter("\"State\" IN ('AwaitingApproval', 'Ready', 'Running', 'NeedsPerson')");
-            // A deposit at the main account proves the arrival of one transfer, not of two.
-            e.HasIndex(r => new { r.DestinationId, r.ArrivalDepositId }).IsUnique().HasFilter("\"ArrivalDepositId\" IS NOT NULL");
-            e.HasIndex(r => new { r.StoreId, r.State });
-            // The worker's two questions: which runs can be taken up, and which transfers are still
-            // looked for at the main account. Runs are kept for good, so neither may read them all.
-            e.HasIndex(r => new { r.State, r.LeaseUntil });
-            e.HasIndex(r => r.ArrivalState).HasFilter("\"ArrivalState\" IN ('Waiting', 'Overdue')");
-            // The Settlement page lists the ended runs newest first, a page at a time: the first index is
-            // that order. The two after it are the same order within one account and within one kind, so
-            // that a filter for an account or a kind that seldom has a run finds its page without reading
-            // every run the store ever ended.
-            e.HasIndex(r => new { r.StoreId, r.FinishedAt, r.Id });
-            e.HasIndex(r => new { r.StoreId, r.AccountId, r.FinishedAt, r.Id });
-            e.HasIndex(r => new { r.StoreId, r.Kind, r.FinishedAt, r.Id });
-            // When a transfer last arrived at an address is the end of this index: the page asks it for
-            // every address in use, and must not read every transfer that was ever sent there.
-            e.HasIndex(r => new { r.DestinationId, r.ArrivedAt }).HasFilter("\"ArrivedAt\" IS NOT NULL");
-        });
-
-        modelBuilder.Entity<SettlementStepData>(e =>
-        {
-            e.ToTable("SettlementSteps");
-            e.HasKey(s => s.Id);
-            e.Property(s => s.Kind).HasConversion<string>();
-            e.Property(s => s.State).HasConversion<string>();
-            e.Property(s => s.FromWallet).HasConversion<string>();
-            e.Property(s => s.ToWallet).HasConversion<string>();
-            e.HasIndex(s => new { s.RunId, s.Seq }).IsUnique();
-            // A client id names one request for good. It is never given to a second row.
-            e.HasIndex(s => s.ClientId).IsUnique();
-            e.HasIndex(s => new { s.State, s.NextLookupAt });
-        });
-
-        modelBuilder.Entity<SettlementDestinationData>(e =>
-        {
-            e.ToTable("SettlementDestinations");
-            e.HasKey(d => d.Id);
-            e.HasIndex(d => new { d.StoreId, d.MainAccountId, d.Asset, d.NetworkId }, CurrentDestinationIndex)
-                .IsUnique().HasFilter("\"ReplacedAt\" IS NULL");
-        });
-
-        modelBuilder.Entity<DecisionData>(e =>
-        {
-            e.ToTable("ExchangePayDecisions");
-            e.HasKey(d => d.Id);
-            e.Property(d => d.Details).HasColumnType("jsonb");
-            // Decisions are kept for good, and most are about something else: who decided about a run or a
-            // payout withdrawal is looked up by it, for every row a list shows.
-            e.HasIndex(d => d.RunId).HasFilter("\"RunId\" IS NOT NULL");
-            e.HasIndex(d => d.PayoutWithdrawalId).HasFilter("\"PayoutWithdrawalId\" IS NOT NULL");
-        });
-
-        modelBuilder.Entity<SettlementPauseData>(e =>
-        {
-            e.ToTable("SettlementPauses");
-            e.HasKey(p => p.Id);
-            e.Property(p => p.Reason).HasConversion<string>();
-            e.HasIndex(p => new { p.Scope, p.Reason }).IsUnique().HasFilter("\"LiftedAt\" IS NULL");
-        });
-
-        modelBuilder.Entity<ExchangeAccountLimitData>(e =>
-        {
-            e.ToTable("ExchangeAccountLimits");
-            e.HasKey(l => l.HoldKey);
-        });
-
-        modelBuilder.Entity<PayoutWithdrawalData>(e =>
-        {
-            e.ToTable("PayoutWithdrawals");
-            e.HasKey(w => w.Id);
-            e.Property(w => w.FeeMode).HasConversion<string>();
-            e.Property(w => w.State).HasConversion<string>();
-            e.HasIndex(w => w.ClientId).IsUnique();
-            // The rule against paying twice: a payout gets a new row only when every earlier row ended in
-            // a state that says nothing left the account.
-            e.HasIndex(w => w.PayoutId).IsUnique().HasFilter("\"State\" NOT IN ('Refused', 'Failed', 'NotSent', 'TakenBack', 'Duplicate')");
-            e.HasIndex(w => new { w.StoreId, w.State });
-            e.HasIndex(w => new { w.State, w.NextLookupAt });
-            // The list of the ended withdrawals, newest first and a page at a time, and the same order
-            // within one asset for the list's filter and for the question which assets were ever paid out.
-            e.HasIndex(w => new { w.StoreId, w.FinishedAt, w.Id });
-            e.HasIndex(w => new { w.StoreId, w.Asset, w.FinishedAt, w.Id });
-            // Every withdrawal of one payout, whatever its state: the search of the list, the page of a
-            // withdrawal and the Send page ask for them.
-            e.HasIndex(w => new { w.StoreId, w.PayoutId });
-            // Nearly every withdrawal ends without a difference. The pages ask on every look which ones
-            // show one that nobody noted; this index holds those and no others.
-            e.HasIndex(w => new { w.StoreId, w.CreatedAt }, UnnotedPayoutIndex).HasFilter(UnnotedPayoutCondition);
-        });
-
-        modelBuilder.Entity<PluginStateData>(e =>
-        {
-            e.ToTable("PluginState");
-            e.HasKey(s => s.Key);
-        });
+        // Each table is described in a class of its own in Data/Configurations: its key, how its values are
+        // stored, its checks and its indexes. The rules that keep an amount from being sold, sent or paid
+        // twice are put into the database there, as constraints and unique indexes, so they hold in every
+        // server process and after every crash. The conditions of the indexes are SQL and name states as
+        // they are stored; MigrationTests fails when a name no longer matches its enum.
+        modelBuilder.ApplyConfigurationsFromAssembly(typeof(ExchangePayDbContext).Assembly);
     }
 }

@@ -17,7 +17,7 @@ public sealed class ForwardingPagesTests(TestDatabase database) : IClassFixture<
     private const string Store = "store-forward-pages";
 
     private static UIExchangePayAccountsController Accounts(TestHost host) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, new PlainLocalizer()), Store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), Store);
 
     private static UIExchangePaySettingsController Settings(TestHost host) =>
         Pages.Arm(new UIExchangePaySettingsController(host.Settings, host.Accounts, host.Reservations, host.Get<SettlementLedger>(), host.Assets, new PlainLocalizer()), Store);
@@ -327,6 +327,22 @@ public sealed class ForwardingPagesTests(TestDatabase database) : IClassFixture<
         Assert.NotEmpty(model.Settlement.ErrorsOf("ForwardMinAmount"));
         Assert.False((await host.Settings.GetAsync(Store)).Settlement.Forward);
         Assert.Equal("lots", model.Settlement.Input.ForwardMinAmount);
+    }
+
+    [Fact]
+    public async Task The_settings_page_leads_to_the_removal_only_who_may_change_the_server_s_settings()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var admin = Settings(host);
+        var owner = Settings(host);
+        ViewRenderer.Refuse(owner.HttpContext, BTCPayServer.Client.Policies.CanModifyServerSettings);
+
+        var forAdmin = await ViewRenderer.Default.RenderAsync(admin, nameof(UIExchangePaySettingsController.Settings), await admin.Settings());
+        var forOwner = await ViewRenderer.Default.RenderAsync(owner, nameof(UIExchangePaySettingsController.Settings), await owner.Settings());
+
+        Assert.Equal("/plugins/exchangepay/remove", forAdmin.Attribute("#RemovalSection #ToRemoval", "href"));
+        Assert.False(forOwner.Has("#RemovalSection") || forOwner.Has("#ToRemoval"));
+        Assert.True(forOwner.Has("#ForwardSection"));
     }
 
     [Fact]

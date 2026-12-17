@@ -1,3 +1,4 @@
+using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Controllers;
 using BTCPayServer.Plugins.ExchangePay.Models;
 using BTCPayServer.Plugins.ExchangePay.Services;
@@ -190,11 +191,19 @@ public sealed class SettingsPageTests(TestDatabase database) : IClassFixture<Tes
         await host.AddAccountAsync(Store, "okx", label: "OKX main");
         await host.AddAccountAsync(Other, "binance", label: "Foreign");
 
-        var model = Pages.Model<StoreSettingsViewModel>(await Controller(host).Settings());
+        var controller = Controller(host);
+        var result = await controller.Settings();
+        var model = Pages.Model<StoreSettingsViewModel>(result);
 
         Assert.Equal(["Binance"], model.NetworkLockExchanges);
         Assert.Equal(["Binance main"], model.NetworkLockAccounts);
         Assert.Equal(2, model.ReceivingAccounts);
+        // Next to "one invoice per account" the page says how many invoices that is for this store today:
+        // anybody can open an invoice of a store that sells to the public, and each one holds an account.
+        var page = await ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePaySettingsController.Settings), result);
+        Assert.StartsWith("Accounts of this store that take payments right now: 2. No more invoices than that can wait for the same asset at the same time",
+            page.TextOf("label[for=ModeReservedAddress] #Capacity"));
+        Assert.EndsWith("The server's log says each time a payer found no free account.", page.TextOf("#Capacity"));
     }
 
     [Fact]
@@ -242,5 +251,208 @@ public sealed class SettingsPageTests(TestDatabase database) : IClassFixture<Tes
         var page = await ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePaySettingsController.Settings), result);
         Assert.Contains("6 invoice(s) hold an account right now.", page.Text);
         Assert.Equal(2, Pages.Model<StoreSettingsViewModel>(await Controller(host, Other).Settings()).WaitingInvoices);
+    }
+
+    // ---- The four times of reading that have a field of their own ---------------------------------
+
+    private static async Task<RenderedView> RenderAsync(UIExchangePaySettingsController controller, IActionResult result)
+    {
+        var page = await ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePaySettingsController.Settings), result);
+        Assert.Empty(page.DeadEnds);
+        return page;
+    }
+
+    private static (string?, string?, string?, string?) Times(StoreSettingsInput input) =>
+        (input.PushedPollSeconds, input.LatePollSeconds, input.CatalogueMaxAgeMinutes, input.AddressMaxAgeMinutes);
+
+    private static (int, int, int, int) Times(ExchangePayStoreSettings settings) =>
+        (settings.PushedPollSeconds, settings.LatePollSeconds, settings.CatalogueMaxAgeMinutes, settings.AddressMaxAgeMinutes);
+
+    [Fact]
+    public async Task The_page_has_a_field_for_each_of_the_four_times_with_what_holds_now_and_its_limits()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var controller = Controller(host);
+
+        var result = await controller.Settings();
+
+        Assert.Equal(("60", "180", "30", "360"), Times(Pages.Model<StoreSettingsViewModel>(result).Input));
+        var page = await RenderAsync(controller, result);
+        foreach (var (field, value, unit, limits) in new[]
+                 {
+                     ("PushedPollSeconds", "60", "seconds", "15 to 3600."),
+                     ("LatePollSeconds", "180", "seconds", "30 to 3600."),
+                     ("CatalogueMaxAgeMinutes", "30", "minutes", "5 to 1440."),
+                     ("AddressMaxAgeMinutes", "360", "minutes", "0 to 10080.")
+                 })
+        {
+            var group = page.Part($"#SettingsForm .form-group:has(#{field})");
+            Assert.Equal(value, group.Attribute($"input#{field}[name={field}]", "value"));
+            Assert.Equal(field, group.Attribute("label", "for"));
+            Assert.Equal(unit, group.TextOf(".input-group-text"));
+            Assert.StartsWith(limits, group.TextOf(".form-text"));
+        }
+    }
+
+    [Fact]
+    public async Task Saving_stores_the_four_times_and_they_hold_for_the_store_s_accounts()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store, "okx");
+        var controller = Controller(host);
+
+        Pages.Redirect(await controller.Settings(Valid(i =>
+        {
+            i.PushedPollSeconds = " 90 ";
+            i.LatePollSeconds = "600";
+            i.CatalogueMaxAgeMinutes = "45";
+            i.AddressMaxAgeMinutes = "0";
+        })), "Settings");
+
+        Assert.Equal((90, 600, 45, 0), Times(await host.Fork().Settings.GetAsync(Store)));
+        Assert.Equal((90, 600, 45, 0), Times(await host.Settings.GetForAccountAsync(Store, "okx", account.Id)));
+        Assert.Equal((60, 180, 30, 360), Times(await host.Settings.GetAsync(Other)));
+        var result = await Controller(host).Settings();
+        Assert.Equal(("90", "600", "45", "0"), Times(Pages.Model<StoreSettingsViewModel>(result).Input));
+        var page = await RenderAsync(Controller(host), result);
+        Assert.Equal("90", page.Attribute("#PushedPollSeconds", "value"));
+        Assert.Equal("0", page.Attribute("#AddressMaxAgeMinutes", "value"));
+    }
+
+    [Theory]
+    [InlineData("15", "30", "5", "0")]
+    [InlineData("3600", "3600", "1440", "10080")]
+    public async Task The_four_times_are_saved_at_the_ends_of_what_they_take(string pushed, string late, string catalogue, string address)
+    {
+        await using var host = await TestHost.CreateAsync(database);
+
+        Pages.Redirect(await Controller(host).Settings(Valid(i =>
+        {
+            i.PushedPollSeconds = pushed;
+            i.LatePollSeconds = late;
+            i.CatalogueMaxAgeMinutes = catalogue;
+            i.AddressMaxAgeMinutes = address;
+        })), "Settings");
+
+        Assert.Equal((int.Parse(pushed), int.Parse(late), int.Parse(catalogue), int.Parse(address)), Times(await host.Fork().Settings.GetAsync(Store)));
+    }
+
+    [Theory]
+    [InlineData("PushedPollSeconds", "14", "The time between two reads while the exchange reports deposits by itself must be between 15 and 3600 seconds.")]
+    [InlineData("PushedPollSeconds", "3601", "The time between two reads while the exchange reports deposits by itself must be between 15 and 3600 seconds.")]
+    [InlineData("PushedPollSeconds", "", "Enter a whole number for the time between two reads while the exchange reports deposits by itself.")]
+    [InlineData("LatePollSeconds", "29", "The time between two reads for late payments must be between 30 and 3600 seconds.")]
+    [InlineData("LatePollSeconds", "3601", "The time between two reads for late payments must be between 30 and 3600 seconds.")]
+    [InlineData("LatePollSeconds", "2.5", "Enter a whole number for the time between two reads for late payments.")]
+    [InlineData("CatalogueMaxAgeMinutes", "4", "The time after which assets and networks are read again must be between 5 and 1440 minutes.")]
+    [InlineData("CatalogueMaxAgeMinutes", "1441", "The time after which assets and networks are read again must be between 5 and 1440 minutes.")]
+    [InlineData("CatalogueMaxAgeMinutes", "half an hour", "Enter a whole number for the time after which assets and networks are read again.")]
+    [InlineData("AddressMaxAgeMinutes", "-1", "The time after which a deposit address is asked for again must be between 0 and 10080 minutes.")]
+    [InlineData("AddressMaxAgeMinutes", "10081", "The time after which a deposit address is asked for again must be between 0 and 10080 minutes.")]
+    [InlineData("AddressMaxAgeMinutes", "1e2", "Enter a whole number for the time after which a deposit address is asked for again.")]
+    public async Task One_of_the_four_times_that_cannot_be_used_saves_nothing_and_is_named(string field, string typed, string error)
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var controller = Controller(host);
+
+        var result = await controller.Settings(Valid(i => typeof(StoreSettingsInput).GetProperty(field)!.SetValue(i, typed)));
+
+        var model = Pages.Model<StoreSettingsViewModel>(result);
+        Assert.Equal(error, Assert.Single(controller.ModelState[string.Empty]!.Errors).ErrorMessage);
+        // What was typed is shown again, in its field and on top of the page.
+        Assert.Equal(typed, typeof(StoreSettingsInput).GetProperty(field)!.GetValue(model.Input));
+        var page = await RenderAsync(controller, result);
+        Assert.Equal(typed, page.Attribute($"#{field}", "value"));
+        Assert.Contains(error, page.Text);
+        // Nothing of the form was stored, the good values neither.
+        var stored = await host.Fork().Settings.GetAsync(Store);
+        Assert.Equal((60, 180, 30, 360), Times(stored));
+        Assert.Equal((MatchMode.ReservedAddress, 15), (stored.Mode, stored.PollSeconds));
+    }
+
+    [Fact]
+    public async Task A_form_that_does_not_send_the_four_times_keeps_what_is_stored_for_them()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        Pages.Redirect(await Controller(host).Settings(Valid(i =>
+        {
+            i.PushedPollSeconds = "90";
+            i.LatePollSeconds = "600";
+            i.CatalogueMaxAgeMinutes = "45";
+            i.AddressMaxAgeMinutes = "720";
+        })), "Settings");
+
+        // A page that was open before the fields came, or a form made by hand: it sends none of them, or one.
+        Pages.Redirect(await Controller(host).Settings(Valid(i => i.PollSeconds = "25")), "Settings");
+        var stored = await host.Fork().Settings.GetAsync(Store);
+        Assert.Equal((90, 600, 45, 720), Times(stored));
+        Assert.Equal(25, stored.PollSeconds);
+        Pages.Redirect(await Controller(host).Settings(Valid(i => i.LatePollSeconds = "300")), "Settings");
+        Assert.Equal((90, 300, 45, 720), Times(await host.Fork().Settings.GetAsync(Store)));
+    }
+
+    // ---- What an exchange or an account has in place of the store's values --------------------------
+
+    private static async Task OwnAsync(TestHost host, SettingLayer layer, string id, string key, string value, bool judged = true) =>
+        Assert.Empty(await host.Settings.ChangeOverridesAsync(Store, own => own.Set(layer, id, key, value), judged ? null : _ => []));
+
+    [Fact]
+    public async Task The_page_says_how_many_exchanges_and_accounts_have_values_of_their_own_and_leads_to_them()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var till = await host.AddAccountAsync(Store, "binance", "own-1", label: "Shop till");
+        var spare = await host.AddAccountAsync(Store, "okx", "own-2", label: "Spare");
+        var treasury = await host.AddAccountAsync(Store, "kraken", "own-3", role: Data.AccountRole.Main, label: "Treasury");
+        var controller = Controller(host);
+
+        var result = await controller.Settings();
+        Assert.Equal((0, 0), (Pages.Model<StoreSettingsViewModel>(result).ExchangesWithOwnValues, Pages.Model<StoreSettingsViewModel>(result).AccountsWithOwnValues));
+        var page = await RenderAsync(controller, result);
+        Assert.Equal("No exchange and no account has a value of its own now.", page.TextOf("#OwnSettingsCount"));
+        Assert.Contains("An exchange, and a single account, can have a value of its own for most of it", page.TextOf("#OwnSettingsSection"));
+        Assert.Equal($"/plugins/{Store}/exchangepay/settings/own", ListAddresses.Of(page.Attribute("#OwnSettingsLink", "href")).Path);
+        Assert.Empty(ListAddresses.Of(page.Attribute("#OwnSettingsLink", "href")).Query);
+
+        // A value that does nothing for a main account is only kept, so it counts for nothing.
+        await OwnAsync(host, SettingLayer.Account, treasury.Id, SettingCatalog.ReleaseGraceMinutes, "30");
+        Assert.Equal("No exchange and no account has a value of its own now.",
+            (await RenderAsync(controller, await controller.Settings())).TextOf("#OwnSettingsCount"));
+
+        await OwnAsync(host, SettingLayer.Exchange, "binance", SettingCatalog.PollSeconds, "20");
+        await OwnAsync(host, SettingLayer.Exchange, "binance", SettingCatalog.Convert, "true");
+        // An exchange where the store has no account counts as well: its value waits for the accounts to come.
+        await OwnAsync(host, SettingLayer.Exchange, "bitget", SettingCatalog.LatePollSeconds, "90");
+        await OwnAsync(host, SettingLayer.Account, till.Id, SettingCatalog.ReleaseGraceMinutes, "45");
+        await OwnAsync(host, SettingLayer.Account, treasury.Id, SettingCatalog.CatalogueMaxAgeMinutes, "60");
+        // Neither do a value that cannot be used and one of a setting this version does not know.
+        await OwnAsync(host, SettingLayer.Exchange, "gate", SettingCatalog.PollSeconds, "often", judged: false);
+        await OwnAsync(host, SettingLayer.Account, spare.Id, "SettingOfALaterVersion", "7", judged: false);
+
+        result = await controller.Settings();
+        Assert.Equal((2, 2), (Pages.Model<StoreSettingsViewModel>(result).ExchangesWithOwnValues, Pages.Model<StoreSettingsViewModel>(result).AccountsWithOwnValues));
+        Assert.Equal("Values of their own now: 2 exchange(s), 2 account(s).", (await RenderAsync(controller, result)).TextOf("#OwnSettingsCount"));
+        // Another store's page counts its own.
+        Assert.Equal(0, Pages.Model<StoreSettingsViewModel>(await Controller(host, Other).Settings()).ExchangesWithOwnValues);
+    }
+
+    [Fact]
+    public async Task Saving_the_store_s_settings_leaves_the_values_of_exchanges_and_accounts_as_they_are()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var till = await host.AddAccountAsync(Store, "binance", "own-4");
+        await OwnAsync(host, SettingLayer.Exchange, "binance", SettingCatalog.PollSeconds, "20");
+        await OwnAsync(host, SettingLayer.Account, till.Id, SettingCatalog.ReleaseGraceMinutes, "45");
+        await OwnAsync(host, SettingLayer.Account, till.Id, "SettingOfALaterVersion", "7", judged: false);
+
+        Pages.Redirect(await Controller(host).Settings(Valid()), "Settings");
+
+        var stored = await host.Fork().Settings.GetAsync(Store);
+        Assert.Equal("20", stored.Overrides.Of(SettingLayer.Exchange, "binance")[SettingCatalog.PollSeconds]);
+        Assert.Equal(new[] { SettingCatalog.ReleaseGraceMinutes, "SettingOfALaterVersion" }.Order(StringComparer.Ordinal),
+            stored.Overrides.Of(SettingLayer.Account, till.Id).Keys.Order(StringComparer.Ordinal));
+        // The store's new values hold where neither has its own, and theirs where they have.
+        var effective = await host.Settings.GetForAccountAsync(Store, "binance", till.Id);
+        Assert.Equal((20, 45, 5, LockScope.Network), (effective.PollSeconds, effective.ReleaseGraceMinutes, effective.PaidCooldownMinutes, effective.LockScope));
+        Assert.Equal((10, 30), ((await host.Settings.GetAsync(Store)).PollSeconds, (await host.Settings.GetAsync(Store)).ReleaseGraceMinutes));
     }
 }

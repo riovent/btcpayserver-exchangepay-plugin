@@ -1,4 +1,3 @@
-using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 
 #nullable disable
@@ -10,8 +9,6 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
     /// store and time, and the counted deposits that no longer count as they are counted. Each holds only
     /// those deposits, so the sweep reads what is wrong and not every deposit. It only adds indexes.
     /// </summary>
-    [DbContext(typeof(ExchangePayDbContext))]
-    [Migration("20261214120000_SettlementLedgerSweep")]
     public partial class SettlementLedgerSweep : Migration
     {
         /// <inheritdoc />
@@ -30,6 +27,20 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
                 table: "Deposits",
                 column: "Id",
                 filter: "\"SettlementCounted\" IS NOT NULL AND (\"InvoiceId\" IS NULL OR \"PaymentId\" IS NULL OR \"State\" <> 'Settled' OR \"PaymentStatus\" IS NULL OR \"PaymentStatus\" <> 'Settled' OR \"SettlementCounted\" <> \"Amount\")");
+        }
+
+        /// <inheritdoc />
+        protected override void Down(MigrationBuilder migrationBuilder)
+        {
+            migrationBuilder.DropIndex(
+                name: "IX_Deposits_Miscounted",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "Deposits");
+
+            migrationBuilder.DropIndex(
+                name: "IX_Deposits_Uncounted",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "Deposits");
         }
     }
 }

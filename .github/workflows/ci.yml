@@ -68,6 +68,10 @@ jobs:
       - name: Build the plugin and its tests
         run: dotnet build ExchangePay.slnx -nologo -v q
 
+      - name: Check that every change of the database model has its migration
+        # The Entity Framework Core tools compare the model with the snapshot the migrations left.
+        run: scripts/migrations.sh check --no-build
+
       - name: Test the core
         working-directory: tests/ExchangePay.Core.Tests
         run: dotnet test --no-build

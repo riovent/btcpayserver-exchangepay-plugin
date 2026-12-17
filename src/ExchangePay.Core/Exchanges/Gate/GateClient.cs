@@ -138,39 +138,48 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
         catch (ExchangeApiException ex) when (!IsTransient(ex))
         {
         }
-        return await WithWithdrawPrecisionAsync(ParseAssetNetworks(currencies, withdrawStatus, Chains), cancellationToken).ConfigureAwait(false);
+        return await WithChainDetailsAsync(ParseAssetNetworks(currencies, withdrawStatus, Chains), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Adds how many decimals a withdrawal may carry. Neither catalogue call says it: Gate tells it in a
-    /// public list that covers one asset per call, so it is asked for the assets the caller works with and
-    /// for no other. Without the figure an amount is planned with more decimals than the network takes, and
+    /// Adds what only Gate's list of one asset's networks tells: how many decimals a withdrawal may carry,
+    /// what Gate calls the network, and whether a deposit needs a tag. Neither catalogue call says any of it.
+    /// That list covers one asset per call, so it is asked for the assets the caller works with and for no
+    /// other. Without the decimals an amount is planned with more of them than the network takes, and
     /// <see cref="WithdrawAsync"/> then refuses it. A read that fails in a way that may pass fails the
     /// catalogue, as it does for the fees: a catalogue that has lost the figure would be worse than the one
-    /// before it. A read Gate turns down leaves the asset without the figure.
+    /// before it. A read Gate turns down leaves the asset without these details.
     /// </summary>
-    private async Task<IReadOnlyList<AssetNetwork>> WithWithdrawPrecisionAsync(IReadOnlyList<AssetNetwork> networks, CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<AssetNetwork>> WithChainDetailsAsync(IReadOnlyList<AssetNetwork> networks, CancellationToken cancellationToken)
     {
         if (Options.Assets is not { Count: > 0 } named)
             return networks;
         var listed = networks.Select(n => n.Asset).ToHashSet(StringComparer.Ordinal);
-        var decimals = new Dictionary<string, IReadOnlyDictionary<string, int>>(StringComparer.Ordinal);
+        var details = new Dictionary<string, IReadOnlyDictionary<string, GateChainDetails>>(StringComparer.Ordinal);
         foreach (var asset in named.Select(a => a.Trim().ToUpperInvariant()).Distinct(StringComparer.Ordinal).Where(listed.Contains))
         {
             try
             {
-                decimals[asset] = ParseWithdrawDecimals(await CurrencyChainsAsync(asset, cancellationToken).ConfigureAwait(false));
+                details[asset] = ParseChainDetails(await CurrencyChainsAsync(asset, cancellationToken).ConfigureAwait(false));
             }
             catch (ExchangeApiException ex) when (!IsTransient(ex))
             {
             }
         }
         return networks
-            .Select(n => decimals.TryGetValue(n.Asset, out var byChain) && byChain.TryGetValue(n.Chain, out var places)
-                ? n with { WithdrawPrecision = places }
+            .Select(n => details.TryGetValue(n.Asset, out var byChain) && byChain.TryGetValue(n.Chain, out var d)
+                ? n with
+                {
+                    WithdrawPrecision = d.Decimals ?? n.WithdrawPrecision,
+                    ChainName = d.Name ?? n.ChainName,
+                    MemoRequired = d.Memo ?? n.MemoRequired
+                }
                 : n)
             .ToArray();
     }
+
+    /// <summary>What Gate's list of one asset's networks says about one of them. A part it does not say is null.</summary>
+    internal sealed record GateChainDetails(int? Decimals, string? Name, bool? Memo);
 
     /// <summary>The public list of an asset's networks, the one place that tells the decimals of a withdrawal.</summary>
     private async Task<JsonElement> CurrencyChainsAsync(string currency, CancellationToken cancellationToken)
@@ -192,6 +201,26 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
             if (c.Str("chain") is { Length: > 0 } chain
                 && int.TryParse(c.Str("decimal"), NumberStyles.None, CultureInfo.InvariantCulture, out var decimals) && decimals <= 18)
                 result.TryAdd(chain, decimals);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Everything this client reads from the list of an asset's networks, by network code: the decimals of a
+    /// withdrawal, Gate's English name of the network and whether deposits carry a tag.
+    /// </summary>
+    internal static IReadOnlyDictionary<string, GateChainDetails> ParseChainDetails(JsonElement chains)
+    {
+        var decimals = ParseWithdrawDecimals(chains);
+        var result = new Dictionary<string, GateChainDetails>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in chains.Items())
+        {
+            if (c.Str("chain") is not { Length: > 0 } chain)
+                continue;
+            result.TryAdd(chain, new GateChainDetails(
+                decimals.TryGetValue(chain, out var places) ? places : null,
+                DisplayText(c.Str("name_en")),
+                c.Bool("is_tag")));
         }
         return result;
     }
@@ -218,10 +247,12 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
                 if (Fiat.Contains(asset))
                     continue;
                 fees.TryGetValue(code, out var fee);
+                // On the currency "name" is the asset's name; on one of its chains it is the network's code.
+                var assetName = DisplayText(coin.Str("name"));
                 // A code that can also be withdrawn on first, so it wins when two codes mean one network (GRAM and TON).
                 foreach (var c in coin.Arr("chains").OrderByDescending(c => c.Bool("withdraw_disabled") == false))
                 {
-                    if (Network(asset, null, c.Str("name"), c.Bool("deposit_disabled"), c.Bool("withdraw_disabled"), c.Str("addr"), fee, chains) is { } network)
+                    if (Network(asset, null, assetName, c.Str("name"), c.Bool("deposit_disabled"), c.Bool("withdraw_disabled"), c.Str("addr"), fee, chains) is { } network)
                         listed.Add(network);
                 }
             }
@@ -233,7 +264,7 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
                     continue;
                 fees.TryGetValue(asset, out var fee);
                 var exchangeAsset = asset.Equals(code, StringComparison.OrdinalIgnoreCase) ? null : code;
-                if (Network(asset, exchangeAsset, chain, coin.Bool("deposit_disabled"), coin.Bool("withdraw_disabled"), null, fee, chains) is { } network)
+                if (Network(asset, exchangeAsset, DisplayText(coin.Str("name")), chain, coin.Bool("deposit_disabled"), coin.Bool("withdraw_disabled"), null, fee, chains) is { } network)
                     legacy.Add(network);
             }
         }
@@ -241,7 +272,7 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
         return KeepFirstPerNetwork(listed.Concat(legacy));
     }
 
-    private static AssetNetwork? Network(string asset, string? exchangeAsset, string? chain, bool? depositDisabled, bool? withdrawDisabled,
+    private static AssetNetwork? Network(string asset, string? exchangeAsset, string? assetName, string? chain, bool? depositDisabled, bool? withdrawDisabled,
         string? contract, JsonElement fee, ChainMap chains)
     {
         if (string.IsNullOrEmpty(chain))
@@ -256,11 +287,13 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
             ExchangeAsset = exchangeAsset,
             Chain = chain,
             NetworkId = networkId,
+            AssetName = assetName,
             DepositEnabled = depositDisabled == false,
             WithdrawEnabled = withdrawDisabled == false,
             WithdrawFee = WithdrawFee(fee, chain),
             // One minimum per asset; Gate lists none per network here.
             WithdrawMin = fee.Dec("withdraw_amount_mini"),
+            WithdrawMax = Positive(fee.Dec("withdraw_eachtime_limit")),
             ContractAddress = NullIfEmpty(contract)
         };
     }
@@ -625,7 +658,7 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
         }
         catch (ExchangeApiException ex)
         {
-            throw new ExchangeApiException(Exchange, ex.HttpStatus, ex.Code, $"Nothing was sent, a read before the withdrawal failed: {ex.ExchangeMessage}");
+            throw ex.WithMessage($"Nothing was sent, a read before the withdrawal failed: {ex.ExchangeMessage}", outcomeUnknown: false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
@@ -711,7 +744,11 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
             // The list names it "fee". The answer to a new withdrawal has the same record with "fee_amount".
             Fee = item.Dec("fee") ?? item.Dec("fee_amount"),
             Amount = item.Dec("amount"),
-            RawStatus = NullIfEmpty(status)
+            RawStatus = NullIfEmpty(status),
+            Asset = NullIfEmpty(item.Str("currency"))?.ToUpperInvariant(),
+            Address = NullIfEmpty(item.Str("address")),
+            Memo = NullIfEmpty(item.Str("memo")),
+            ClientId = NullIfEmpty(item.Str("withdraw_order_id"))
         };
     }
 
@@ -822,8 +859,6 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
             MaxValue = Smaller(Positive(pair.Dec("max_quote_amount")), Positive(pair.Dec("market_order_max_money")))
         };
     }
-
-    private static decimal? Smaller(decimal? a, decimal? b) => a is null ? b : b is null ? a : Math.Min(a.Value, b.Value);
 
     /// <summary>
     /// Sells at market, once. The order carries a deadline of <see cref="OrderDeadline"/>, after which Gate
@@ -1161,7 +1196,7 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
             request.Content = JsonBody(body);
         request.Headers.Add("Accept", "application/json");
         if (!request.Headers.TryAddWithoutValidation("KEY", Credentials.ApiKey))
-            throw KeyCannotBeSent();
+            throw CannotBeSent("API key");
         request.Headers.Add("Timestamp", timestamp.Inv());
         request.Headers.Add("SIGN", RequestSigner.Gate(Credentials.ApiSecret, method.Method, fullPath, query, body ?? "", timestamp));
         if (expires is { } deadline)
@@ -1169,25 +1204,11 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
         return await SendAsync(request, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// A key that cannot travel in a header is turned down before anything is built from it, in words that
-    /// do not repeat it. Nothing was sent, so this is a refusal.
-    /// </summary>
-    private void RequireKeyThatCanBeSent()
-    {
-        if (!IsHeaderValue(Credentials.ApiKey))
-            throw KeyCannotBeSent();
-    }
-
-    private ExchangeApiException KeyCannotBeSent() =>
-        new(Exchange, null, null, "The API key holds characters that cannot be sent to Gate. Nothing was sent.");
-
-    /// <summary>Printable ASCII without spaces: what a key is made of, and all a header value may safely carry.</summary>
-    private static bool IsHeaderValue(string value) => value.Length > 0 && value.All(c => c is > ' ' and < (char)127);
-
     // Errors come with an HTTP error status and {"label": "...", "message": "..."}.
+    // Gate names the kind of error in "label" and says it in "message"; some answers carry "detail"
+    // instead of it or beside it. Both are passed on.
     protected override (string? Code, string Message) ReadError(JsonElement root) =>
-        (root.Str("label"), root.Str("message") ?? root.Str("detail") ?? "Request failed");
+        (root.Str("label"), ExchangeWords.WithDetail(root.Str("message"), root.Str("detail")) ?? ExchangeWords.NoMessage);
 
     /// <summary>
     /// Gate's labels for a fault on its own side: INTERNAL and SERVER_ERROR ("Internal server error") and
@@ -1196,11 +1217,6 @@ public sealed class GateClient(HttpClient http, ExchangeConnectionOptions option
     /// </summary>
     protected override bool IsOutcomeUnknown(HttpStatusCode status, string? code) =>
         base.IsOutcomeUnknown(status, code) || code?.ToUpperInvariant() is "INTERNAL" or "SERVER_ERROR" or "TOO_BUSY";
-
-    /// <summary>Rate limits and server faults pass; the same call may well work a moment later.</summary>
-    private static bool IsTransient(ExchangeApiException ex) => ex.IsRateLimited || (int?)ex.HttpStatus >= 500;
-
-    private static decimal? Positive(decimal? value) => value is > 0 ? value : null;
 
     /// <summary>The exchange answered that this key or platform may not make the call at all.</summary>
     private static bool IsRefusal(ExchangeApiException ex) =>

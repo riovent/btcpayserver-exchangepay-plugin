@@ -1,0 +1,197 @@
+@using BTCPayServer.Plugins.ExchangePay.Controllers
+@using ExchangePay.Core.Catalog
+@model NamesViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Names"]).SetCategory(WellKnownCategories.Store));
+
+    string SourceText(NameSource source) => source switch
+    {
+        NameSource.Owner => StringLocalizer["Your name"].Value,
+        NameSource.Exchange => StringLocalizer["From an exchange account"].Value,
+        NameSource.BuiltIn => StringLocalizer["From the plugin's list"].Value,
+        _ => StringLocalizer["No name, so its code"].Value
+    };
+    string SourceClass(NameSource source) => source switch
+    {
+        NameSource.Owner => "bg-primary",
+        NameSource.Exchange => "bg-success",
+        NameSource.BuiltIn => "bg-secondary",
+        _ => "bg-warning"
+    };
+    string ListClass(string kind) => Model.Kind == kind ? "btn btn-sm btn-primary" : "btn btn-sm btn-outline-secondary";
+}
+
+@*
+    The form that saves says which list it was sent from, so that the same list comes back after it. The
+    values of the list come first in the tag: set after the store, they would take its place.
+*@
+<form method="post" asp-action="Names" asp-all-route-data="@Model.Route()" asp-route-storeId="@Model.StoreId" autocomplete="off" id="NamesForm">
+    <div class="sticky-header align-items-start">
+        <div class="d-flex flex-column gap-1 flex-grow-1">
+            <h2 class="mb-0">@ViewData["Title"]</h2>
+            <p class="text-secondary mb-0" text-translate="true">What this store calls assets and networks, in its checkout and on its pages.</p>
+        </div>
+        <button id="page-primary" type="submit" class="btn btn-primary" text-translate="true">Save</button>
+    </div>
+    <partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Names")" />
+    <partial name="_StatusMessage" />
+
+    @if (!ViewContext.ModelState.IsValid)
+    {
+        <div asp-validation-summary="All" class="@(ViewContext.ModelState.ErrorCount.Equals(1) ? "no-marker" : "")"></div>
+    }
+
+    @if (Model.Accounts == 0)
+    {
+        <div class="alert alert-info" role="alert" id="NoAccounts">
+            <span text-translate="true">No exchange account is connected yet, so every name comes from the plugin's own list.</span>
+            <a asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@Model.StoreId" class="alert-link" text-translate="true">Connect an account</a>
+        </div>
+    }
+
+    <p class="text-secondary" id="NamesMeaning" text-translate="true">A name comes from your exchange accounts where they give one, and from the list that comes with the plugin where they do not. A name you type here is shown instead of both. Empty the field to go back to the name it had.</p>
+
+    <div class="row g-3 mb-4">
+        <div class="col-12 col-lg-6">
+            <label for="PreferBuiltIn" class="form-label" text-translate="true">Where you typed no name, show</label>
+            <select id="PreferBuiltIn" name="PreferBuiltIn" class="form-select">
+                <option value="false" selected="@(!Model.PreferBuiltIn)" text-translate="true">The name an exchange account gives, then the plugin's</option>
+                <option value="true" selected="@Model.PreferBuiltIn" text-translate="true">The plugin's own name, then an exchange account's</option>
+            </select>
+            <div class="form-text" text-translate="true">Of several accounts that name the same thing, the first in the store's order of accounts gives the name.</div>
+        </div>
+    </div>
+
+    <div class="d-flex flex-wrap gap-2 mb-4" id="NameLists">
+        <a asp-action="Names" asp-all-route-data="@Model.RouteOf(NameKinds.Assets)" asp-route-storeId="@Model.StoreId" id="ListAssets" class="@ListClass(NameKinds.Assets)" text-translate="true">Assets</a>
+        <a asp-action="Names" asp-all-route-data="@Model.RouteOf(NameKinds.Networks)" asp-route-storeId="@Model.StoreId" id="ListNetworks" class="@ListClass(NameKinds.Networks)" text-translate="true">Networks</a>
+    </div>
+
+    @*
+        The fields that narrow the list stand inside the form that saves, where the list is, and belong
+        to the form at the end of the page that only reads: what that one sends is the address of the
+        narrowed list, from its first page.
+    *@
+    <div class="row g-3 align-items-end mb-4" id="NameFilterFields">
+        <div class="col-12 col-sm-6 col-lg-4">
+            <label for="FilterSearch" class="form-label" text-translate="true">Search</label>
+            <input type="search" form="NameFilter" id="FilterSearch" name="searchText" value="@Model.SearchText" maxlength="@UIExchangePayNamesController.MaxSearchLength" class="form-control" placeholder="@(Model.ShowsNetworks ? StringLocalizer["A part of the id or of a name"] : StringLocalizer["A part of the code or of a name"])" />
+        </div>
+        <div class="col-12 col-sm-6 col-lg-3">
+            <label for="FilterSource" class="form-label" text-translate="true">Show</label>
+            <select form="NameFilter" id="FilterSource" name="source" class="form-select">
+                <option value="" text-translate="true">Every name</option>
+                <option value="@NameSources.Owner" selected="@(Model.Source == NameSources.Owner)" text-translate="true">Names you typed</option>
+                <option value="@NameSources.Exchange" selected="@(Model.Source == NameSources.Exchange)" text-translate="true">Names from an exchange account</option>
+                <option value="@NameSources.BuiltIn" selected="@(Model.Source == NameSources.BuiltIn)" text-translate="true">Names from the plugin's list</option>
+                <option value="@NameSources.Code" selected="@(Model.Source == NameSources.Code)" text-translate="true">Without a name</option>
+            </select>
+        </div>
+        <div class="col-12 col-lg-auto d-flex flex-wrap align-items-center gap-3">
+            <button type="submit" form="NameFilter" id="FilterSubmit" class="btn btn-secondary" text-translate="true">Filter</button>
+            @if (Model.Filtered)
+            {
+                <a asp-action="Names" asp-all-route-data="@Model.Route(filters: false, page: false)" asp-route-storeId="@Model.StoreId" id="ClearFilters" text-translate="true">Clear filters</a>
+            }
+        </div>
+    </div>
+
+    @if (Model.Rows.Count == 0)
+    {
+        <p class="text-secondary" id="NoNameMatches">
+            <span text-translate="true">Nothing matches the filters.</span>
+            @if (Model.Filtered)
+            {
+                <a asp-action="Names" asp-all-route-data="@Model.Route(filters: false, page: false)" asp-route-storeId="@Model.StoreId" id="ClearFiltersEmpty" text-translate="true">Clear filters</a>
+            }
+        </p>
+    }
+    else
+    {
+        @if (Model.Rows.Count < Model.All)
+        {
+            <p class="text-secondary" id="ShownOfAll">@StringLocalizer["Shown here: {0} of {1}. \"Save\" saves the fields shown here; everything else stays as it is. Save before you move to another page, to the other list or change the filters.", Model.Rows.Count, Model.All]</p>
+        }
+        <div class="table-responsive">
+            <table class="table table-hover mb-0">
+                <thead>
+                <tr>
+                    <th>@(Model.ShowsNetworks ? StringLocalizer["Network"] : StringLocalizer["Asset"])</th>
+                    <th text-translate="true">Shown as</th>
+                    <th text-translate="true">Your name</th>
+                    @if (Model.ShowsNetworks)
+                    {
+                        <th text-translate="true">Block explorer address</th>
+                        <th text-translate="true">Memo or tag</th>
+                    }
+                </tr>
+                </thead>
+                <tbody id="NameRows">
+                @for (var i = 0; i < Model.Rows.Count; i++)
+                {
+                    var row = Model.Rows[i];
+                    <tr data-key="@row.Key">
+                        <td>
+                            <input type="hidden" name="Rows[@i].Key" value="@row.Key" />
+                            <strong class="font-monospace text-break">@row.Key</strong>
+                            @if (Model.ShowsNetworks && !row.Listed)
+                            {
+                                <span class="text-secondary d-block small" text-translate="true">None of your accounts lists it now.</span>
+                            }
+                        </td>
+                        <td class="text-break">
+                            <span data-shown-name>@row.Name</span>
+                            <span class="badge @SourceClass(row.Source)" data-source="@NameSources.Of(row.Source)">@SourceText(row.Source)</span>
+                            <div class="small text-secondary">
+                                @if (row.ExchangeName is { } exchangeName)
+                                {
+                                    <div data-exchange-name>@StringLocalizer["Exchange account: {0}", exchangeName]</div>
+                                }
+                                @if (row.BuiltInName is { } builtInName)
+                                {
+                                    <div data-built-in-name>@StringLocalizer["Plugin's list: {0}", builtInName]</div>
+                                }
+                            </div>
+                        </td>
+                        <td>
+                            <input type="text" name="Rows[@i].Name" id="Name_@row.Key" value="@row.OwnerName" maxlength="@NameBook.MaxNameLength" class="form-control" placeholder="@row.Fallback" aria-label="@StringLocalizer["Your name for {0}", row.Key]" />
+                        </td>
+                        @if (Model.ShowsNetworks)
+                        {
+                            <td>
+                                <input type="url" name="Rows[@i].TxUrl" id="TxUrl_@row.Key" value="@row.OwnerTxUrl" maxlength="@NameBook.MaxTxUrlLength" class="form-control" placeholder="@(row.BuiltInTxUrl ?? "https://example.com/tx/{0}")" aria-label="@StringLocalizer["Block explorer address for {0}", row.Key]" />
+                            </td>
+                            <td>
+                                <select name="Rows[@i].Memo" id="Memo_@row.Key" class="form-select" aria-label="@StringLocalizer["Memo or tag for {0}", row.Key]">
+                                    <option value="@MemoChoices.Unset" selected="@(row.OwnerMemo == MemoChoices.Unset)">@(row.BuiltInMemo ? StringLocalizer["As the plugin's list says: needed"] : StringLocalizer["As the plugin's list says: not needed"])</option>
+                                    <option value="@MemoChoices.Needed" selected="@(row.OwnerMemo == MemoChoices.Needed)" text-translate="true">Needed</option>
+                                    <option value="@MemoChoices.NotNeeded" selected="@(row.OwnerMemo == MemoChoices.NotNeeded)" text-translate="true">Not needed</option>
+                                </select>
+                            </td>
+                        }
+                    </tr>
+                }
+                </tbody>
+            </table>
+        </div>
+        <div id="NamePages"><vc:pager view-model="Model" /></div>
+        @if (Model.ShowsNetworks)
+        {
+            <p class="text-secondary mt-3 mb-2" text-translate="true">A block explorer address is where a transaction of the network can be looked at: it starts with https:// and holds {0} where the transaction id goes. The store's pages link a deposit's or a withdrawal's transaction to it. Empty the field to use the address of the plugin's list.</p>
+            <p class="text-secondary mb-2" text-translate="true">An exchange account that says whether its deposits on a network need a memo or tag is always believed. "Memo or tag" only decides for a network where no account says.</p>
+        }
+        <p class="text-secondary @(Model.ShowsNetworks ? "mb-0" : "mt-3 mb-0")" text-translate="true">The names of the exchange accounts are the ones they reported when they were last read. The server reads them again by itself, every half hour unless the settings say another time; "Refresh" on the accounts page does it at once. An invoice that is open keeps the names its payer was shown.</p>
+    }
+</form>
+
+@* A form that only reads. Its fields stand above the list, inside the form that saves. *@
+<form method="get" asp-action="Names" asp-route-storeId="@Model.StoreId" id="NameFilter">
+    @if (Model.Kind != NameKinds.Assets)
+    {
+        <input type="hidden" name="show" value="@Model.Kind" />
+    }
+    @if (Model.Count != NamesViewModel.CountDefault)
+    {
+        <input type="hidden" name="count" value="@Model.Count" />
+    }
+</form>

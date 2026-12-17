@@ -22,7 +22,7 @@ public sealed class AccountListTests(TestDatabase database) : IClassFixture<Test
     private static string Size(int size) => $"#AccountPages ul.pagination.ms-auto a.page-link:contains('{size}')";
 
     private static UIExchangePayAccountsController Controller(TestHost host, string store = Store) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, new PlainLocalizer()), store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), store);
 
     /// <summary>Opens the list at an address as a browser would, and renders the page it gets.</summary>
     private static async Task<(AccountsViewModel Model, RenderedView Page)> BrowseAsync(TestHost host, string query = "")
@@ -114,6 +114,33 @@ public sealed class AccountListTests(TestDatabase database) : IClassFixture<Test
     // ---- Pages -------------------------------------------------------------------------------------
 
     [Fact]
+    public async Task The_one_dialog_of_the_list_is_sent_to_the_address_of_the_account_it_was_opened_for()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var first = await host.AddAccountAsync(Store, label: "Till 1");
+        var second = await host.AddAccountAsync(Store, label: "Till 2");
+
+        var (_, page) = await BrowseAsync(host);
+
+        // One dialog for the list, and a link to it for each account, each with the account's own address.
+        var links = page.Parts("a[data-bs-target='#ConfirmModal']");
+        Assert.Equal(new[] { first.Id, second.Id }.Select(id => $"{Path}/{id}/delete").Order(), links.Select(link => link.Attribute("href")).Order());
+        Assert.Equal(1, page.Count("#ConfirmModal"));
+        // BTCPay Server's dialog takes the address of the link it was opened from only while its form has
+        // none. The form starts without one, and the page's script takes the address away again when the
+        // dialog closes, so that the next account's "Delete" is not sent to the address of the one before.
+        Assert.Null(page.Attribute("#ConfirmModal #ConfirmForm", "action"));
+        Assert.Equal(1, page.Count("script#ConfirmForEachAccount"));
+        var script = page.Html[page.Html.IndexOf("id=\"ConfirmForEachAccount\"", StringComparison.Ordinal)..];
+        script = script[..script.IndexOf("</script>", StringComparison.Ordinal)];
+        Assert.Contains("getElementById('ConfirmModal').addEventListener('hidden.bs.modal'", script);
+        Assert.Contains("getElementById('ConfirmForm')", script);
+        Assert.Contains("removeAttribute('action')", script);
+        // The dialog is on the page before the script that looks for it.
+        Assert.True(page.Html.IndexOf("id=\"ConfirmModal\"", StringComparison.Ordinal) < page.Html.IndexOf("id=\"ConfirmForEachAccount\"", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task A_store_without_accounts_has_nothing_to_narrow()
     {
         await using var host = await TestHost.CreateAsync(database);
@@ -127,6 +154,8 @@ public sealed class AccountListTests(TestDatabase database) : IClassFixture<Test
         Assert.False(page.Has("#AccountFilter"));
         Assert.False(page.Has("#NoAccountMatches"));
         Assert.False(page.Has("#AccountPages"));
+        // No account, no dialog to delete one, and no script that looks for the dialog.
+        Assert.Equal((0, 0), (page.Count("#ConfirmModal"), page.Count("script#ConfirmForEachAccount")));
     }
 
     [Fact]
@@ -293,9 +322,9 @@ public sealed class AccountListTests(TestDatabase database) : IClassFixture<Test
     {
         await using var host = await TestHost.CreateAsync(database);
         var accounts = await AddFiveAsync(host);
-        await host.Accounts.MarkErrorAsync(accounts["D"].Id, "The key was refused.", true);
+        await host.AccountMarks.MarkErrorAsync(accounts["D"].Id, "The key was refused.", true);
         // An error that is not a refused key leaves the account enabled.
-        await host.Accounts.MarkErrorAsync(accounts["E"].Id, "The exchange could not be reached.", false);
+        await host.AccountMarks.MarkErrorAsync(accounts["E"].Id, "The exchange could not be reached.", false);
 
         var (main, mainPage) = await BrowseAsync(host, "role=main");
         Assert.Equal(["B back office"], Labels(main));

@@ -39,6 +39,27 @@ public static class WhiteBitExchange
         [
             "Selling needs /api/v4/main-account/transfer, /api/v4/main-account/transfer/history, /api/v4/trade-account/balance, /api/v4/order/market, /api/v4/orders, /api/v4/trade-account/order/history and /api/v4/trade-account/executed-history. It is not available on whitebit.eu and whitebit.tr."
         ],
+        GiftCards = new GiftCardSupport
+        {
+            ProductName = "WhiteBIT Code",
+            CodeLabel = "Code",
+            // No read before a code is applied, so there is no number to ask for.
+            TakesPassphrase = true,
+            ListsRedemptions = true,
+            // WhiteBIT's documentation: an applied code goes to the Main balance, where deposits arrive.
+            CreditedWithDeposits = true,
+            MerchantNotes =
+            [
+                "What a WhiteBIT Code holds is only known once it was applied: a code of another asset or another amount than the invoice asks for is in your account all the same.",
+                "An applied code is credited to the Main balance, and applying cannot be undone.",
+                "WhiteBIT's user agreement leaves the risk of a code that came from somebody else with whoever applies it.",
+                "Only an account whose identity WhiteBIT has verified can apply a code, and an account in the European Economic Area cannot apply a USDT code."
+            ],
+            KeyHints =
+            [
+                "Taking WhiteBIT Codes needs two more endpoints enabled on the key: /api/v4/main-account/codes/apply and /api/v4/main-account/codes/history."
+            ]
+        },
         Chains = WhiteBitChains.Map,
         CreateClient = (http, options, time) => new WhiteBitClient(http, options, time),
         Tickers = new WhiteBitTickerSource(),

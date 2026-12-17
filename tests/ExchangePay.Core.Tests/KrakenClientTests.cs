@@ -239,6 +239,13 @@ public class KrakenClientTests
         Assert.Equal(["ETH", "SOL", "USDT", "XBT"], asked);
         Assert.Equal(HttpMethod.Get, http.Requests[0].Method);
         Assert.False(http.Requests[0].Headers.ContainsKey("API-Key"));
+
+        // Kraken names funding methods ("Tether USD (TRC20)"), not networks and not assets. A method's
+        // name is no network name where the plugin's list knows the network, and nothing names the asset.
+        Assert.All(networks, n => Assert.Null(n.AssetName));
+        Assert.All(networks.Where(n => !n.NetworkId.StartsWith("x-", StringComparison.Ordinal)), n => Assert.Null(n.ChainName));
+        // For a network the list does not know, the method's name is all there is to show.
+        Assert.Equal("Brand New Chain", usdt["x-brand-new-chain"].ChainName);
     }
 
     [Fact]
@@ -623,6 +630,26 @@ public class KrakenClientTests
     }
 
     [Fact]
+    public async Task A_deposit_list_that_does_not_end_is_given_up()
+    {
+        var time = Now.ToUnixTimeSeconds() - 60;
+        var full = string.Join(",", Enumerable.Range(0, KrakenClient.PageSize).Select(i => Row(i, time)));
+        // Full pages, each with a cursor that was not seen before.
+        var page = 0;
+        var http = new FakeHttp().On(_ => Ok($$"""{"deposit":[{{full}}],"next_cursor":"page{{++page}}"}"""));
+
+        var ex = await Assert.ThrowsAsync<ExchangeApiException>(() =>
+            Create(http).GetDepositsAsync(new DepositQuery { From = Now.AddHours(-1), To = Now }));
+
+        var most = Exchanges.ExchangeClientBase.MaxPagesOf(KrakenClient.PageSize);
+        Assert.Equal(ExchangeKind.Kraken, ex.Exchange);
+        Assert.EndsWith($": The list did not end within {most} pages, so it could not be read to its end.", ex.Message);
+        // What was read so far is not handed out as the history, and a list cut short proves nothing.
+        Assert.True(ex.OutcomeUnknown);
+        Assert.Equal(most, http.Requests.Count);
+    }
+
+    [Fact]
     public async Task A_cursor_that_comes_back_ends_the_paging()
     {
         var time = Now.ToUnixTimeSeconds() - 60;
@@ -761,6 +788,20 @@ public class KrakenClientTests
             Asset = "BTC", Chain = "Bitcoin", Address = "bc1dest", Amount = 0.1m, ClientId = "xp1abc"
         }));
         Assert.DoesNotContain(http.Requests, r => r.Uri.AbsolutePath == "/0/private/Withdraw");
+    }
+
+    [Fact]
+    public async Task The_refusal_names_the_address_by_its_ends_and_not_as_a_whole()
+    {
+        // The address is somebody else's text, and the refusal is kept on the payout's row and written to
+        // the log. Its ends are enough to know it by next to the payout.
+        const string address = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+        var ex = await Assert.ThrowsAsync<ExchangeApiException>(() => Create(WithdrawHttp("[]")).WithdrawAsync(new WithdrawalRequest
+        {
+            Asset = "BTC", Chain = "Bitcoin", Address = address, Amount = 0.1m, ClientId = "xp1abc"
+        }));
+        Assert.DoesNotContain(address, ex.Message);
+        Assert.Contains("fits BTC to bc1qxy...0wlh on Bitcoin.", ex.Message);
     }
 
     [Fact]

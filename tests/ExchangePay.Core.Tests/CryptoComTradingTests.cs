@@ -251,7 +251,9 @@ public class CryptoComTradingTests
     [Theory]
     [InlineData("0.123456789012", "0.123456789012")]
     [InlineData("1250", "1250")]
-    [InlineData("0.10", "0.10")]
+    // Zeros at the end that change nothing are not part of the amount.
+    [InlineData("0.10", "0.1")]
+    [InlineData("1250.000000", "1250")]
     public async Task The_amount_of_a_sale_is_sent_as_given(string amount, string sent)
     {
         var (client, http) = Create(new FakeHttp().On(CreateOrder, Ok(CreateOrder, """{"order_id":"1","client_oid":"bpx7c2"}""")));
@@ -676,7 +678,8 @@ public class CryptoComTradingTests
 
         Assert.Equal(new WithdrawalStatus
         {
-            WithdrawalId = "2220", State = WithdrawalState.Completed, TxId = "0x9f2d5a7c", Fee = 1.0m, Amount = 150.5m, RawStatus = "5"
+            WithdrawalId = "2220", State = WithdrawalState.Completed, TxId = "0x9f2d5a7c", Fee = 1.0m, Amount = 150.5m, RawStatus = "5",
+            Asset = "USDT", Address = "0xdest", ClientId = "bpx1abc"
         }, status);
         var req = Assert.Single(http.Requests);
         AssertSigned(req, WithdrawalHistory, "currencyUSDTpage0page_size200");
@@ -742,7 +745,8 @@ public class CryptoComTradingTests
             WithdrawalId = "2230", State = WithdrawalState.Completed,
             // Without the output number Crypto.com appends.
             TxId = "f0ae4202b76eb999c301eccdde44dc639bee42d1fdd5974105286ca3393f6065",
-            Fee = 0.0005m, Amount = 0.5m, RawStatus = "5"
+            Fee = 0.0005m, Amount = 0.5m, RawStatus = "5",
+            Asset = "BTC", Address = "bc1qdest", ClientId = "bpx1abc"
         }, status);
     }
 

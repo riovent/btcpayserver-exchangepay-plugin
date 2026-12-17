@@ -19,6 +19,15 @@ public sealed class ExchangeClientFactory(IHttpClientFactory httpClientFactory, 
     public static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(20);
 
     /// <summary>
+    /// The largest answer that is taken from an exchange, in bytes. An answer is read into memory whole
+    /// before it is parsed, and the largest real ones, the list of every asset with its networks, are a few
+    /// megabytes. Without a limit one answer could take the memory of the whole server, whether it comes
+    /// from an exchange that is out of order or from somebody who answers in its place. A larger answer is
+    /// not read: the request fails, and what the exchange did with it stays open.
+    /// </summary>
+    public const int MaxAnswerBytes = 32 * 1024 * 1024;
+
+    /// <summary>
     /// Registers the <see cref="HttpClient"/> every request to an exchange goes through. A request can move
     /// money, and only the exchange client knows what a failure means for it, so nothing below the exchange
     /// client may send a request again: no handler that retries is added, a redirect is handed back instead
@@ -31,15 +40,26 @@ public sealed class ExchangeClientFactory(IHttpClientFactory httpClientFactory, 
     /// key and the signature of each request, never by a cookie, so nothing is lost; an exchange client is
     /// still handed the header of an answer.
     /// </para>
+    /// <para>
+    /// An answer of more than <see cref="MaxAnswerBytes"/> is not taken.
+    /// </para>
     /// </summary>
     internal static void AddHttpClient(IServiceCollection services) =>
-        services.AddHttpClient(ExchangePayConstants.ExchangeHttpClient, client => client.Timeout = RequestTimeout)
+        services.AddHttpClient(ExchangePayConstants.ExchangeHttpClient, client =>
+            {
+                client.Timeout = RequestTimeout;
+                client.MaxResponseContentBufferSize = MaxAnswerBytes;
+            })
             .UseSocketsHttpHandler((handler, _) =>
             {
                 handler.AllowAutoRedirect = false;
                 handler.UseCookies = false;
             })
-            .AddHttpMessageHandler(() => new SendOnceHandler());
+            .AddHttpMessageHandler(() => new SendOnceHandler())
+            // The framework's own log of requests writes the whole address of each, and some exchanges take
+            // the key and the signature in the address. Whether that log is written must not depend on how
+            // the server's logging is set, so this client has none.
+            .RemoveAllLoggers();
 
     public IExchangeClient Create(ExchangeDescriptor descriptor, ExchangeConnectionOptions options) =>
         descriptor.CreateClient(httpClientFactory.CreateClient(ExchangePayConstants.ExchangeHttpClient), options, time);

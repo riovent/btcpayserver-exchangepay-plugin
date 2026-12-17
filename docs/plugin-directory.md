@@ -93,6 +93,12 @@ For 2.3.2:
 An invoice paid through ExchangePay now carries the plugin's own mark next to its status, on the list of invoices and on the invoice's page, and the checkout's QR code carries it in its middle. Before, both showed a plain round mark with two arrows.
 ```
 
+For 2.4.0:
+
+```
+New: settings and assets for each account, a Names page with the exchanges' own names, a calmer checkout in two steps, three reports on BTCPay Server's Reports page, a box on the store's dashboard, the plugin's pages in the search, and a page that removes the plugin's data before it is uninstalled. Security fixes after a review of the whole plugin. New and off by default: payers can pay with a Binance Gift Card or a WhiteBIT Code; tested against simulated exchanges only.
+```
+
 ## What the listing request asks for
 
 The directory takes a listing request only when all of this is there:

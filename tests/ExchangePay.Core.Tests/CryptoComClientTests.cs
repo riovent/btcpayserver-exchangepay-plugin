@@ -140,6 +140,25 @@ public class CryptoComClientTests
     }
 
     [Fact]
+    public async Task A_deposit_list_that_does_not_end_is_given_up()
+    {
+        // A full page whatever page is asked for.
+        var full = Ok("private/get-deposit-history", """{"deposit_list":[""" + string.Join(",", Enumerable.Range(0, CryptoComClient.PageSize).Select(i =>
+            $$"""{"currency":"USDT","id":"{{i}}","amount":"1","address":"0xabc","create_time":1607063412000,"status":"1"}""")) + "]}");
+        var http = new FakeHttp().On(_ => full);
+        var (client, _) = Create(http);
+
+        var ex = await Assert.ThrowsAsync<ExchangeApiException>(() => client.GetDepositsAsync(new DepositQuery { From = Now.AddHours(-1), To = Now }));
+
+        var most = Exchanges.ExchangeClientBase.MaxPagesOf(CryptoComClient.PageSize);
+        Assert.Equal(ExchangeKind.CryptoCom, ex.Exchange);
+        Assert.EndsWith($": The list did not end within {most} pages, so it could not be read to its end.", ex.Message);
+        // What was read so far is not handed out as the history, and a list cut short proves nothing.
+        Assert.True(ex.OutcomeUnknown);
+        Assert.Equal(most, http.Requests.Count);
+    }
+
+    [Fact]
     public async Task Pages_until_a_short_page()
     {
         var full = Ok("private/get-deposit-history", """{"deposit_list":[""" + string.Join(",", Enumerable.Range(0, CryptoComClient.PageSize).Select(i =>
@@ -306,6 +325,24 @@ public class CryptoComClientTests
         var req = Assert.Single(http.Requests);
         Assert.Equal(JsonValueKind.Object, Body(req).GetProperty("params").ValueKind);
         Assert.Empty(Body(req).GetProperty("params").EnumerateObject());
+    }
+
+    [Fact]
+    public async Task Every_network_of_an_asset_carries_the_name_the_exchange_gives_the_asset()
+    {
+        var (client, _) = Create(new FakeHttp().On("private/get-currency-networks", Ok("private/get-currency-networks", Networks)));
+        var networks = await client.GetAssetNetworksAsync();
+
+        Assert.All(networks.Where(n => n.Asset == "USDT"), n => Assert.Equal("Tether", n.AssetName));
+        Assert.All(networks.Where(n => n.Asset == "CRO"), n => Assert.Equal("Cronos", n.AssetName));
+        Assert.All(networks.Where(n => n.Asset == "BTC"), n => Assert.Equal("Bitcoin", n.AssetName));
+        Assert.Equal(5, networks.Count(n => n.Asset == "USDT"));
+
+        // An asset the map gives no name for has none.
+        var (bare, _) = Create(new FakeHttp().On("private/get-currency-networks", Ok("private/get-currency-networks", """
+            {"currency_map":{"SOL":{"default_network":"SOL","network_list":[{"network_id":"SOL","withdrawal_fee":"0.01","withdraw_enabled":true,"deposit_enabled":true}]}}}
+            """)));
+        Assert.Null(Assert.Single(await bare.GetAssetNetworksAsync()).AssetName);
     }
 
     private const string Addresses = """

@@ -31,6 +31,13 @@ internal static class Json
         return decimal.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture);
     }
 
+    /// <summary>
+    /// A number that may be missing or may not be a number at all: null instead of an error. For the fields
+    /// an exchange leaves empty or fills with a word, where <see cref="Dec"/> would refuse the whole answer.
+    /// </summary>
+    public static decimal? Number(this JsonElement e, string name) =>
+        decimal.TryParse(e.Str(name), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ? value : null;
+
     public static long? Long(this JsonElement e, string name)
     {
         var s = e.Str(name);

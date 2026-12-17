@@ -11,6 +11,7 @@ namespace BTCPayServer.Plugins.ExchangePay.Controllers;
 /// nothing a store keeps to itself, so it asks for no store. It is given nothing it could ask an exchange
 /// with: opening it reads nothing and sends nothing.
 /// </summary>
+[StopsWithRemoval]
 [Authorize(AuthenticationSchemes = AuthenticationSchemes.Cookie)]
 public sealed class ExchangePayRateSourceController : Controller
 {

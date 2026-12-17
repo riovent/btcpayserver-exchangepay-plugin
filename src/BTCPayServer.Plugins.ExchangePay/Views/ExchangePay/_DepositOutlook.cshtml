@@ -1,4 +1,3 @@
-@using BTCPayServer.Plugins.ExchangePay.Hosting
 @using BTCPayServer.Plugins.ExchangePay.Services
 @model DepositOutlook
 @* What the server does by itself about one deposit that waits for its payment or for a read of its
@@ -7,9 +6,9 @@
     // Why the server makes no try or read of its own for a deposit that waits for one.
     var leftAlone = Model.LeftAlone switch
     {
-        DepositLeftAlone.DatedTooFarBack => StringLocalizer["the exchange dates the deposit more than {0} days back", DepositWatcher.FollowReach.Days].Value,
+        DepositLeftAlone.DatedTooFarBack => StringLocalizer["the exchange dates the deposit more than {0} days back", DepositFollowPolicy.FollowReach.Days].Value,
         DepositLeftAlone.NoWorkingKey => StringLocalizer["no key of the account works"].Value,
-        _ => StringLocalizer["it first read the deposit {0} days ago or earlier", DepositWatcher.FollowLimit.Days].Value
+        _ => StringLocalizer["it first read the deposit {0} days ago or earlier", DepositFollowPolicy.FollowLimit.Days].Value
     };
 }
 @if (Model.Need == DepositNeed.Payment)

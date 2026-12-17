@@ -448,6 +448,131 @@ public sealed class DepositWatcherTests(TestDatabase database) : IClassFixture<T
         await Task.WhenAll(running);
     }
 
+    // ---- How many at once -------------------------------------------------------------------------
+
+    /// <summary>More accounts than the watcher reads at once, each with an invoice waiting on it.</summary>
+    private static async Task<TestAccount[]> ManyWaitingAccountsAsync(TestHost host, int count)
+    {
+        var accounts = new TestAccount[count];
+        for (var i = 0; i < count; i++)
+            accounts[i] = await host.AddAccountAsync(Store);
+        for (var i = 0; i < count; i++)
+            await host.ReserveAsync(Store, "inv-" + i);
+        Assert.Equal(count, (await host.AllReservationsAsync()).Select(r => r.AccountKey).Distinct().Count());
+        return accounts;
+    }
+
+    private static async Task UntilAsync(Func<bool> reached)
+    {
+        for (var waited = 0; !reached() && waited < 30_000; waited += 20)
+            await Task.Delay(20);
+        Assert.True(reached());
+    }
+
+    private static void NoteMost(ref int most, int value)
+    {
+        int seen;
+        while ((seen = Volatile.Read(ref most)) < value && Interlocked.CompareExchange(ref most, value, seen) != seen)
+        {
+        }
+    }
+
+    [Fact]
+    public async Task No_more_accounts_are_read_at_the_same_moment_than_the_server_s_connections_bear()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var accounts = await ManyWaitingAccountsAsync(host, DepositWatcher.MaxReadsAtOnce + 5);
+        var before = accounts.ToDictionary(account => account.Id, Reads);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int inside = 0, most = 0, done = 0;
+        foreach (var account in accounts)
+        {
+            account.Exchange.BeforeRead = async (_, _) =>
+            {
+                NoteMost(ref most, Interlocked.Increment(ref inside));
+                await release.Task;
+                Interlocked.Decrement(ref inside);
+                Interlocked.Increment(ref done);
+            };
+        }
+
+        // After a restart every one of them is due in the same look.
+        host.Advance(TimeSpan.FromSeconds(15));
+        var running = await host.Watcher.StartDueReadsAsync(CancellationToken.None);
+
+        Assert.Equal(accounts.Length, running.Count);
+        await UntilAsync(() => Volatile.Read(ref inside) == DepositWatcher.MaxReadsAtOnce);
+        // The others wait for their turn while the exchanges take their time, and no look starts them twice.
+        await Task.Delay(300);
+        Assert.Equal(DepositWatcher.MaxReadsAtOnce, Volatile.Read(ref inside));
+        Assert.Empty(await host.Watcher.StartDueReadsAsync(CancellationToken.None));
+
+        release.SetResult();
+        await Task.WhenAll(running).WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Equal(accounts.Length, Volatile.Read(ref done));
+        Assert.Equal(DepositWatcher.MaxReadsAtOnce, Volatile.Read(ref most));
+        Assert.All(accounts, account => Assert.Equal(before[account.Id] + 1, Reads(account)));
+    }
+
+    [Fact]
+    public async Task Exchanges_that_do_not_answer_hold_up_only_as_many_reads_as_they_are()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var accounts = await ManyWaitingAccountsAsync(host, DepositWatcher.MaxReadsAtOnce + 5);
+        var before = accounts.ToDictionary(account => account.Id, Reads);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var silent = accounts.Take(3).ToArray();
+        foreach (var account in silent)
+            account.Exchange.BeforeRead = async (_, _) => await release.Task;
+
+        host.Advance(TimeSpan.FromSeconds(15));
+        var running = await host.Watcher.StartDueReadsAsync(CancellationToken.None);
+
+        // Every other account is read, those that had to wait for a turn as well.
+        await UntilAsync(() => running.Count(read => read.IsCompleted) == accounts.Length - silent.Length);
+        Assert.All(accounts.Except(silent), account => Assert.Equal(before[account.Id] + 1, Reads(account)));
+        Assert.All(silent, account => Assert.Equal(before[account.Id], Reads(account)));
+
+        release.SetResult();
+        await Task.WhenAll(running).WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.All(silent, account => Assert.Equal(before[account.Id] + 1, Reads(account)));
+    }
+
+    [Fact]
+    public async Task A_read_that_waits_for_its_turn_gives_up_when_the_server_stops()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var accounts = await ManyWaitingAccountsAsync(host, DepositWatcher.MaxReadsAtOnce + 2);
+        var before = accounts.ToDictionary(account => account.Id, Reads);
+        var asked = 0;
+        foreach (var account in accounts)
+        {
+            account.Exchange.BeforeRead = (_, token) =>
+            {
+                Interlocked.Increment(ref asked);
+                return Task.Delay(Timeout.Infinite, token);
+            };
+        }
+        using var stopping = new CancellationTokenSource();
+
+        host.Advance(TimeSpan.FromSeconds(15));
+        var running = await host.Watcher.StartDueReadsAsync(stopping.Token);
+        await UntilAsync(() => Volatile.Read(ref asked) == DepositWatcher.MaxReadsAtOnce);
+        stopping.Cancel();
+
+        await Task.WhenAll(running).WaitAsync(TimeSpan.FromSeconds(60));
+        // Those that never got their turn asked nothing, and no account counts as failed.
+        Assert.Equal(DepositWatcher.MaxReadsAtOnce, Volatile.Read(ref asked));
+        Assert.All(accounts, account => Assert.Null(host.Watcher.NotBefore(account.AccountKey)));
+
+        // Started again, every account is read: no turn was lost.
+        foreach (var account in accounts)
+            account.Exchange.BeforeRead = null;
+        Assert.Equal(accounts.Length, await host.WatchAsync().WaitAsync(TimeSpan.FromSeconds(60)));
+        Assert.All(accounts, account => Assert.Equal(before[account.Id] + 1, Reads(account)));
+    }
+
     // ---- Failures ---------------------------------------------------------------------------------
 
     [Fact]
@@ -726,7 +851,7 @@ public sealed class DepositWatcherTests(TestDatabase database) : IClassFixture<T
     {
         await using var host = await TestHost.CreateAsync(database);
         var account = await host.AddAccountAsync(Store, configure: e => e.Offer("USDT", "tron", "TRX").Offer("USDC", "tron", "TRX"));
-        await host.Accounts.MarkErrorAsync(account.Id, "old trouble", false);
+        await host.AccountMarks.MarkErrorAsync(account.Id, "old trouble", false);
         Assert.Null(host.Reader.LastRead(account.AccountKey, "USDT"));
 
         host.Advance(TimeSpan.FromSeconds(3));

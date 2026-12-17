@@ -1,5 +1,4 @@
 @using BTCPayServer.Plugins.ExchangePay.Controllers
-@using BTCPayServer.Plugins.ExchangePay.Hosting
 @using BTCPayServer.Plugins.ExchangePay.Services
 @using ExchangePay.Core
 @using ExchangePay.Core.Matching
@@ -26,13 +25,13 @@
     };
 
     var outlook = deposit.Outlook;
-    var followMinutes = (int)DepositWatcher.FollowInterval.TotalMinutes;
+    var followMinutes = (int)DepositFollowPolicy.FollowInterval.TotalMinutes;
     // Why the server does not read the account for the sake of this deposit.
     string LeftAloneText() => outlook.LeftAlone switch
     {
-        DepositLeftAlone.DatedTooFarBack => StringLocalizer["the exchange dates the deposit more than {0} days back, and the server's own reads for a deposit never reach back further", DepositWatcher.FollowReach.Days].Value,
+        DepositLeftAlone.DatedTooFarBack => StringLocalizer["the exchange dates the deposit more than {0} days back, and the server's own reads for a deposit never reach back further", DepositFollowPolicy.FollowReach.Days].Value,
         DepositLeftAlone.NoWorkingKey => StringLocalizer["no key of the deposit's exchange account works, and an account is not read without one"].Value,
-        _ => StringLocalizer["it does that only during the {0} days after it first read a deposit, and that time is over for this one", DepositWatcher.FollowLimit.Days].Value
+        _ => StringLocalizer["it does that only during the {0} days after it first read a deposit, and that time is over for this one", DepositFollowPolicy.FollowLimit.Days].Value
     };
 
     // What the server does by itself about a deposit that waits for a read of its account.
@@ -137,7 +136,13 @@
             </tr>
             <tr>
                 <th class="fw-semibold" text-translate="true">Last read here</th>
-                <td>@deposit.LastSeen.ToBrowserDate()</td>
+                <td>
+                    @deposit.LastSeen.ToBrowserDate()
+                    @if (DepositService.IsFinal(deposit.State))
+                    {
+                        <div class="text-muted small deposit-last-read-note">@StringLocalizer["The exchange has finished this deposit. While nothing about it changes, this time is written at most every {0} minutes, however often the account is read.", (int)DepositService.LastSeenStep.TotalMinutes]</div>
+                    }
+                </td>
             </tr>
             <tr>
                 <th class="fw-semibold" text-translate="true">The exchange's deposit id</th>
@@ -147,7 +152,13 @@
             {
                 <tr>
                     <th class="fw-semibold" text-translate="true">Transaction</th>
-                    <td class="text-break font-monospace"><span data-sensitive>@deposit.TxId</span></td>
+                    <td class="text-break">
+                        <span class="font-monospace" data-sensitive>@deposit.TxId</span>
+                        @if (deposit.TxLink is { } txLink)
+                        {
+                            <div><a href="@txLink" class="exchangepay-tx-link" target="_blank" rel="noreferrer noopener" text-translate="true">Open in the block explorer</a></div>
+                        }
+                    </td>
                 </tr>
             }
             @if (!string.IsNullOrEmpty(deposit.Address))
@@ -204,11 +215,11 @@
                         }
                         else if (outlook.WithInvoiceReads)
                         {
-                            <span>@StringLocalizer["The server tries to write a missing payment from what is stored only during the {0} days after it first read the deposit, and that time is over for this one. It still reads the account for an invoice that can be paid there, and each of those reads that returns this deposit tries to write the payment.", DepositWatcher.FollowLimit.Days]</span>
+                            <span>@StringLocalizer["The server tries to write a missing payment from what is stored only during the {0} days after it first read the deposit, and that time is over for this one. It still reads the account for an invoice that can be paid there, and each of those reads that returns this deposit tries to write the payment.", DepositFollowPolicy.FollowLimit.Days]</span>
                         }
                         else
                         {
-                            <span>@StringLocalizer["The server tries to write a missing payment from what is stored only during the {0} days after it first read the deposit, and that time is over for this one.", DepositWatcher.FollowLimit.Days]</span>
+                            <span>@StringLocalizer["The server tries to write a missing payment from what is stored only during the {0} days after it first read the deposit, and that time is over for this one.", DepositFollowPolicy.FollowLimit.Days]</span>
                         }
                     </div>
                     <form method="post" asp-action="WritePayment" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" class="mt-3">

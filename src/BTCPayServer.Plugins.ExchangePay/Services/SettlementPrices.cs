@@ -60,19 +60,9 @@ public sealed class TickerPrices(TickerCache cache, ILogger<TickerPrices> logger
 /// </summary>
 public sealed class SettlementSignal
 {
-    private readonly SemaphoreSlim _signal = new(0, 1);
+    private readonly WakeSignal _signal = new();
 
-    public void Raise()
-    {
-        try
-        {
-            _signal.Release();
-        }
-        catch (SemaphoreFullException)
-        {
-            // Already raised: the worker wakes once for all of them.
-        }
-    }
+    public void Raise() => _signal.Raise();
 
     /// <summary>Waits for a signal or for <paramref name="timeout"/>, whichever comes first.</summary>
     public async Task WaitAsync(TimeSpan timeout, CancellationToken cancellationToken)

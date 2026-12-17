@@ -1,8 +1,10 @@
+using BTCPayServer.Abstractions.Models;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Controllers;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Hosting;
 using BTCPayServer.Plugins.ExchangePay.Models;
+using BTCPayServer.Plugins.ExchangePay.Presenters;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using BTCPayServer.Plugins.ExchangePay.Tests.Support;
 using ExchangePay.Core;
@@ -18,7 +20,7 @@ namespace BTCPayServer.Plugins.ExchangePay.Tests;
 /// what the pages show for each state, every decision through the page with
 /// the time of the row it showed, the second form a decision asks for, and the line on a deposit's page.
 /// </summary>
-public sealed class SettlementPagesTests(TestDatabase database) : IClassFixture<TestDatabase>
+public sealed partial class SettlementPagesTests(TestDatabase database) : IClassFixture<TestDatabase>
 {
     private const string Store = "store-settle-pages";
     private const string S = ExchangePayConstants.DatabaseSchema;
@@ -103,7 +105,7 @@ public sealed class SettlementPagesTests(TestDatabase database) : IClassFixture<
         setup.Account.Exchange.Put(host.Deposit(id, amount));
         await host.Reader.ReadAsync(new HistoryRead(setup.Account.AccountKey, host.Now.AddHours(-1), host.Now, ["USDT"]));
         var row = await host.DepositAsync(id);
-        var result = await host.Deposits.AssignDepositAsync(Store, row.Id, invoiceId);
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, row.Id, invoiceId);
         Assert.True(result.Ok, result.Error);
         setup.Money.SetBalance("USDT", setup.Money.Balance("USDT") + amount);
     }
@@ -135,7 +137,10 @@ public sealed class SettlementPagesTests(TestDatabase database) : IClassFixture<
     private Task AgeStepAsync(string stepId, TimeSpan by) =>
         database.ExecuteAsync(
             $"UPDATE \"{S}\".\"SettlementSteps\" SET \"RequestedAt\" = \"RequestedAt\" - interval '{by.TotalSeconds} seconds', " +
-            $"\"AbsentSeenAt\" = \"AbsentSeenAt\" - interval '{by.TotalSeconds} seconds' WHERE \"Id\" = '{stepId}'");
+            $"\"BalanceBeforeAt\" = \"BalanceBeforeAt\" - interval '{by.TotalSeconds} seconds', " +
+            $"\"AbsentSeenAt\" = \"AbsentSeenAt\" - interval '{by.TotalSeconds} seconds' WHERE \"Id\" = '{stepId}'; " +
+            // What was credited to the account by now was credited that much longer ago as well.
+            $"UPDATE \"{S}\".\"Deposits\" SET \"CreditedSeenAt\" = \"CreditedSeenAt\" - interval '{by.TotalSeconds} seconds'");
 
     /// <summary>A sale sent and left without an answer, old enough for a person to settle and passed once more.</summary>
     private async Task<SettlementStepData> UnknownSaleAsync(Setup setup, MoneyScript script)
@@ -266,8 +271,99 @@ public sealed class SettlementPagesTests(TestDatabase database) : IClassFixture<
         var controller = Controller(setup.Host);
         controller.ControllerContext.HttpContext.User = new System.Security.Claims.ClaimsPrincipal();
         Assert.IsType<ForbidResult>(await controller.Pause(null));
-        Assert.IsType<ForbidResult>(await controller.NewLedger(null));
-        Assert.Empty((await PageAsync(setup.Host)).Pauses);
+        var books = await MismatchAsync(setup.Host);
+        Assert.IsType<ForbidResult>(await controller.NewLedgerPost(books, null));
+        var pause = Assert.Single((await PageAsync(setup.Host)).Pauses);
+        Assert.Equal(SettlementPauseReason.LedgerMismatch, pause.Reason);
+    }
+
+    /// <summary>An open pause of the store that says its books do not add up: what a new ledger ends.</summary>
+    private async Task<string> MismatchAsync(TestHost host, string store = Store, string id = "pause-books")
+    {
+        await using var db = database.CreateContext();
+        db.SettlementPauses.Add(new SettlementPauseData
+        {
+            Id = id, Scope = SettlementPauseData.StoreScope(store), Reason = SettlementPauseReason.LedgerMismatch,
+            CreatedAt = host.Now
+        });
+        await db.SaveChangesAsync();
+        return id;
+    }
+
+    [Fact]
+    public async Task A_new_ledger_is_offered_beside_the_pause_it_ends_and_asks_for_a_typed_word_before_it_is_sent()
+    {
+        await using var setup = await SetupAsync();
+        // Without that pause the page offers nothing of it, and brings no dialog.
+        var without = await RenderAsync(setup.Host);
+        Assert.Equal((0, 0), (without.Count("#NewLedger"), without.Count("#ConfirmModal")));
+
+        var books = await MismatchAsync(setup.Host);
+        var page = await RenderAsync(setup.Host);
+
+        // A link, not a form with one button: it names the pause, opens the dialog and gives the word to type.
+        var link = page.Part("#NewLedger");
+        Assert.Equal("button", link.Attribute("role"));
+        Assert.EndsWith($"/settlement/pauses/{books}/new-ledger", link.Attribute("href"));
+        Assert.Equal(("modal", "#ConfirmModal", SettlementPageViewModel.NewLedgerWord),
+            (link.Attribute("data-bs-toggle"), link.Attribute("data-bs-target"), link.Attribute("data-confirm-input")));
+        Assert.Equal(SettlementPageViewModel.NewLedgerTitle, link.Text);
+        Assert.Equal(0, page.Count("form[action$='new-ledger']"));
+        // The dialog: the question, the field for the word, and a form whose address the link gives.
+        var dialog = page.Part("#ConfirmModal");
+        Assert.Equal(SettlementPageViewModel.NewLedgerQuestion, dialog.TextOf("#ConfirmDescription"));
+        Assert.Equal(1, dialog.Count("#ConfirmForm[method=post] #ConfirmInput"));
+        Assert.Null(dialog.Attribute("#ConfirmForm", "action"));
+        Assert.Equal(SettlementPageViewModel.NewLedgerWord, dialog.TextOf("#ConfirmContinue"));
+    }
+
+    [Fact]
+    public async Task Where_no_script_runs_a_page_asks_before_a_new_ledger_and_only_for_the_pause_it_ends()
+    {
+        await using var setup = await SetupAsync();
+        await PaidAsync(setup, "dep-1", 25m);
+        var books = await MismatchAsync(setup.Host);
+        await MismatchAsync(setup.Host, "another-store", "pause-of-another");
+        var controller = Controller(setup.Host);
+        Pages.Redirect(await controller.Pause(null), "Settlement");
+        var byPerson = (await PageAsync(setup.Host)).Pauses.Single(p => p.Reason == SettlementPauseReason.ByPerson);
+
+        // Asking changes nothing, and a pause a new ledger does not end has no such page.
+        var asked = await Controller(setup.Host).NewLedger(books);
+        Assert.Equal("Confirm", Pages.ViewName(asked));
+        var confirm = Pages.Model<ConfirmModel>(asked);
+        Assert.Equal((SettlementPageViewModel.NewLedgerTitle, SettlementPageViewModel.NewLedgerQuestion, SettlementPageViewModel.NewLedgerWord),
+            (confirm.Title, confirm.Description, confirm.Action));
+        Assert.False(confirm.DescriptionHtml);
+        Assert.IsType<NotFoundResult>(await Controller(setup.Host).NewLedger("pause-of-another"));
+        Assert.IsType<NotFoundResult>(await Controller(setup.Host).NewLedger(byPerson.Id));
+        Assert.IsType<NotFoundResult>(await Controller(setup.Host).NewLedger("no-such-pause"));
+        Assert.Equal(25m, Assert.Single((await PageAsync(setup.Host)).Pools).Available);
+
+        // Sent for another pause, nothing is started and the page says why.
+        foreach (var other in new[] { "pause-of-another", byPerson.Id, "no-such-pause" })
+        {
+            var refused = Controller(setup.Host);
+            Pages.Redirect(await refused.NewLedgerPost(other, null), "Settlement");
+            Assert.Contains(SettlementLedger.NoMismatchPauseText, Pages.StatusText(refused));
+        }
+        Assert.Equal(25m, Assert.Single((await PageAsync(setup.Host)).Pools).Available);
+
+        // Sent for its own pause, the ledger starts again; sent once more, it does not start a second time.
+        var sent = Controller(setup.Host);
+        Pages.Redirect(await sent.NewLedgerPost(books, null), "Settlement");
+        Assert.Contains("A new ledger was started.", Pages.StatusText(sent));
+        var after = await PageAsync(setup.Host);
+        Assert.Equal(0m, Assert.Single(after.Pools).Available);
+        Assert.DoesNotContain(after.Pauses, p => p.Reason == SettlementPauseReason.LedgerMismatch);
+        Assert.IsType<NotFoundResult>(await Controller(setup.Host).NewLedger(books));
+        var again = Controller(setup.Host);
+        Pages.Redirect(await again.NewLedgerPost(books, null), "Settlement");
+        Assert.Contains(SettlementLedger.NoMismatchPauseText, Pages.StatusText(again));
+        // One decision of a person: switching settlement on started the first ledger and says so in its own.
+        await using var db = database.CreateContext();
+        var started = await db.Decisions.AsNoTracking().Where(d => d.Action == SettlementLedger.ResetLedgerAction).Select(d => d.Details).ToListAsync();
+        Assert.Single(started, details => details.Contains("by a person", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -355,6 +451,90 @@ public sealed class SettlementPagesTests(TestDatabase database) : IClassFixture<
         Assert.Empty((await PageAsync(setup.Host)).Pauses);
     }
 
+    // ---- A pause of an account that another store's row raised ---------------------------------------
+
+    /// <summary>An open pause of the setup's exchange account, with the detail whoever raised it gave it.</summary>
+    private async Task<string> AccountPauseAsync(Setup setup, string id, SettlementPauseReason reason, object detail)
+    {
+        await using var db = database.CreateContext();
+        db.SettlementPauses.Add(new SettlementPauseData
+        {
+            Id = id, Scope = SettlementPauseData.AccountScope(setup.Account.AccountKey), Reason = reason,
+            Detail = Newtonsoft.Json.JsonConvert.SerializeObject(detail), CreatedAt = setup.Host.Now
+        });
+        await db.SaveChangesAsync();
+        return id;
+    }
+
+    private async Task<Newtonsoft.Json.Linq.JObject> LiftRecordAsync(string store)
+    {
+        await using var db = database.CreateContext();
+        var decision = await db.Decisions.AsNoTracking().Where(d => d.StoreId == store && d.Action == SettlementDecisions.LiftPauseAction)
+            .OrderByDescending(d => d.At).FirstAsync();
+        return Newtonsoft.Json.Linq.JObject.Parse(decision.Details);
+    }
+
+    [Fact]
+    public async Task Another_store_on_the_account_sees_its_pause_and_not_the_run_of_the_store_that_raised_it()
+    {
+        await using var setup = await SetupAsync();
+        await PaidAsync(setup, "dep-1", 25m);
+        await PassAsync(setup);
+        var run = await RunAsync();
+        // A second store connected the same exchange account.
+        const string other = "store-settle-pages-other";
+        await setup.Host.AddAccountAsync(other, setup.Account.View.Exchange, uid: setup.Account.Exchange.Uid);
+        var overview = setup.Host.Get<SettlementOverview>();
+        var decisions = setup.Host.Get<SettlementDecisions>();
+        var late = await AccountPauseAsync(setup, "pause-late", SettlementPauseReason.LateResult,
+            new { runId = run.Id, stepId = "step-1", clientId = "client-1", state = "Done", externalId = "order-1" });
+
+        // The store whose run it was is pointed to the run. The other store is stopped as well, is told
+        // why in the same words, and learns nothing of the run.
+        var own = Assert.Single((await overview.ReadPageAsync(Store)).Pauses);
+        Assert.Equal((late, run.Id), (own.Id, own.RunId));
+        var theirs = Assert.Single((await overview.ReadPageAsync(other)).Pauses);
+        Assert.Equal((late, own.Sentence), (theirs.Id, theirs.Sentence));
+        Assert.Null(theirs.RunId);
+        Assert.Null(theirs.PayoutWithdrawalId);
+
+        // The other store may lift the pause: the account is its own as well. Its record keeps that the
+        // pause was another store's and nothing of what that store's run did.
+        Assert.True((await decisions.LiftPauseAsync(other, Pages.UserId, late, looked: true)).Written);
+        var record = await LiftRecordAsync(other);
+        Assert.True((bool)record["ofAnotherStore"]!);
+        Assert.Equal(Newtonsoft.Json.Linq.JTokenType.Null, record["detail"]!.Type);
+        Assert.DoesNotContain(run.Id, record.ToString());
+
+        // Lifted by the store that raised it, the record keeps the detail as before.
+        var again = await AccountPauseAsync(setup, "pause-late-2", SettlementPauseReason.LateResult, new { runId = run.Id, stepId = "step-1" });
+        Assert.True((await decisions.LiftPauseAsync(Store, Pages.UserId, again, looked: true)).Written);
+        var ownRecord = await LiftRecordAsync(Store);
+        Assert.False((bool)ownRecord["ofAnotherStore"]!);
+        Assert.Contains(run.Id, (string)ownRecord["detail"]!);
+    }
+
+    [Fact]
+    public async Task A_pause_whose_row_is_gone_points_nobody_to_it_and_one_that_names_no_row_reads_the_same_for_every_store()
+    {
+        await using var setup = await SetupAsync();
+        const string other = "store-settle-pages-other";
+        await setup.Host.AddAccountAsync(other, setup.Account.View.Exchange, uid: setup.Account.Exchange.Uid);
+        var overview = setup.Host.Get<SettlementOverview>();
+        // Nothing says whose a row was that is no longer there.
+        await AccountPauseAsync(setup, "pause-far", SettlementPauseReason.PriceFarOff, new { runId = "a-run-that-is-gone", price = 0.5m });
+        // The hourly check reads the account for all its stores and names no row.
+        await AccountPauseAsync(setup, "pause-low", SettlementPauseReason.BalanceLowerThanLedger,
+            new { asset = "USDT", balance = 20m, claimed = 25m, exchange = setup.Account.View.Exchange });
+
+        foreach (var store in new[] { Store, other })
+        {
+            var pauses = (await overview.ReadPageAsync(store)).Pauses;
+            Assert.Null(pauses.Single(p => p.Id == "pause-far").RunId);
+            Assert.Contains("shows 20 USDT, the ledger expects at least 25.", pauses.Single(p => p.Id == "pause-low").Sentence);
+        }
+    }
+
     // ---- A run that needs a person -------------------------------------------------------------------
 
     [Fact]
@@ -382,7 +562,7 @@ public sealed class SettlementPagesTests(TestDatabase database) : IClassFixture<
         Assert.Empty(runPage.DeadEnds);
 
         var controller = Controller(setup.Host);
-        Pages.Redirect(await controller.StepHappened(step.RunId, step.Id, shown.Seen, id, null), "Run");
+        Pages.Redirect(await controller.StepHappened(step.RunId, step.Id, shown.Seen, id, false, null), "Run");
         Assert.Contains("The request is settled as it happened.", Pages.StatusText(controller));
         Assert.Equal(SettlementStepState.Done, (await StepAsync(step.RunId)).State);
         await PassAsync(setup);
@@ -403,7 +583,7 @@ public sealed class SettlementPagesTests(TestDatabase database) : IClassFixture<
         var seen = (await RunPageAsync(setup.Host, step.RunId)).Steps.Single().Seen;
 
         var controller = Controller(setup.Host);
-        var result = await controller.StepHappened(step.RunId, step.Id, seen, "order-77", null);
+        var result = await controller.StepHappened(step.RunId, step.Id, seen, "order-77", false, null);
         Assert.Equal("SettlementRun", Pages.ViewName(result).Split('/')[^1].Replace(".cshtml", ""));
         var asked = Pages.Model<SettlementRunViewModel>(result);
         Assert.Equal((true, "order-77", true), (asked.FollowUp!.NeedsWord, asked.FollowUp.ExternalId, asked.FollowUp.IsSale));
@@ -436,6 +616,9 @@ public sealed class SettlementPagesTests(TestDatabase database) : IClassFixture<
         var page = await RenderRunAsync(setup.Host, step.RunId, result, controller);
         Assert.True(page.Has("#BalanceBox"));
         Assert.Contains("The balance is lower than before the request", page.TextOf("#RunErrors"));
+        // A lower balance says enough: what was credited since is neither counted nor shown.
+        Assert.False(page.Has("#CreditedSince"));
+        Assert.False(page.Has("#DepositsUncounted"));
         Assert.Equal(SettlementStepState.Unknown, (await StepAsync(step.RunId)).State);
 
         var decided = Controller(setup.Host);
@@ -1061,6 +1244,56 @@ public sealed class SettlementPagesTests(TestDatabase database) : IClassFixture<
     }
 
     [Fact]
+    public async Task A_transfer_to_the_main_account_links_to_its_transaction_and_a_move_inside_the_exchange_does_not()
+    {
+        const string txId = "9f3c2b7a1d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5061728394a5b6c7d8e";
+        const string link = "a.exchangepay-tx-link";
+        await using var setup = await SetupAsync();
+        var run = await AwaitedTransferAsync(setup, Day(5), ArrivalState.Arrived);
+        await using (var db = database.CreateContext())
+        {
+            // What left for the main account is a transaction of the network it left on.
+            (await db.SettlementSteps.SingleAsync(s => s.Id == "awaited-step")).TxId = txId;
+            // A move between the account's own wallets has an id too, which is no network's.
+            db.SettlementSteps.Add(new SettlementStepData
+            {
+                Id = "inside-step", RunId = run.Id, Seq = 0, Kind = SettlementStepKind.TransferToFunding, ClientId = "inside-client", Asset = "USDT",
+                Amount = 40m, State = SettlementStepState.Done, RequestedAt = Day(5).AddMinutes(-2), AnsweredAt = Day(5).AddMinutes(-2), TxId = txId
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var model = await RunPageAsync(setup.Host, run.Id);
+        Assert.Equal([(SettlementStepKind.TransferToFunding, null), (SettlementStepKind.Withdraw, "https://tronscan.org/#/transaction/" + txId)],
+            model.Steps.Select(s => (s.Kind, s.TxLink)));
+        var view = await RenderRunAsync(setup.Host, run.Id);
+        var shown = Assert.Single(view.Parts(link));
+        Assert.Equal(("https://tronscan.org/#/transaction/" + txId, "_blank", "noreferrer noopener", "Open in the block explorer"),
+            (shown.Attribute("href"), shown.Attribute("target"), shown.Attribute("rel"), shown.Text));
+
+        // The store's owner names the network and gives it another explorer: the page follows.
+        Assert.Empty(await setup.Host.Settings.ChangeNamesAsync(Store, n =>
+            n.Networks["tron"] = new NetworkNameSettings { Name = "My Tron", TxUrl = "https://explorer.example/tx/{0}" }));
+
+        model = await RunPageAsync(setup.Host, run.Id);
+        Assert.Equal("My Tron", model.Network);
+        Assert.Equal("https://explorer.example/tx/" + txId, model.Steps.Single(s => s.Kind == SettlementStepKind.Withdraw).TxLink);
+        view = await RenderRunAsync(setup.Host, run.Id);
+        Assert.Equal("https://explorer.example/tx/" + txId, view.Attribute(link, "href"));
+        Assert.DoesNotContain("tronscan", view.Html);
+
+        // An id that is the exchange's own word for the transfer has no page anywhere.
+        await using (var db = database.CreateContext())
+        {
+            (await db.SettlementSteps.SingleAsync(s => s.Id == "awaited-step")).TxId = "Internal transfer 42";
+            await db.SaveChangesAsync();
+        }
+        view = await RenderRunAsync(setup.Host, run.Id);
+        Assert.False(view.Has(link));
+        Assert.Contains("Internal transfer 42", view.Text);
+    }
+
+    [Fact]
     public async Task A_transfer_whose_arrival_is_awaited_stays_in_its_own_place_on_every_page_and_under_every_filter()
     {
         await using var setup = await SetupAsync();
@@ -1209,8 +1442,8 @@ public sealed class SettlementPagesTests(TestDatabase database) : IClassFixture<
         var deposit = await setup.Host.DepositAsync("dep-1");
         Assert.Equal(25m, deposit.SettlementCounted);
 
-        var controller = Pages.Arm(new UIExchangePayDepositsController(setup.Host.Deposits, setup.Host.Accounts, setup.Host.Reader, setup.Host.Invoices,
-            setup.Host.Assets, setup.Host.Time, new PlainLocalizer()), Store);
+        var controller = Pages.Arm(new UIExchangePayDepositsController(setup.Host.DepositQueries, setup.Host.DepositDecisions, setup.Host.Accounts, setup.Host.Reader, setup.Host.Invoices,
+            setup.Host.Assets, setup.Host.Time, setup.Host.Names, new PlainLocalizer()), Store);
         var page = await ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePayDepositsController.Deposit), await controller.Deposit(deposit.Id));
         Assert.Contains("Counted for settlement: 25", page.TextOf("#DepositSettlementCounted"));
     }

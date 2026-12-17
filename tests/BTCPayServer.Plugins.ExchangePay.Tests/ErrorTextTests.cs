@@ -18,7 +18,7 @@ public sealed class ErrorTextTests
     {
         var text = ErrorText.Describe(Echoing(), Credentials);
 
-        Assert.Equal("Okx: Key *** signed with *** and *** asked too often. (code 50011) [HTTP 429]", text);
+        Assert.Equal("OKX: Key *** signed with *** and *** asked too often. (code 50011) [HTTP 429]", text);
     }
 
     [Fact]

@@ -3,6 +3,7 @@ using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.Client;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Models;
+using BTCPayServer.Plugins.ExchangePay.Presenters;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -40,7 +41,7 @@ public sealed class UIExchangePayPayoutsController(
         try
         {
             using var deadline = ExchangeDeadline();
-            return Page("PayoutSend", await pages.ReadSendAsync(StoreId, payoutIds, cancellationToken: deadline.Token));
+            return Page("PayoutSend", await pages.ReadSendAsync(StoreId, payoutIds, patience: AccountPatience, cancellationToken: deadline.Token));
         }
         catch (OperationCanceledException ex) when (TimedOut(ex))
         {
@@ -70,6 +71,8 @@ public sealed class UIExchangePayPayoutsController(
         try
         {
             using var deadline = ExchangeDeadline();
+            // What the press reads at an exchange account is read once, not once for every payout it pays.
+            var reads = new PayoutReads();
             foreach (var item in items)
             {
                 var offer = item.Offers.FirstOrDefault(o => o.AccountId is { Length: > 0 } && o.AccountId == item.AccountId);
@@ -94,7 +97,7 @@ public sealed class UIExchangePayPayoutsController(
                     Fee = fee,
                     Total = total,
                     LookedAtHistory = item.LookedAtHistory
-                }, deadline.Token);
+                }, reads, deadline.Token);
                 switch (result.Outcome)
                 {
                     case PayoutStartOutcome.Started:
@@ -135,7 +138,7 @@ public sealed class UIExchangePayPayoutsController(
         try
         {
             using var deadline = ExchangeDeadline();
-            model = await pages.ReadSendAsync(StoreId, notes.Keys, chosen, looked, notes, deadline.Token);
+            model = await pages.ReadSendAsync(StoreId, notes.Keys, chosen, looked, notes, AccountPatience, deadline.Token);
         }
         catch (OperationCanceledException ex) when (TimedOut(ex))
         {
@@ -184,7 +187,7 @@ public sealed class UIExchangePayPayoutsController(
     }
 
     [HttpPost("payouts/withdrawals/{rowId}/happened")]
-    public async Task<IActionResult> Happened(string rowId, long seen, string? externalId, string? note)
+    public async Task<IActionResult> Happened(string rowId, long seen, string? externalId, bool differenceSeen, string? note)
     {
         if (UserId is not { } user)
             return Forbid();
@@ -192,7 +195,7 @@ public sealed class UIExchangePayPayoutsController(
         try
         {
             using var deadline = ExchangeDeadline();
-            outcome = await withdrawals.HappenedAsync(StoreId, user, rowId, Seen(seen), externalId ?? "", note, deadline.Token);
+            outcome = await withdrawals.HappenedAsync(StoreId, user, rowId, Seen(seen), externalId ?? "", differenceSeen, note, deadline.Token);
         }
         catch (OperationCanceledException ex) when (TimedOut(ex))
         {
@@ -203,6 +206,12 @@ public sealed class UIExchangePayPayoutsController(
             return await FollowUpAsync(rowId, NeedsWordText, _ => new PayoutFollowUpViewModel
             {
                 Seen = seen, NeedsWord = true, ExternalId = externalId?.Trim()
+            });
+        // The exchange lists the id for a withdrawal that differs from this one: shown, and decided with a box.
+        if (outcome.NeedsDifferenceBox && !differenceSeen)
+            return await FollowUpAsync(rowId, outcome.Refusal!, _ => new PayoutFollowUpViewModel
+            {
+                Seen = seen, NeedsDifferenceBox = true, ExternalId = externalId?.Trim(), Note = note
             });
         Report(outcome, "The withdrawal is settled as the exchange shows it.");
         return BackToWithdrawal(rowId);
@@ -254,7 +263,8 @@ public sealed class UIExchangePayPayoutsController(
             return await FollowUpAsync(rowId, outcome.Refusal!, model => new PayoutFollowUpViewModel
             {
                 Seen = seen, NeedsBalanceBox = true, FailedAtExchange = model.State != PayoutWithdrawalState.Unknown,
-                BalanceBefore = outcome.BalanceBefore, BalanceNow = outcome.BalanceNow
+                BalanceBefore = outcome.BalanceBefore, BalanceNow = outcome.BalanceNow, CreditedSince = outcome.CreditedSince,
+                DepositsUncounted = outcome.DepositsUncounted
             });
         Report(outcome, amount == 0m
             ? "The withdrawal is settled as one from which nothing left the account."
@@ -301,7 +311,8 @@ public sealed class UIExchangePayPayoutsController(
             return await FollowUpAsync(rowId, outcome.Refusal!, _ => new PayoutFollowUpViewModel
             {
                 Seen = seen, NeedsBalanceBox = true, FailedAtExchange = failedAtExchange,
-                BalanceBefore = outcome.BalanceBefore, BalanceNow = outcome.BalanceNow
+                BalanceBefore = outcome.BalanceBefore, BalanceNow = outcome.BalanceNow, CreditedSince = outcome.CreditedSince,
+                DepositsUncounted = outcome.DepositsUncounted
             });
         Report(outcome, failedAtExchange
             ? "The withdrawal is settled as failed at the exchange. Nothing left the account for it."
@@ -311,20 +322,9 @@ public sealed class UIExchangePayPayoutsController(
 
     // ---- Helpers --------------------------------------------------------------------------------------
 
-    private static DateTimeOffset Seen(long ticks) =>
-        ticks is > 0 and <= 3155378975999999999 ? new DateTimeOffset(ticks, TimeSpan.Zero) : DateTimeOffset.MinValue;
-
     /// <summary>A figure as a form carries it: digits with a point, whatever the language of the page.</summary>
     private static decimal? Figure(string? text) =>
         decimal.TryParse(text?.Trim(), NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var value) ? value : null;
-
-    private void Report(DecisionOutcome outcome, string done)
-    {
-        if (outcome.Written)
-            Success(StringLocalizer[done].Value);
-        else
-            Failure(StringLocalizer[outcome.Refusal!].Value);
-    }
 
     /// <summary>The withdrawal's page again, with the second form a decision asked for and its sentence above it.</summary>
     private async Task<IActionResult> FollowUpAsync(string rowId, string sentence, Func<PayoutWithdrawalViewModel, PayoutFollowUpViewModel> followUp)

@@ -26,8 +26,8 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
     private const string NobodyWaited = "No invoice that is open or still watched has used this account for this asset.";
 
     private static UIExchangePayDepositsController Controller(TestHost host, string store = Store, StoreData? data = null) =>
-        Pages.Arm(new UIExchangePayDepositsController(host.Deposits, host.Accounts, host.Reader, host.Invoices, host.Assets, host.Time,
-            new PlainLocalizer()), store, data);
+        Pages.Arm(new UIExchangePayDepositsController(host.DepositQueries, host.DepositDecisions, host.Accounts, host.Reader, host.Invoices, host.Assets, host.Time,
+            host.Names, new PlainLocalizer()), store, data);
 
     /// <summary>A store that has settings for the given assets.</summary>
     private static StoreData Accepting(params string[] assets)
@@ -45,6 +45,17 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         account.Exchange.Put(host.Deposit(id, amount, networkId: networkId, state: state));
         await host.Reader.ReadAsync(new HistoryRead(account.AccountKey, host.Now.AddMinutes(-5), host.Now, ["USDT"]));
         return await host.DepositAsync(id);
+    }
+
+    /// <summary>
+    /// The second step of crediting by hand as a person takes it: the page is asked for first, and the
+    /// confirmation carries what that page showed.
+    /// </summary>
+    private static async Task<IActionResult> ConfirmAsync(UIExchangePayDepositsController controller, TestHost host, string depositId,
+        string invoiceId)
+    {
+        var asked = Pages.Model<AssignDepositViewModel>(await Controller(host).Assign(depositId, invoiceId));
+        return await controller.Assign(depositId, invoiceId, true, asked.Shown);
     }
 
     /// <summary>A deposit the rules credited to an invoice that waited on the account.</summary>
@@ -142,7 +153,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         await StopWatchingAsync(host);
         var open = await StrayAsync(host, account, "dep-open");
         var aside = await StrayAsync(host, account, "dep-aside");
-        Assert.True(await host.Deposits.SetAsideAsync(Store, aside.Id, true));
+        Assert.True(await host.DepositDecisions.SetAsideAsync(Store, aside.Id, true));
 
         var toDecide = await ListAsync(host);
         var setAside = await ListAsync(host, "aside");
@@ -823,6 +834,60 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
     }
 
     [Fact]
+    public async Task A_list_longer_than_it_pages_ends_at_its_reach_and_says_how_to_see_older_deposits()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store);
+        var reach = ListPagerViewModel.Reach;
+        await SeedAsync(host, account, reach + 120, "long", (_, row) => row.SetAsideAt = row.FirstSeen);
+        static string Number(int value) => value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        var (model, page) = await BrowseAsync(host, "show=aside");
+        Assert.Equal((0, reach + 120, false), (model.Skip, model.Total, model.AtReach));
+        Assert.False(page.Has("#DepositsReach"));
+        // The page before the last one leads to the reach.
+        (model, page) = await BrowseAsync(host, $"show=aside&skip={reach - 50}");
+        Assert.Equal((reach - 50, false), (model.Skip, model.AtReach));
+        Assert.Equal(Number(reach), LinkOf(page, Next)["skip"]);
+
+        // An address that asks for a page further back is taken as the last page the list leads to. That
+        // page offers no "Next", which would lead to itself, and says how to see older deposits. It is
+        // the same for a list that was counted and for a narrowed one that was not.
+        foreach (var list in new[] { "show=aside", "show=aside&asset=USDT" })
+        foreach (var skip in new[] { reach, reach + 50, int.MaxValue })
+        {
+            (model, page) = await BrowseAsync(host, $"{list}&skip={skip}");
+            Assert.Equal((reach, 50, true), (model.Skip, model.Deposits.Count, model.AtReach));
+            Assert.Null(model.Total);
+            Assert.Equal("long-0120", Ids(model)[0]);
+            Assert.False(page.Has(Next));
+            Assert.Equal(Number(reach - 50), LinkOf(page, Prev)["skip"]);
+            Assert.Equal($"This list is paged through its newest {reach + 50} rows. Narrow it with the filters to see older ones.",
+                page.TextOf("#DepositsReach"));
+        }
+
+        // The page size counts from the same place, and the sentence names the last row the page shows.
+        (model, page) = await BrowseAsync(host, $"show=aside&skip={reach}&count=100");
+        Assert.Equal((reach, 100, true), (model.Skip, model.Deposits.Count, model.AtReach));
+        Assert.Equal($"This list is paged through its newest {reach + 100} rows. Narrow it with the filters to see older ones.",
+            page.TextOf("#DepositsReach"));
+
+        // The list ends on the page at its reach when no deposit is older than its rows: nothing to say.
+        (model, page) = await BrowseAsync(host, $"show=aside&skip={reach}&count=250");
+        Assert.Equal((reach, 120, false, reach + 120), (model.Skip, model.Deposits.Count, model.AtReach, model.Total));
+        Assert.False(page.Has("#DepositsReach"));
+        Assert.False(page.Has(Next));
+
+        // Narrowed to one deposit by its id the list is short again, and so is a list that never was long.
+        (model, page) = await BrowseAsync(host, $"show=aside&searchText=long-0001&skip={reach}");
+        Assert.Equal(("long-0001", false), (Assert.Single(Ids(model)), model.AtReach));
+        Assert.False(page.Has("#DepositsReach"));
+        (model, page) = await BrowseAsync(host, $"skip={int.MaxValue}");
+        Assert.Equal((0, 0, false), (model.Skip, model.Deposits.Count, model.AtReach));
+        Assert.False(page.Has("#DepositsReach"));
+    }
+
+    [Fact]
     public async Task A_narrowed_list_is_counted_where_that_is_cheap_and_paged_without_a_number_where_it_is_not()
     {
         await using var host = await TestHost.CreateAsync(database);
@@ -1398,7 +1463,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         var deposit = await StrayAsync(host, account, amount: 25.50m);
         var controller = Controller(host);
 
-        var result = await controller.Assign(deposit.Id, "inv-1", true);
+        var result = await ConfirmAsync(controller, host, deposit.Id, "inv-1");
 
         var redirect = Pages.Redirect(result, "Deposit");
         Assert.Equal(deposit.Id, redirect.RouteValues!["depositId"]);
@@ -1420,6 +1485,57 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         var page = await OpenAsync(host, deposit.Id);
         Assert.True(page.Deposit.HasOwner);
         Assert.False(page.CanAssign);
+    }
+
+    [Fact]
+    public async Task A_confirmation_that_does_not_carry_what_the_page_showed_shows_the_page_again_and_credits_nothing()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store);
+        var invoice = host.OpenInvoice(Store, "inv-1");
+        var deposit = await StrayAsync(host, account);
+        var first = Controller(host);
+        var firstResult = await first.Assign(deposit.Id, "inv-1");
+        var asked = Pages.Model<AssignDepositViewModel>(firstResult);
+        Assert.Equal("25 " + invoice.Stage, asked.Shown);
+        // The form that confirms posts back what the page showed.
+        var rendered = await ViewRenderer.Default.RenderAsync(first, nameof(UIExchangePayDepositsController.Assign), firstResult);
+        Assert.Equal(asked.Shown, rendered.Attribute("#ConfirmAssignForm input[name=shown]", "value"));
+        Assert.Equal("true", rendered.Attribute("#ConfirmAssignForm input[name=confirmed]", "value"));
+
+        // A request made up without the page, and requests that carry something else than the page showed.
+        foreach (var shown in new[] { null, "", "25", "24 " + asked.Stage, asked.Shown + " ", asked.Shown.ToLowerInvariant() })
+        {
+            var controller = Controller(host);
+            var again = await controller.Assign(deposit.Id, "inv-1", true, shown);
+            Assert.Equal("/Views/ExchangePay/AssignDeposit.cshtml", Pages.ViewName(again));
+            Assert.Equal(asked.Shown, Pages.Model<AssignDepositViewModel>(again).Shown);
+            Assert.Equal(AssignDepositViewModel.ChangedText, Pages.StatusText(controller));
+        }
+        Assert.Equal(0, host.Payments.AddCalls);
+        Assert.Null((await host.DepositAsync("dep-1")).InvoiceId);
+
+        // The exchange corrects the amount after the page was shown: the page comes again with the new one.
+        await using (var db = database.CreateContext())
+            Assert.Equal(1, await db.Deposits.Where(d => d.Id == deposit.Id).ExecuteUpdateAsync(s => s.SetProperty(d => d.Amount, 26m)));
+        var corrected = Controller(host);
+        var afterAmount = Pages.Model<AssignDepositViewModel>(await corrected.Assign(deposit.Id, "inv-1", true, asked.Shown));
+        Assert.Equal(26m, afterAmount.Deposit.Amount);
+        Assert.Equal(AssignDepositViewModel.ChangedText, Pages.StatusText(corrected));
+        // The invoice expires after that page was shown: the same.
+        host.Invoices.Set(invoice with { Stage = InvoiceStage.Expired });
+        var expired = Controller(host);
+        var afterStage = Pages.Model<AssignDepositViewModel>(await expired.Assign(deposit.Id, "inv-1", true, afterAmount.Shown));
+        Assert.Equal(InvoiceStage.Expired, afterStage.Stage);
+        Assert.Equal(AssignDepositViewModel.ChangedText, Pages.StatusText(expired));
+        Assert.Equal(0, host.Payments.AddCalls);
+        Assert.Null((await host.DepositAsync("dep-1")).InvoiceId);
+
+        // Confirmed as the page shows it now, the deposit is credited.
+        var confirmed = Controller(host);
+        Pages.Redirect(await confirmed.Assign(deposit.Id, "inv-1", true, afterStage.Shown), "Deposit");
+        Assert.Equal("26 USDT was credited to invoice inv-1.", Pages.StatusText(confirmed));
+        Assert.Equal("inv-1", (await host.DepositAsync("dep-1")).InvoiceId);
     }
 
     [Fact]
@@ -1465,7 +1581,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         host.Payments.UnavailableInvoices.Add("inv-1");
         var controller = Controller(host);
 
-        Pages.Redirect(await controller.Assign(deposit.Id, "inv-1", true), "Deposit");
+        Pages.Redirect(await ConfirmAsync(controller, host, deposit.Id, "inv-1"), "Deposit");
 
         Assert.Equal("The deposit was not credited: Invoice inv-1 can't take the payment: it no longer exists, or it can no longer be paid with USDT through ExchangePay.",
             Pages.StatusText(controller));
@@ -1485,7 +1601,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         host.Payments.Failure = new InvalidOperationException("The database is not reachable.");
         var controller = Controller(host);
 
-        Pages.Redirect(await controller.Assign(deposit.Id, "inv-1", true), "Deposit");
+        Pages.Redirect(await ConfirmAsync(controller, host, deposit.Id, "inv-1"), "Deposit");
 
         host.Payments.Failure = null;
         Assert.Equal("The deposit of 25 USDT belongs to invoice inv-1 now, but its payment is not on record: writing it to the invoice, or noting it on the deposit, failed with an error on this server. The deposit stays with the invoice. This page shows where its payment stands.",
@@ -1509,7 +1625,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         var deposit = await StrayAsync(host, account);
         // Another server process saves that the exchange took the deposit back, right after the deposit
         // became the invoice's and before its payment is written.
-        stepped.AfterNextStatement(text => text.Contains("\"AssignedManually\"", StringComparison.Ordinal), async () =>
+        stepped.AfterNextCommitOf(text => text.Contains("\"AssignedManually\"", StringComparison.Ordinal), async () =>
         {
             await using var db = database.CreateContext();
             Assert.Equal(1, await db.Deposits.Where(d => d.Id == deposit.Id)
@@ -1517,7 +1633,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         });
         var controller = Controller(host);
 
-        Pages.Redirect(await controller.Assign(deposit.Id, "inv-1", true), "Deposit");
+        Pages.Redirect(await ConfirmAsync(controller, host, deposit.Id, "inv-1"), "Deposit");
 
         Assert.Equal("The exchange rejected or returned the deposit while it was being credited. It belongs to invoice inv-1 now as a payment that does not count. Nothing was credited.",
             Pages.Warning(controller));
@@ -1578,7 +1694,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal("The deposit was read again from \"Main account\".", Pages.StatusText(controller));
         Assert.Equal(before + 1, Reads(account));
         var query = account.Exchange.DepositQueries[^1];
-        Assert.Equal(deposit.Timestamp - DepositAttributor.ClockSkew - DepositWatcher.HistoryMargin, query.From);
+        Assert.Equal(deposit.Timestamp - DepositAttributor.ClockSkew - HistoryRead.Margin, query.From);
         Assert.Equal(host.Now, query.To);
         Assert.Equal(["USDT"], query.Assets!.ToArray());
         var row = await host.DepositAsync("dep-1");
@@ -1591,7 +1707,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
 
         // Now the person's decision goes through.
         var assign = Controller(host);
-        Pages.Redirect(await assign.Assign(deposit.Id, "inv-1", true), "Deposit");
+        Pages.Redirect(await ConfirmAsync(assign, host, deposit.Id, "inv-1"), "Deposit");
         Assert.Equal("25 USDT was credited to invoice inv-1.", Pages.StatusText(assign));
     }
 
@@ -1611,6 +1727,71 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         var row = await host.DepositAsync("dep-1");
         Assert.Equal(DepositState.Pending, row.State);
         Assert.Equal(deposit.LastSeen, row.LastSeen);
+    }
+
+    [Theory]
+    [InlineData(DepositState.Settled)]
+    [InlineData(DepositState.Failed)]
+    [InlineData(DepositState.Pending)]
+    public async Task Reading_again_a_deposit_nothing_changed_about_notes_that_the_exchange_returned_it(DepositState state)
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store, label: "Main account");
+        var deposit = await StrayAsync(host, account, state: state);
+        // A few minutes later: a read by itself would leave a finished deposit's time as it is.
+        host.Advance(TimeSpan.FromMinutes(5));
+        await host.Reader.ReadAsync(new HistoryRead(account.AccountKey, host.Now.AddMinutes(-10), host.Now, ["USDT"]));
+        Assert.Equal(DepositService.IsFinal(state) ? deposit.LastSeen : host.Now, (await host.DepositAsync("dep-1")).LastSeen);
+        host.Advance(TimeSpan.FromMinutes(5));
+        var controller = Controller(host);
+
+        Pages.Redirect(await controller.ReadAgain(deposit.Id), "Deposit");
+
+        Assert.Equal("The deposit was read again from \"Main account\".", Pages.StatusText(controller));
+        var row = await host.DepositAsync("dep-1");
+        Assert.Equal((state, host.Now), (row.State, row.LastSeen));
+    }
+
+    [Fact]
+    public async Task Reading_again_says_when_the_exchange_no_longer_returns_a_finished_deposit()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store, label: "Main account");
+        var deposit = await StrayAsync(host, account);
+        var other = await StrayAsync(host, account, "dep-2");
+        host.Advance(DepositService.LastSeenStep + DepositService.LastSeenStep);
+        account.Exchange.Forget("dep-1");
+        var controller = Controller(host);
+
+        Pages.Redirect(await controller.ReadAgain(deposit.Id), "Deposit");
+
+        Assert.Equal("\"Main account\" did not return this deposit, so this read changed nothing about it.", Pages.Warning(controller));
+        Assert.Equal(deposit.LastSeen, (await host.DepositAsync("dep-1")).LastSeen);
+        // The read returned the other one, and acted on it as every read does.
+        Assert.Equal(host.Now, (await host.DepositAsync("dep-2")).LastSeen);
+        Assert.NotEqual(other.LastSeen, host.Now);
+    }
+
+    [Fact]
+    public async Task The_page_of_a_finished_deposit_says_how_often_its_last_read_is_written()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store, label: "Main account");
+        var finished = await StrayAsync(host, account);
+        var waiting = await StrayAsync(host, account, "dep-2", state: DepositState.Pending);
+
+        var page = await RenderAsync(host, finished.Id);
+        var other = await RenderAsync(host, waiting.Id);
+
+        Assert.Equal("The exchange has finished this deposit. While nothing about it changes, this time is written at most every 60 minutes, however often the account is read.",
+            page.TextOf(".deposit-last-read-note"));
+        Assert.False(other.Has(".deposit-last-read-note"));
+    }
+
+    private static async Task<RenderedView> RenderAsync(TestHost host, string depositId)
+    {
+        var controller = Controller(host);
+        return await ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePayDepositsController.Deposit), await controller.Deposit(depositId));
     }
 
     [Fact]
@@ -1721,7 +1902,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.False(page.Deposit.HasPayment);
         Assert.True(page.Deposit.PaymentMissing);
         Assert.True(page.CanWritePayment);
-        Assert.Equal(new DepositOutlook(DepositNeed.Payment, deposit.FirstSeen + DepositWatcher.FollowLimit, false, null), page.Deposit.Outlook);
+        Assert.Equal(new DepositOutlook(DepositNeed.Payment, deposit.FirstSeen + DepositFollowPolicy.FollowLimit, false, null), page.Deposit.Outlook);
         // The payment is written from what is stored, so the page does not offer to ask the exchange.
         Assert.True(page.CanRead);
         Assert.False(page.OffersRead);
@@ -1732,7 +1913,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.Empty(host.Payments.Payments);
 
         // Once the server no longer tries by itself the page says so, and the button stays.
-        host.Time.Now = deposit.FirstSeen + DepositWatcher.FollowLimit;
+        host.Time.Now = deposit.FirstSeen + DepositFollowPolicy.FollowLimit;
         var later = await OpenAsync(host, deposit.Id);
         Assert.Equal(new DepositOutlook(DepositNeed.Payment, null, false, DepositLeftAlone.FirstReadTooLongAgo), later.Deposit.Outlook);
         Assert.False(later.Deposit.Outlook.ByItself);
@@ -1778,7 +1959,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         var deposit = await OwedAsync(host, account, "inv-1", "dep-1");
         await StopWatchingAsync(host);
         // Long after the server stopped trying by itself.
-        host.Advance(DepositWatcher.FollowLimit + TimeSpan.FromDays(30));
+        host.Advance(DepositFollowPolicy.FollowLimit + TimeSpan.FromDays(30));
         Assert.Equal(0, await host.WatchAsync());
         Assert.Empty(host.Payments.Payments);
         var reads = Reads(account);
@@ -1816,7 +1997,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         var account = await host.AddAccountAsync(Store);
         var deposit = await OwedAsync(host, account, "inv-1", "dep-1", DepositState.Failed);
         await StopWatchingAsync(host);
-        host.Advance(DepositWatcher.FollowLimit);
+        host.Advance(DepositFollowPolicy.FollowLimit);
         Assert.True((await OpenAsync(host, deposit.Id)).CanWritePayment);
         var controller = Controller(host);
 
@@ -1844,7 +2025,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.False(page.CanWritePayment);
         // What the page offers instead: asking the exchange, which writes the payment with what it says now.
         // The server asks by itself too, for as long as it follows the deposit.
-        Assert.Equal(new DepositOutlook(DepositNeed.Read, deposit.FirstSeen + DepositWatcher.FollowLimit, false, null), page.Deposit.Outlook);
+        Assert.Equal(new DepositOutlook(DepositNeed.Read, deposit.FirstSeen + DepositFollowPolicy.FollowLimit, false, null), page.Deposit.Outlook);
         Assert.True(page.OffersRead);
         var controller = Controller(host);
         Pages.Redirect(await controller.WritePayment(deposit.Id), "Deposit");
@@ -1984,7 +2165,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         }
         else
         {
-            Assert.Equal(new DepositOutlook(DepositNeed.Read, deposit.FirstSeen + DepositWatcher.FollowLimit, false, null), page.Deposit.Outlook);
+            Assert.Equal(new DepositOutlook(DepositNeed.Read, deposit.FirstSeen + DepositFollowPolicy.FollowLimit, false, null), page.Deposit.Outlook);
             Assert.True(page.OffersRead);
         }
     }
@@ -2000,13 +2181,13 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         // finished, and the payment on the invoice still waits.
         account.Exchange.Put(host.Deposit("dep-1", 40m, state: DepositState.Failed, timestamp: deposit.Timestamp));
         host.Payments.Failure = new InvalidOperationException("The database is not available.");
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         await host.WatchAsync();
         var stored = await host.DepositAsync("dep-1");
         Assert.Equal(DepositState.Failed, stored.State);
         Assert.Equal("Processing", stored.PaymentStatus);
         // The fault outlasts the time the server follows the deposit by itself.
-        host.Time.Now = deposit.FirstSeen + DepositWatcher.FollowLimit;
+        host.Time.Now = deposit.FirstSeen + DepositFollowPolicy.FollowLimit;
         Assert.Equal(0, await host.WatchAsync());
 
         var page = await OpenAsync(host, deposit.Id);
@@ -2075,7 +2256,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         account.Exchange.BeforeRead = async (_, _) =>
         {
             account.Exchange.BeforeRead = null;
-            Assert.True((await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1")).Ok);
+            Assert.True((await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1")).Ok);
         };
         host.Advance(TimeSpan.FromMinutes(1));
         var controller = Controller(host);
@@ -2096,7 +2277,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         var deposit = await StrayAsync(host, account);
         // The deposit is credited by hand between this request reading it and setting it aside.
         stepped.BeforeNextStatement(text => text.Contains("\"SetAsideAt\"", StringComparison.Ordinal), async () =>
-            Assert.True((await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1")).Ok));
+            Assert.True((await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1")).Ok));
         var controller = Controller(host);
 
         Pages.Redirect(await controller.SetAside(deposit.Id, true), "Deposit");
@@ -2126,7 +2307,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         host.Payments.Failure = new InvalidOperationException("The database is not available.");
         // The exchange takes one deposit back: it is finished, and its payment still waits on the invoice.
         account.Exchange.Put(host.Deposit("dep-turned", 40m, state: DepositState.Failed, timestamp: turned.Timestamp));
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         await host.WatchAsync();
         await CreditedAsync(host, account, "inv-pending", "dep-pending", DepositState.Pending);
         await StopWatchingAsync(host);
@@ -2145,7 +2326,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal("dep-unwritten", owed.ExchangeDepositId);
         Assert.Equal("inv-unwritten", owed.InvoiceId);
         Assert.True(owed.PaymentMissing);
-        Assert.Equal(new DepositOutlook(DepositNeed.Payment, owed.FirstSeen + DepositWatcher.FollowLimit, false, null), owed.Outlook);
+        Assert.Equal(new DepositOutlook(DepositNeed.Payment, owed.FirstSeen + DepositFollowPolicy.FollowLimit, false, null), owed.Outlook);
         Assert.Equal(DepositLists.Unfinished, unfinished.Show);
         Assert.True(unfinished.SaysWhatTheServerDoes);
         var waiting = unfinished.Deposits.ToDictionary(d => d.ExchangeDepositId);
@@ -2158,7 +2339,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal(RecordedPaymentStatus.Processing, waiting["dep-unfinished"].PaymentStatus);
         Assert.False(waiting["dep-unfinished"].PaymentOutOfLine);
         Assert.All(unfinished.Deposits, d =>
-            Assert.Equal(new DepositOutlook(DepositNeed.Read, d.FirstSeen + DepositWatcher.FollowLimit, false, null), d.Outlook));
+            Assert.Equal(new DepositOutlook(DepositNeed.Read, d.FirstSeen + DepositFollowPolicy.FollowLimit, false, null), d.Outlook));
         // Both are parts of the list of deposits with an invoice, and every list's page counts all five.
         Assert.False(withInvoice.SaysWhatTheServerDoes);
         Assert.Equal(["dep-paid", "dep-pending", "dep-turned", "dep-unfinished", "dep-unwritten"], withInvoice.Deposits.Select(d => d.ExchangeDepositId).Order());
@@ -2169,7 +2350,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
 
         // Two weeks after the last of them was first read the server does nothing about any of them by
         // itself. They are still listed, each with the reason.
-        host.Time.Now = (await host.AllDepositsAsync()).Max(d => d.FirstSeen) + DepositWatcher.FollowLimit;
+        host.Time.Now = (await host.AllDepositsAsync()).Max(d => d.FirstSeen) + DepositFollowPolicy.FollowLimit;
         Assert.Equal(0, await host.WatchAsync());
         Assert.Equal(3, host.Payments.Payments.Count);
 
@@ -2208,7 +2389,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         await StopWatchingAsync(host);
         Assert.NotNull(Assert.Single((await ListAsync(host, "unfinished")).Deposits).Outlook.Until);
 
-        await host.Accounts.MarkErrorAsync(account.Id, "The key was refused.", true);
+        await host.AccountMarks.MarkErrorAsync(account.Id, "The key was refused.", true);
 
         var row = Assert.Single((await ListAsync(host, "unfinished")).Deposits);
         Assert.Equal(new DepositOutlook(DepositNeed.Read, null, false, DepositLeftAlone.NoWorkingKey), row.Outlook);
@@ -2222,7 +2403,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         var account = await host.AddAccountAsync(Store);
         var deposit = await OwedAsync(host, account, "inv-1", "dep-1");
         // The invoice is still watched when the time for the server's own tries is over.
-        host.Time.Now = deposit.FirstSeen + DepositWatcher.FollowLimit;
+        host.Time.Now = deposit.FirstSeen + DepositFollowPolicy.FollowLimit;
         await using (var db = database.CreateContext())
             await db.Reservations.ExecuteUpdateAsync(s => s.SetProperty(r => r.LateUntil, host.Now.AddDays(1)));
 
@@ -2231,7 +2412,7 @@ public sealed class DepositsPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal(new DepositOutlook(DepositNeed.Payment, null, true, DepositLeftAlone.FirstReadTooLongAgo), row.Outlook);
         Assert.True(row.Outlook.ByItself);
         // And that read does write the payment.
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         await host.WatchAsync();
         Assert.Equal("inv-1", host.Payments.Single().InvoiceId);
         Assert.Empty((await ListAsync(host, "unwritten")).Deposits);

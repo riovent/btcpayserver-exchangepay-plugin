@@ -188,7 +188,7 @@ public sealed class PushHubTests(TestDatabase database) : IClassFixture<TestData
         await using var host = await PushingHostAsync();
         var account = await host.AddAccountAsync(Store);
         await host.ReserveAsync(Store, "inv-1");
-        await host.Accounts.MarkErrorAsync(account.View.Id, "The exchange rejected the API key.", authenticationFailed: true);
+        await host.AccountMarks.MarkErrorAsync(account.View.Id, "The exchange rejected the API key.", authenticationFailed: true);
 
         await host.PushHub.SyncAsync();
 
@@ -282,7 +282,7 @@ public sealed class PushHubTests(TestDatabase database) : IClassFixture<TestData
         Assert.Equal(older.ApiKey, factory.Requests.Last().Options.Credentials.ApiKey);
 
         // The older one's key is rejected: the connection moves to the key that works.
-        await host.Accounts.MarkErrorAsync(older.View.Id, "The exchange rejected the API key.", authenticationFailed: true);
+        await host.AccountMarks.MarkErrorAsync(older.View.Id, "The exchange rejected the API key.", authenticationFailed: true);
         await host.PushHub.SyncAsync();
         Assert.Equal(2, factory.Calls);
         Assert.Equal(newer.ApiKey, factory.Requests.Last().Options.Credentials.ApiKey);
@@ -341,13 +341,13 @@ public sealed class PushHubTests(TestDatabase database) : IClassFixture<TestData
 
         Assert.Equal(1, await host.WatchAsync());
         Assert.Equal(0, await host.WatchAsync());
-        host.Advance(PushHub.FollowUpDelay - Second);
+        host.Advance(DepositFollowPolicy.FollowUpDelay - Second);
         Assert.Equal(0, await host.WatchAsync());
         host.Advance(Second);
         Assert.Equal(1, await host.WatchAsync());
         Assert.Equal(0, await host.WatchAsync());
         Assert.Equal(reads + 2, Reads(account));
-        Assert.Equal(TimeSpan.FromSeconds(5), PushHub.FollowUpDelay);
+        Assert.Equal(TimeSpan.FromSeconds(5), DepositFollowPolicy.FollowUpDelay);
 
         await host.PushHub.StopAllAsync();
     }
@@ -366,7 +366,7 @@ public sealed class PushHubTests(TestDatabase database) : IClassFixture<TestData
         await client.SendAsync(DepositHint.Reconnected);
 
         Assert.Equal(1, await host.WatchAsync());
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         Assert.Equal(0, await host.WatchAsync());
         Assert.Equal(reads + 1, Reads(account));
 
@@ -413,7 +413,7 @@ public sealed class PushHubTests(TestDatabase database) : IClassFixture<TestData
 
         Assert.Equal(1, await host.WatchAsync());
         Assert.Equal(0, await host.WatchAsync());
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         Assert.Equal(1, await host.WatchAsync());
         Assert.Equal(0, await host.WatchAsync());
         Assert.Equal(reads + 2, Reads(account));
@@ -436,7 +436,7 @@ public sealed class PushHubTests(TestDatabase database) : IClassFixture<TestData
         // The exchange pushes the whole record, but its history does not list the deposit.
         await client.SendAsync(new DepositHint("USDT", deposit));
         Assert.Equal(1, await host.WatchAsync());
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         Assert.Equal(1, await host.WatchAsync());
 
         Assert.Empty(await host.AllDepositsAsync());
@@ -447,7 +447,7 @@ public sealed class PushHubTests(TestDatabase database) : IClassFixture<TestData
         await client.SendAsync(new DepositHint("USDT", deposit));
         await client.SendAsync(new DepositHint("USDT", deposit));
         Assert.Equal(1, await host.WatchAsync());
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         Assert.Equal(1, await host.WatchAsync());
 
         Assert.Single(await host.AllDepositsAsync());
@@ -480,7 +480,7 @@ public sealed class PushHubTests(TestDatabase database) : IClassFixture<TestData
         await client.SendAsync(new DepositHint("USDT"));
 
         Assert.Equal(0, await host.WatchAsync());
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         Assert.Equal(0, await host.WatchAsync());
         Assert.Equal(reads, Reads(account));
 
@@ -1237,7 +1237,7 @@ public sealed class PushHubTests(TestDatabase database) : IClassFixture<TestData
         Assert.Equal(new PushSnapshot(PushPhase.Running, 0, null), host.PushHub.Snapshot(key));
         // The connect is one reason to read, the message another with its follow-up.
         Assert.Equal(1, await host.WatchAsync());
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         Assert.Equal(1, await host.WatchAsync());
         Assert.Equal(reads + 2, Reads(account));
 

@@ -249,6 +249,13 @@ public class CoinbaseClientTests
         var catalogue = http.Requests[2];
         Assert.Equal("https://api.exchange.coinbase.com/currencies", catalogue.Uri.ToString());
         Assert.False(catalogue.Headers.ContainsKey("Authorization"));
+
+        // Each network carries the asset's name as Coinbase words it, and the network's own name.
+        Assert.All(usdt.Values, n => Assert.Equal("Tether", n.AssetName));
+        Assert.All(usdc.Values, n => Assert.Equal("USDC", n.AssetName));
+        Assert.Equal("Bitcoin", networks.Single(n => n.Asset == "BTC").AssetName);
+        Assert.Equal("Avalanche C-Chain", usdc["avalanche-c"].ChainName);
+        Assert.Equal("Tempo", usdt["x-tempo"].ChainName);
     }
 
     // The example of Coinbase's reference for a new address.
@@ -426,6 +433,34 @@ public class CoinbaseClientTests
         var http = new FakeHttp();
         await Assert.ThrowsAsync<ArgumentException>(() => Create(http).GetDepositsAsync(new DepositQuery { From = Now.AddHours(-1), To = Now }));
         Assert.Empty(http.Requests);
+    }
+
+    [Fact]
+    public async Task A_transaction_list_that_does_not_end_is_given_up()
+    {
+        var http = Path(new FakeHttp(), "/v2/accounts/BTC", $$"""{"data":{{Account("acct-btc", "BTC")}}}""");
+        // Every page names a next one with a cursor that was not seen before, and stays inside the range.
+        var page = 0;
+        http.On(r =>
+        {
+            if (r.RequestUri!.AbsolutePath != "/v2/accounts/acct-btc/transactions")
+                return null;
+            page++;
+            return $$"""
+                {"pagination":{"limit":100,"order":"desc","next_uri":"/v2/accounts/acct-btc/transactions?limit=100&order=desc&starting_after=tx-{{page}}"},
+                 "data":[{{Tx($"tx-{page}", "receive", "completed", "1", "2026-12-12T11:30:00Z", """{"status":"confirmed"}""")}}]}
+                """;
+        });
+
+        var ex = await Assert.ThrowsAsync<ExchangeApiException>(() =>
+            Create(http).GetDepositsAsync(new DepositQuery { From = Now.AddHours(-1), To = Now, Assets = ["BTC"] }));
+
+        var most = Exchanges.ExchangeClientBase.MaxPagesOf(CoinbaseClient.PageSize);
+        Assert.Equal(ExchangeKind.Coinbase, ex.Exchange);
+        Assert.EndsWith($": The list did not end within {most} pages, so it could not be read to its end.", ex.Message);
+        // What was read so far is not handed out as the history, and a list cut short proves nothing.
+        Assert.True(ex.OutcomeUnknown);
+        Assert.Equal(most, http.Requests.Count(r => r.Uri.AbsolutePath == "/v2/accounts/acct-btc/transactions"));
     }
 
     [Fact]

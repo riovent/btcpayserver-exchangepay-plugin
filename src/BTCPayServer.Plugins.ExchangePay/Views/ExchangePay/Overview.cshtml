@@ -1,6 +1,5 @@
 @using System.Globalization
 @using BTCPayServer.Plugins.ExchangePay.Controllers
-@using BTCPayServer.Plugins.ExchangePay.Hosting
 @using BTCPayServer.Plugins.ExchangePay.Rates
 @using BTCPayServer.Plugins.ExchangePay.Services
 @using ExchangePay.Core
@@ -37,7 +36,7 @@
         var decimals = 4;
         for (var scaled = value; scaled > 0m && scaled < 10m && decimals < 28; scaled *= 10m)
             decimals++;
-        return Math.Round(value, decimals).ToString("0.############################", CultureInfo.InvariantCulture);
+        return Digits.Plain(Math.Round(value, decimals));
     }
 
     string Amount(decimal value) => DepositText.Amount(value);
@@ -134,7 +133,7 @@ else
     {
         <p id="UnwrittenDeposits">
             <a asp-controller="UIExchangePayDeposits" asp-action="Deposits" asp-route-storeId="@Model.StoreId" asp-route-show="@DepositLists.Unwritten">@StringLocalizer["{0} deposit(s) of an invoice wait for their payment", deposits.Unwritten]</a>:
-            <span>@StringLocalizer["such a deposit is final at the exchange, and this server has no record of its payment on the invoice. The payment is written from what is stored: the server tries that by itself during the {0} days after it first read the deposit, and the deposit's page offers it at any time.", DepositWatcher.FollowLimit.Days]</span>
+            <span>@StringLocalizer["such a deposit is final at the exchange, and this server has no record of its payment on the invoice. The payment is written from what is stored: the server tries that by itself during the {0} days after it first read the deposit, and the deposit's page offers it at any time.", DepositFollowPolicy.FollowLimit.Days]</span>
             @if (deposits.UnwrittenLeftAlone > 0)
             {
                 <span class="text-warning" id="UnwrittenLeftAlone">@StringLocalizer["For {0} of them that time is over. A read of the account for an invoice that can be paid there still tries when it returns such a deposit. Otherwise the payment is written only when you open the deposit and write it there.", deposits.UnwrittenLeftAlone]</span>
@@ -145,7 +144,7 @@ else
     {
         <p id="UnfinishedDeposits">
             <a href="#UnfinishedRows">@StringLocalizer["{0} deposit(s) of an invoice wait for an answer of the exchange", deposits.Unfinished]</a>:
-            <span>@StringLocalizer["what the invoice gets for such a deposit can still change, because the exchange had not finished the deposit when it was last read, or the payment on record is not the one that the exchange's last answer calls for. Only a read of the account that returns the deposit changes what is recorded. The server makes such a read about every {0} minutes during the {1} days after it first read the deposit, as long as the exchange dates the deposit within the last {2} days and a key of the account works.", (int)DepositWatcher.FollowInterval.TotalMinutes, DepositWatcher.FollowLimit.Days, DepositWatcher.FollowReach.Days]</span>
+            <span>@StringLocalizer["what the invoice gets for such a deposit can still change, because the exchange had not finished the deposit when it was last read, or the payment on record is not the one that the exchange's last answer calls for. Only a read of the account that returns the deposit changes what is recorded. The server makes such a read about every {0} minutes during the {1} days after it first read the deposit, as long as the exchange dates the deposit within the last {2} days and a key of the account works.", (int)DepositFollowPolicy.FollowInterval.TotalMinutes, DepositFollowPolicy.FollowLimit.Days, DepositFollowPolicy.FollowReach.Days]</span>
             @if (deposits.NotFollowed > 0)
             {
                 <span class="text-warning" id="NotFollowed">@StringLocalizer["For {0} of them the server makes no such read any more. A read of the account for an invoice that can be paid there still asks about such a deposit when it reaches back to it. Each of them can be read again on its own page while the store has the account with a working key.", deposits.NotFollowed]</span>
@@ -561,6 +560,11 @@ else
             <span text-translate="true">An invoice holds the asset on every network of its account.</span>
         }
         @* A claim keeps the shape it was made with: the amount or every amount, one network or all of them. *@
+        @if (load.OwnRules)
+        {
+            <span id="OwnRulesLine" text-translate="true">This is the store's rule. An exchange or an account has one of its own, which holds for it instead.</span>
+            <a asp-controller="UIExchangePayOwnSettings" asp-action="OwnSettings" asp-route-storeId="@Model.StoreId" id="OwnRulesLink" text-translate="true">Settings per exchange and account</a>
+        }
         <span text-translate="true">An invoice that was created before these settings were changed holds its account the way they said then.</span>
         <a asp-controller="UIExchangePaySettings" asp-action="Settings" asp-route-storeId="@Model.StoreId" text-translate="true">Change this in the settings</a>
     </p>
@@ -633,14 +637,14 @@ else
                     @if (exactAmounts && asset.HighestStep is { } step)
                     {
                         <span data-step="@step">
-                            <span>@StringLocalizer["Invoices that ask for the same amount at the same time are told apart by a slightly higher amount, one step each. The furthest an invoice that waits now was moved is step {0} of {1}.", step, load.MaxAmountSlots]</span>
+                            <span>@StringLocalizer["Invoices that ask for the same amount at the same time are told apart by a slightly higher amount, one step each. The furthest an invoice that waits now was moved is step {0} of {1}.", step, asset.MaxAmountSlots]</span>
                             @if (asset.SeveralNetworks)
                             {
-                                <span>@StringLocalizer["A payer whose invoice would need a step beyond {0} is told that all accounts are busy.", load.MaxAmountSlots]</span>
+                                <span>@StringLocalizer["A payer whose invoice would need a step beyond {0} is told that all accounts are busy.", asset.MaxAmountSlots]</span>
                             }
                             else
                             {
-                                <span>@StringLocalizer["A payer whose invoice would need a step beyond {0} gets no address to pay to.", load.MaxAmountSlots]</span>
+                                <span>@StringLocalizer["A payer whose invoice would need a step beyond {0} gets no address to pay to.", asset.MaxAmountSlots]</span>
                             }
                         </span>
                     }

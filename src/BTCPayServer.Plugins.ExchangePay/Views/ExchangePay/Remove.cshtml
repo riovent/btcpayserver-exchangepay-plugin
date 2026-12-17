@@ -1,0 +1,106 @@
+@using BTCPayServer.Plugins.ExchangePay.Services
+@model RemovalPageViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Remove ExchangePay from this server"]).SetCategory(WellKnownCategories.Server));
+    var preview = Model.Preview;
+    var btcpay = preview.BTCPay;
+}
+
+<div class="sticky-header align-items-start">
+    <div class="d-flex flex-column gap-1 flex-grow-1">
+        <h2 class="mb-0">@ViewData["Title"]</h2>
+        <p class="text-secondary mb-0" text-translate="true">Takes everything the plugin keeps on this server away, for every store. It cannot be undone.</p>
+    </div>
+</div>
+<partial name="_StatusMessage" />
+
+<div class="row">
+    <div class="col-xl-8 col-xxl-constrain">
+        @foreach (var error in Model.Errors)
+        {
+            <div class="alert alert-danger" role="alert" data-removal-error>@error</div>
+        }
+
+        <p id="RemovalWhy" text-translate="true">BTCPay Server's own "Uninstall" only takes the plugin's files away and leaves its data in the database. Use this page first, while the plugin is still installed. When it has finished, it tells BTCPay Server to uninstall the plugin at its next start.</p>
+
+        <h3 class="h5 mt-4" text-translate="true">What is removed</h3>
+        <ul id="RemovalRemoves">
+            <li id="RemovesTables">@StringLocalizer["The plugin's own tables with everything in them: {0} exchange accounts with their API keys, {1} deposits, the settlement ledger, the payout withdrawals and every setting of every store.", preview.Accounts, preview.Deposits]</li>
+            <li id="RemovesStores">@StringLocalizer["The plugin's payment methods, their limits and its rate sources in the settings of {0} stores.", btcpay.Stores]
+                @if (btcpay.TemplateNamesPlugin)
+                {
+                    <span id="RemovesTemplate" text-translate="true">The settings new stores start with name the plugin too, and are cleaned as well.</span>
+                }
+            </li>
+            <li id="RemovesPrompts">@StringLocalizer["The plugin's part of {0} invoices, wherever no payment came in through it.", btcpay.Invoices]</li>
+            <li id="RemovesPayouts">@StringLocalizer["{0} payouts through the plugin that wait to be approved or paid are cancelled. They can be claimed again another way.", btcpay.PayoutsWaiting]</li>
+        </ul>
+
+        <h3 class="h5 mt-4" text-translate="true">What stays</h3>
+        <ul id="RemovalKeeps">
+            <li id="KeepsPayments">@StringLocalizer["{0} payments that came in through the plugin, with their invoices. They are BTCPay Server's own records of money received. Each keeps the exchange account's name, the deposit's number at the exchange and the transaction it came with.", btcpay.Payments]</li>
+            <li id="KeepsPayouts">@StringLocalizer["{0} payouts that were paid through the plugin, with their proofs.", btcpay.PayoutsCompleted]</li>
+            <li id="KeepsLogs" text-translate="true">What the invoices' own logs say about the plugin, and the addresses an invoice can be searched by.</li>
+            @if (btcpay.StoresWithOwnScript > 0)
+            {
+                <li id="KeepsScripts">@StringLocalizer["{0} stores wrote a rate script of their own that names a rate source of the plugin. A script is the store's own text and is not changed: take the source out of it by hand, or the store gets no rate from it.", btcpay.StoresWithOwnScript]</li>
+            }
+        </ul>
+
+        @if (preview.InTheWay)
+        {
+            <div class="alert alert-warning" role="alert" id="RemovalInTheWay">
+                <h3 class="h5 alert-heading" text-translate="true">Still under way</h3>
+                <p text-translate="true">The removal cuts these off. Better let them end first, and come back.</p>
+                <ul class="mb-0">
+                    @if (btcpay.OpenInvoices > 0)
+                    {
+                        <li id="WayOpenInvoices">@StringLocalizer["{0} open invoices show a payer a deposit address. Whoever pays to it afterwards is not credited.", btcpay.OpenInvoices]</li>
+                    }
+                    @if (btcpay.UnsettledPayments > 0)
+                    {
+                        <li id="WayUnsettled">@StringLocalizer["{0} payments are not final at the exchange yet. Nobody makes them final in BTCPay Server afterwards.", btcpay.UnsettledPayments]</li>
+                    }
+                    @if (btcpay.PayoutsWaiting > 0)
+                    {
+                        <li id="WayPayoutsWaiting">@StringLocalizer["{0} payouts wait to be approved or paid. They are cancelled.", btcpay.PayoutsWaiting]</li>
+                    }
+                    @if (btcpay.PayoutsInProgress > 0)
+                    {
+                        <li id="WayPayoutsInProgress">@StringLocalizer["{0} payouts are being paid. They stay \"in progress\", and nobody marks them as paid afterwards.", btcpay.PayoutsInProgress]</li>
+                    }
+                    @if (preview.OpenRuns > 0)
+                    {
+                        <li id="WayRuns">@StringLocalizer["{0} settlement runs have not ended. What they still had to sell or send stays on the exchange accounts.", preview.OpenRuns]</li>
+                    }
+                    @if (preview.OpenWithdrawals > 0)
+                    {
+                        <li id="WayWithdrawals">@StringLocalizer["{0} withdrawals for payouts have not ended. Whether the exchange sent them is not read any more.", preview.OpenWithdrawals]</li>
+                    }
+                </ul>
+            </div>
+        }
+
+        @if (preview.UninstallQueued)
+        {
+            <p class="text-secondary" id="UninstallAlreadyQueued" text-translate="true">BTCPay Server already has the order to uninstall the plugin at its next start.</p>
+        }
+
+        <form method="post" asp-action="Remove" autocomplete="off" id="RemovalForm" class="mt-4">
+            @if (preview.InTheWay)
+            {
+                <div class="form-group">
+                    <label class="d-flex align-items-center mb-0">
+                        <input id="Anyway" name="Anyway" type="checkbox" value="true" class="btcpay-toggle me-3" checked="@Model.Anyway" />
+                        <span text-translate="true">Remove anyway, and cut off what is still under way</span>
+                    </label>
+                </div>
+            }
+            <div class="form-group">
+                <label for="Phrase" class="form-label">@StringLocalizer["Type {0} to say that you mean it", Model.Phrase]</label>
+                <input id="Phrase" name="Phrase" type="text" class="form-control" required autocomplete="off" autocapitalize="characters" spellcheck="false" />
+            </div>
+            <button type="submit" class="btn btn-danger" id="RemoveEverything" text-translate="true">Remove all ExchangePay data from this server</button>
+        </form>
+    </div>
+</div>

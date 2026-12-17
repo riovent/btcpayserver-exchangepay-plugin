@@ -25,7 +25,7 @@ public sealed class ViewRenderingTests(TestDatabase database) : IClassFixture<Te
     private static UIExchangePayOverviewController Overview(TestHost host, StoreData? store = null) =>
         Pages.Arm(new UIExchangePayOverviewController(host.Overview, host.Accounts, host.Settings, host.RateCheck, host.Assets,
             ExchangePayDefaultRules.Build(host.Assets.All, []), ExchangePayDefaultRules.Others.None,
-            host.Logs.For<UIExchangePayOverviewController>(), new PlainLocalizer()), Store, store);
+            host.Logs.For<UIExchangePayOverviewController>(), host.Names, new PlainLocalizer()), Store, store);
 
     private static Task<RenderedView> RenderAsync(Controller controller, string view, object? model, bool partial = false) =>
         ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePayOverviewController.Overview), view, model, partial);
@@ -56,7 +56,7 @@ public sealed class ViewRenderingTests(TestDatabase database) : IClassFixture<Te
         Assert.Equal("ExchangePay overview", page.Title);
         Assert.Equal("ExchangePay overview", page.TextOf("h2"));
         // The plugin's own partial, with links made from the routes of the plugin's controllers.
-        Assert.Equal(["Overview", "Accounts", "Assets", "Deposits", "Settlement", "Settings"], page.TextsOf("#SectionNav a"));
+        Assert.Equal(["Overview", "Accounts", "Assets", "Names", "Deposits", "Gift cards", "Settlement", "Settings"], page.TextsOf("#SectionNav a"));
         Assert.Equal($"/plugins/{Store}/exchangepay", page.Attribute("#SectionNav a.active", "href"));
         Assert.Equal($"/plugins/{Store}/exchangepay/accounts", page.Part("#SectionNav").Parts("a")[1].Attribute("href"));
         Assert.Empty(page.DeadEnds);
@@ -120,7 +120,7 @@ public sealed class ViewRenderingTests(TestDatabase database) : IClassFixture<Te
         var nav = await renderer.RenderAsync(Overview(host), nameof(UIExchangePayOverviewController.Overview), "/Views/ExchangePay/_Nav.cshtml", "Assets", partial: true);
 
         // Every text of the partial went through the localizer BTCPay Server's tag helper asks for.
-        Assert.Equal(["[Overview]", "[Accounts]", "[Assets]", "[Deposits]", "[Settlement]", "[Settings]"], nav.TextsOf("a"));
+        Assert.Equal(["[Overview]", "[Accounts]", "[Assets]", "[Names]", "[Deposits]", "[Gift cards]", "[Settlement]", "[Settings]"], nav.TextsOf("a"));
     }
 
     [Fact]
@@ -129,11 +129,11 @@ public sealed class ViewRenderingTests(TestDatabase database) : IClassFixture<Te
         await using var host = await TestHost.CreateAsync(database);
         var controller = Overview(host);
 
-        // A view that injects services of BTCPay Server the support does not bring.
+        // A view that injects services the support does not bring: two of BTCPay Server and the store's names.
         var missing = await Assert.ThrowsAsync<XunitException>(() =>
             RenderAsync(controller, "/Views/Shared/ExchangePay/ViewExchangePayPaymentData.cshtml", null, partial: true));
         Assert.Contains("/Views/Shared/ExchangePay/ViewExchangePayPaymentData.cshtml could not be rendered", missing.Message);
-        Assert.Matches(@"needs the service BTCPayServer\.(Services\.DisplayFormatter|Payments\.PaymentMethodHandlerDictionary)", missing.Message);
+        Assert.Matches(@"needs the service BTCPayServer\.(Services\.DisplayFormatter|Payments\.PaymentMethodHandlerDictionary|Plugins\.ExchangePay\.Services\.StoreNames)", missing.Message);
         Assert.Contains("new ViewRenderer(services =>", missing.Message);
 
         // A model of another kind than the view's.

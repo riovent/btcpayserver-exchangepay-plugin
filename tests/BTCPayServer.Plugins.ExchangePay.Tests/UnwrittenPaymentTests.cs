@@ -121,7 +121,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
 
         // No account is read any more: nothing waits on one, and the deposit is final.
         Assert.Empty(await host.Watcher.LoadTargetsAsync());
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         Assert.Equal(0, await host.WatchAsync());
 
         Assert.Equal(reads, Reads(account));
@@ -214,7 +214,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
             // A person who asks while the fault lasts is told that the invoice has the payment and that it
             // could not be noted, and nothing is written twice.
             var deposit = await host.DepositAsync("dep-1");
-            Assert.Equal(PaymentWriteOutcome.NotNoted, (await host.Deposits.WritePaymentAsync(Store, deposit.Id)).Outcome);
+            Assert.Equal(PaymentWriteOutcome.NotNoted, (await host.DepositDecisions.WritePaymentAsync(Store, deposit.Id)).Outcome);
             Assert.Equal(2, host.Payments.Added.Count);
         }
         finally
@@ -268,9 +268,9 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         var reads = Reads(account);
 
         // Nothing is written from what is stored: what the exchange said then may no longer hold.
-        Assert.Empty(await host.Deposits.ListOwedAsync(host.Now - DepositWatcher.FollowLimit));
+        Assert.Empty(await host.Deposits.ListOwedAsync(host.Now - DepositFollowPolicy.FollowLimit));
         Assert.Equal(0, await host.Watcher.WriteOwedPaymentsAsync());
-        Assert.Equal(PaymentWriteOutcome.NotFinal, (await host.Deposits.WritePaymentAsync(Store, deposit.Id)).Outcome);
+        Assert.Equal(PaymentWriteOutcome.NotFinal, (await host.DepositDecisions.WritePaymentAsync(Store, deposit.Id)).Outcome);
         Assert.Empty(host.Payments.Payments);
 
         // The account is read because the deposit is not finished, and that read writes the payment with
@@ -307,10 +307,10 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
 
         Assert.Empty(await host.Deposits.ListOwedAsync(DateTimeOffset.MinValue));
         Assert.Equal(0, await host.Watcher.WriteOwedPaymentsAsync());
-        Assert.Equal(PaymentWriteOutcome.NoOwner, (await host.Deposits.WritePaymentAsync(Store, stray.Id)).Outcome);
-        Assert.Equal(PaymentWriteOutcome.AlreadyWritten, (await host.Deposits.WritePaymentAsync(Store, paid.Id)).Outcome);
-        Assert.Equal(PaymentWriteOutcome.NotFound, (await host.Deposits.WritePaymentAsync(Store, "no-such-deposit")).Outcome);
-        Assert.Equal(PaymentWriteOutcome.NotFound, (await host.Deposits.WritePaymentAsync("store-other", paid.Id)).Outcome);
+        Assert.Equal(PaymentWriteOutcome.NoOwner, (await host.DepositDecisions.WritePaymentAsync(Store, stray.Id)).Outcome);
+        Assert.Equal(PaymentWriteOutcome.AlreadyWritten, (await host.DepositDecisions.WritePaymentAsync(Store, paid.Id)).Outcome);
+        Assert.Equal(PaymentWriteOutcome.NotFound, (await host.DepositDecisions.WritePaymentAsync(Store, "no-such-deposit")).Outcome);
+        Assert.Equal(PaymentWriteOutcome.NotFound, (await host.DepositDecisions.WritePaymentAsync("store-other", paid.Id)).Outcome);
 
         Assert.Equal(calls, (host.Payments.AddCalls, host.Payments.UpdateCalls));
         Assert.Single(host.Payments.Payments);
@@ -328,7 +328,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         await StopWatchingAsync(host);
         var second = Restarted(host);
 
-        var people = Enumerable.Range(0, 6).Select(_ => Task.Run(() => host.Deposits.WritePaymentAsync(Store, deposit.Id))).ToArray();
+        var people = Enumerable.Range(0, 6).Select(_ => Task.Run(() => host.DepositDecisions.WritePaymentAsync(Store, deposit.Id))).ToArray();
         var watchers = new[] { Task.Run(() => host.Watcher.WriteOwedPaymentsAsync()), Task.Run(() => second.Watcher.WriteOwedPaymentsAsync()) };
         var results = await Task.WhenAll(people);
         await Task.WhenAll(watchers);
@@ -351,7 +351,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         host.Payments.Seed(PaymentElsewhere(host, account, "dep-1", "inv-elsewhere"));
 
         Assert.Equal(0, await host.WatchAsync());
-        var byHand = await host.Deposits.WritePaymentAsync(Store, deposit.Id);
+        var byHand = await host.DepositDecisions.WritePaymentAsync(Store, deposit.Id);
 
         Assert.Equal(PaymentWriteOutcome.Conflict, byHand.Outcome);
         Assert.False(byHand.Ok);
@@ -374,19 +374,19 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         host.Payments.UnavailableInvoices.Add("inv-1");
 
         Assert.Equal(0, await host.WatchAsync());
-        Assert.Equal(PaymentWriteOutcome.InvoiceUnavailable, (await host.Deposits.WritePaymentAsync(Store, deposit.Id)).Outcome);
+        Assert.Equal(PaymentWriteOutcome.InvoiceUnavailable, (await host.DepositDecisions.WritePaymentAsync(Store, deposit.Id)).Outcome);
 
         Assert.Empty(host.Payments.Payments);
         var row = await host.DepositAsync("dep-1");
         Assert.Equal("inv-1", row.InvoiceId);
         Assert.Null(row.PaymentId);
         // It is no deposit to decide on either: no rule and no person can give it to another invoice.
-        Assert.Empty(await host.Deposits.ListUnmatchedAsync(Store));
-        Assert.False((await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-other")).Ok);
+        Assert.Empty(await host.DepositQueries.ListUnmatchedAsync(Store));
+        Assert.False((await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-other")).Ok);
         Assert.Equal("inv-1", (await host.DepositAsync("dep-1")).InvoiceId);
 
         host.Payments.UnavailableInvoices.Clear();
-        var result = await host.Deposits.WritePaymentAsync(Store, deposit.Id);
+        var result = await host.DepositDecisions.WritePaymentAsync(Store, deposit.Id);
         Assert.Equal(PaymentWriteOutcome.Written, result.Outcome);
         Assert.Equal("inv-1", host.Payments.Single().InvoiceId);
         Assert.Equal(host.Payments.Single().PaymentId, result.Deposit!.PaymentId);
@@ -402,12 +402,14 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         account.Exchange.Put(host.Deposit("dep-1", 40m, state: DepositState.Failed, timestamp: deposit.Timestamp));
         var held = new Pause();
         var recording = new SteppedRecorder(host.Payments) { BeforeAdd = _ => held.HoldAsync() };
-        var deposits = new DepositService(database.Factory, recording, host.Invoices, host.Assets, host.Time, host.Logs.For<DepositService>(), host.Get<SettlementLedger>());
+        var locks = new DepositLocks();
+        var deposits = new DepositService(database.Factory, recording, host.Assets, host.Time, host.Logs.For<DepositService>(), host.Get<SettlementLedger>(), locks);
+        var decisions = new DepositDecisions(database.Factory, deposits, locks, host.Invoices, recording, host.Time, host.Logs.For<DepositDecisions>());
         var records = account.Exchange.Read(new DepositQuery { From = host.Now.AddHours(-1), To = host.Now, Assets = ["USDT"] });
 
         var read = Task.Run(async () => await deposits.ProcessAsync(await host.AccountRowAsync(account.Id), ["USDT"], records, host.Now));
         await held.WaitUntilHeldAsync();
-        var byHand = Task.Run(() => deposits.WritePaymentAsync(Store, deposit.Id));
+        var byHand = Task.Run(() => decisions.WritePaymentAsync(Store, deposit.Id));
         // The read is in the middle of its write: the person's request has to wait for it.
         await Task.Delay(200);
         Assert.False(byHand.IsCompleted);
@@ -421,6 +423,36 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         Assert.Single(host.Payments.Added);
         Assert.Empty(host.Payments.Updated);
         Assert.Equal("Unaccounted", (await host.DepositAsync("dep-1")).PaymentStatus);
+    }
+
+    [Fact]
+    public async Task The_server_as_it_is_put_together_gives_a_read_and_a_person_one_turn_at_an_account()
+    {
+        // The same moment, with the objects the plugin itself hands out: the turn only holds when what
+        // takes deposits in and what a person decides through were given the same one.
+        await using var host = await SteppedAsync(database);
+        var account = await host.AddAccountAsync(Store);
+        var deposit = await OwedAsync(host, account, "inv-1", "dep-1");
+        account.Exchange.Put(host.Deposit("dep-1", 40m, state: DepositState.Failed, timestamp: deposit.Timestamp));
+        var held = new Pause();
+        host.Get<SteppedRecorder>().BeforeAdd = _ => held.HoldAsync();
+        var records = account.Exchange.Read(new DepositQuery { From = host.Now.AddHours(-1), To = host.Now, Assets = ["USDT"] });
+
+        var read = Task.Run(async () => await host.Deposits.ProcessAsync(await host.AccountRowAsync(account.Id), ["USDT"], records, host.Now));
+        await held.WaitUntilHeldAsync();
+        var byHand = Task.Run(() => host.DepositDecisions.WritePaymentAsync(Store, deposit.Id));
+        var otherInvoice = Task.Run(() => host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-other"));
+        await Task.Delay(200);
+        Assert.False(byHand.IsCompleted);
+        Assert.False(otherInvoice.IsCompleted);
+        held.Release.SetResult();
+        await read;
+
+        Assert.Equal(PaymentWriteOutcome.AlreadyWritten, (await byHand).Outcome);
+        Assert.False((await otherInvoice).Ok);
+        Assert.Equal(RecordedPaymentStatus.Unaccounted, host.Payments.Single().Status);
+        Assert.Single(host.Payments.Added);
+        Assert.Equal("inv-1", (await host.DepositAsync("dep-1")).InvoiceId);
     }
 
     // ---- A write from what is stored ----------------------------------------------------------------
@@ -438,7 +470,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         // server that knew more about the deposit, or less, than is stored here, and never noted.
         host.Payments.Seed(PaymentElsewhere(host, account, "dep-1", "inv-1") with { Status = onInvoice });
 
-        var result = await host.Deposits.WritePaymentAsync(Store, deposit.Id);
+        var result = await host.DepositDecisions.WritePaymentAsync(Store, deposit.Id);
 
         // What is stored was true when it was read and may be out of date since. It may write a payment
         // that is missing. It never changes one, least of all into one that counts.
@@ -491,9 +523,11 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
                     .SetProperty(d => d.StoreId, (string?)null)));
             }
         };
-        var deposits = new DepositService(database.Factory, recording, host.Invoices, host.Assets, host.Time, host.Logs.For<DepositService>(), host.Get<SettlementLedger>());
+        var locks = new DepositLocks();
+        var deposits = new DepositService(database.Factory, recording, host.Assets, host.Time, host.Logs.For<DepositService>(), host.Get<SettlementLedger>(), locks);
+        var decisions = new DepositDecisions(database.Factory, deposits, locks, host.Invoices, recording, host.Time, host.Logs.For<DepositDecisions>());
 
-        var result = await deposits.WritePaymentAsync(Store, deposit.Id);
+        var result = await decisions.WritePaymentAsync(Store, deposit.Id);
 
         Assert.Equal(PaymentWriteOutcome.NotNoted, result.Outcome);
         Assert.False(result.Ok);
@@ -527,9 +561,11 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
                     .SetProperty(d => d.PaymentStatus, "Unaccounted"));
             }
         };
-        var deposits = new DepositService(database.Factory, recording, host.Invoices, host.Assets, host.Time, host.Logs.For<DepositService>(), host.Get<SettlementLedger>());
+        var locks = new DepositLocks();
+        var deposits = new DepositService(database.Factory, recording, host.Assets, host.Time, host.Logs.For<DepositService>(), host.Get<SettlementLedger>(), locks);
+        var decisions = new DepositDecisions(database.Factory, deposits, locks, host.Invoices, recording, host.Time, host.Logs.For<DepositDecisions>());
 
-        var result = await deposits.WritePaymentAsync(Store, deposit.Id);
+        var result = await decisions.WritePaymentAsync(Store, deposit.Id);
 
         // What this server knew was older: its note does not replace the other one's.
         Assert.True(result.Ok);
@@ -559,7 +595,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         await ForgetPaymentNoteAsync("dep-1");
         var calls = host.Payments.AddCalls;
         Assert.Equal(0, await watcher.WriteOwedPaymentsAsync());
-        host.Advance(DepositWatcher.FollowInterval - Second);
+        host.Advance(DepositFollowPolicy.FollowInterval - Second);
         Assert.Equal(0, await watcher.WriteOwedPaymentsAsync());
         Assert.Equal(calls, host.Payments.AddCalls);
         Assert.Null((await host.DepositAsync("dep-1")).PaymentId);
@@ -586,7 +622,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         var before = host.Payments.AddCalls;
 
         // Two days, looked at every ten minutes like the watcher does.
-        for (var at = TimeSpan.Zero; at <= TimeSpan.FromDays(2); at += DepositWatcher.FollowInterval)
+        for (var at = TimeSpan.Zero; at <= TimeSpan.FromDays(2); at += DepositFollowPolicy.FollowInterval)
         {
             host.Time.Now = start + at;
             await watcher.WriteOwedPaymentsAsync();
@@ -628,7 +664,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         var deposit = await OwedAsync(host, account, "inv-1", "dep-1");
         await StopWatchingAsync(host);
         host.Payments.UnavailableInvoices.Add("inv-1");
-        var end = deposit.FirstSeen + DepositWatcher.FollowLimit;
+        var end = deposit.FirstSeen + DepositFollowPolicy.FollowLimit;
         var reads = Reads(account);
 
         // One second before the end a new server still tries; at the end none does.
@@ -638,7 +674,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         Assert.Equal(before + 1, host.Payments.AddCalls);
         host.Time.Now = end;
         host.Payments.UnavailableInvoices.Clear();
-        foreach (var wait in new[] { TimeSpan.Zero, DepositWatcher.FollowInterval, TimeSpan.FromDays(3) })
+        foreach (var wait in new[] { TimeSpan.Zero, DepositFollowPolicy.FollowInterval, TimeSpan.FromDays(3) })
         {
             host.Advance(wait);
             Assert.Equal(0, await Restarted(host).Watcher.WriteOwedPaymentsAsync());
@@ -647,7 +683,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         Assert.Empty(host.Payments.Payments);
         Assert.Equal(reads, Reads(account));
 
-        var result = await host.Deposits.WritePaymentAsync(Store, deposit.Id);
+        var result = await host.DepositDecisions.WritePaymentAsync(Store, deposit.Id);
 
         Assert.Equal(PaymentWriteOutcome.Written, result.Outcome);
         Assert.Equal(RecordedPaymentStatus.Settled, host.Payments.Single().Status);
@@ -667,7 +703,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         await host.WatchAsync();
         host.Payments.Failure = null;
         await StopWatchingAsync(host);
-        Assert.Equal(count, (await host.Deposits.ListOwedAsync(host.Now - DepositWatcher.FollowLimit)).Count);
+        Assert.Equal(count, (await host.Deposits.ListOwedAsync(host.Now - DepositFollowPolicy.FollowLimit)).Count);
         var watcher = Restarted(host).Watcher;
 
         Assert.Equal(DepositWatcher.OwedBatch, await watcher.WriteOwedPaymentsAsync());
@@ -917,7 +953,7 @@ public sealed class UnwrittenPaymentTests(TestDatabase database) : IClassFixture
         Assert.Contains("The database is out of memory.", line.Everything);
 
         // Tried again like every write that failed: an interval later, and not before.
-        host.Advance(DepositWatcher.FollowInterval - Second);
+        host.Advance(DepositFollowPolicy.FollowInterval - Second);
         Assert.Equal(0, await restarted.Watcher.WriteOwedPaymentsAsync());
         host.Advance(Second);
         Assert.Equal(1, await restarted.Watcher.WriteOwedPaymentsAsync());

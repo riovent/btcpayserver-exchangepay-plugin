@@ -1,5 +1,4 @@
 using System;
-using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 
@@ -12,8 +11,6 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
     /// them yet. It only adds: every row that was there before stays as it was, and an account that
     /// existed before may neither sell nor withdraw nor pay payouts until a person says so.
     /// </summary>
-    [DbContext(typeof(ExchangePayDbContext))]
-    [Migration("20261214000000_SettlementAndPayouts")]
     public partial class SettlementAndPayouts : Migration
     {
         /// <inheritdoc />
@@ -537,6 +534,117 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
                 BEFORE UPDATE OR DELETE ON "BTCPayServer.Plugins.ExchangePay"."ExchangePayDecisions"
                 FOR EACH ROW EXECUTE FUNCTION "BTCPayServer.Plugins.ExchangePay"."RefuseRowChange"();
                 """);
+        }
+
+        /// <inheritdoc />
+        protected override void Down(MigrationBuilder migrationBuilder)
+        {
+            // What Up adds in plain SQL goes first, in the opposite order: the two triggers, then the function
+            // they call. The tables and columns go after them, as the tool wrote it.
+            migrationBuilder.Sql(
+                """
+                DROP TRIGGER "TR_ExchangePayDecisions_KeepRows"
+                ON "BTCPayServer.Plugins.ExchangePay"."ExchangePayDecisions";
+                """);
+            migrationBuilder.Sql(
+                """
+                DROP TRIGGER "TR_SettlementEntries_KeepRows"
+                ON "BTCPayServer.Plugins.ExchangePay"."SettlementEntries";
+                """);
+            migrationBuilder.Sql(
+                """
+                DROP FUNCTION "BTCPayServer.Plugins.ExchangePay"."RefuseRowChange"();
+                """);
+
+            migrationBuilder.DropTable(
+                name: "ExchangeAccountLimits",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropTable(
+                name: "ExchangePayDecisions",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropTable(
+                name: "PayoutWithdrawals",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropTable(
+                name: "PluginState",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropTable(
+                name: "SettlementDestinations",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropTable(
+                name: "SettlementEntries",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropTable(
+                name: "SettlementPauses",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropTable(
+                name: "SettlementPools",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropTable(
+                name: "SettlementRuns",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropTable(
+                name: "SettlementSteps",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropColumn(
+                name: "SettlementCounted",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "Deposits");
+
+            migrationBuilder.DropColumn(
+                name: "Capabilities",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "Accounts");
+
+            migrationBuilder.DropColumn(
+                name: "CapabilitiesAt",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "Accounts");
+
+            migrationBuilder.DropColumn(
+                name: "ForwardNetworks",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "Accounts");
+
+            migrationBuilder.DropColumn(
+                name: "KeyChangedAt",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "Accounts");
+
+            migrationBuilder.DropColumn(
+                name: "MayTrade",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "Accounts");
+
+            migrationBuilder.DropColumn(
+                name: "MayWithdraw",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "Accounts");
+
+            migrationBuilder.DropColumn(
+                name: "MoneyKeyRefusedAt",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "Accounts");
+
+            migrationBuilder.DropColumn(
+                name: "PayPayouts",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "Accounts");
+
+            migrationBuilder.DropColumn(
+                name: "SettlementTarget",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "Accounts");
         }
     }
 }

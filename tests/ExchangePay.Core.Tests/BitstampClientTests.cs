@@ -168,6 +168,24 @@ public class BitstampClientTests
     }
 
     [Fact]
+    public async Task A_deposit_list_that_does_not_end_is_given_up()
+    {
+        // A full page whatever offset is asked for.
+        var full = "[" + string.Join(",", Enumerable.Range(0, BitstampClient.PageSize).Select(i => Deposit(i.ToString(), "FINALIZED"))) + "]";
+        var http = new FakeHttp().On(_ => full);
+        var (client, _) = Create(http);
+
+        var ex = await Assert.ThrowsAsync<ExchangeApiException>(() => client.GetDepositsAsync(new DepositQuery { From = Now.AddHours(-2), To = Now }));
+
+        var most = Exchanges.ExchangeClientBase.MaxPagesOf(BitstampClient.PageSize);
+        Assert.Equal(ExchangeKind.Bitstamp, ex.Exchange);
+        Assert.EndsWith($": The list did not end within {most} pages, so it could not be read to its end.", ex.Message);
+        // What was read so far is not handed out as the history, and a list cut short proves nothing.
+        Assert.True(ex.OutcomeUnknown);
+        Assert.Equal(most, http.Requests.Count);
+    }
+
+    [Fact]
     public async Task Pages_with_offset_until_a_short_page()
     {
         var full = "[" + string.Join(",", Enumerable.Range(0, BitstampClient.PageSize).Select(i => Deposit(i.ToString(), "FINALIZED"))) + "]";
@@ -277,7 +295,7 @@ public class BitstampClientTests
     [Theory]
     [InlineData("""{"status":"error","reason":{"__all__":["You have only 0.00000000 BTC available."]},"code":"API0030"}""", "API0030", "You have only 0.00000000 BTC available.")]
     [InlineData("""{"error":"Invalid network."}""", null, "Invalid network.")]
-    [InlineData("""{"status":"error","reason":{"network":["This field is required."],"amount":["Enter a number."]}}""", null, "This field is required.; Enter a number.")]
+    [InlineData("""{"status":"error","reason":{"network":["This field is required."],"amount":["Enter a number."]}}""", null, "network: This field is required.; amount: Enter a number.")]
     public async Task An_error_in_a_successful_answer_is_an_error_too(string json, string? code, string message)
     {
         var (client, _) = Create(new FakeHttp().On("/api/v2/usdc_address/", json));
@@ -375,6 +393,22 @@ public class BitstampClientTests
         Assert.False(http.Requests[0].Headers.ContainsKey("X-Auth"));
         Assert.Equal(HttpMethod.Post, http.Requests[1].Method);
         Assert.True(http.Requests[1].Headers.ContainsKey("X-Auth-Signature"));
+    }
+
+    [Fact]
+    public async Task Every_network_of_an_asset_carries_the_name_the_exchange_gives_the_asset()
+    {
+        var (client, _) = Create(new FakeHttp()
+            .On("/api/v2/currencies/", Currencies)
+            .On("/api/v2/fees/withdrawal/", Fees));
+        var networks = await client.GetAssetNetworksAsync();
+
+        Assert.All(networks.Where(n => n.Asset == "USDC"), n => Assert.Equal("USD Coin", n.AssetName));
+        Assert.Equal(5, networks.Count(n => n.Asset == "USDC"));
+        Assert.All(networks.Where(n => n.Asset == "BTC"), n => Assert.Equal("Bitcoin", n.AssetName));
+        Assert.All(networks.Where(n => n.Asset == "DOGE"), n => Assert.Equal("Dogecoin", n.AssetName));
+        Assert.All(networks.Where(n => n.Asset == "ADA"), n => Assert.Equal("Cardano", n.AssetName));
+        Assert.DoesNotContain(networks, n => n.AssetName is null);
     }
 
     [Fact]

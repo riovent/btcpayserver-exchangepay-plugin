@@ -1,5 +1,7 @@
 using System.Globalization;
+using BTCPayServer.Abstractions.Models;
 using BTCPayServer.Plugins.ExchangePay.Models;
+using BTCPayServer.Plugins.ExchangePay.Presenters;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Localization;
@@ -20,13 +22,20 @@ public sealed class UIExchangePaySettlementController(
     : ExchangePayStoreController(stringLocalizer)
 {
     /// <summary>
-    /// The page. What narrows the ended runs and which page of them is shown comes in the address, so that
-    /// a link, the browser's "back" and a reload show the same list again. None of it is needed.
+    /// The page. What narrows each of its lists and which page of each is shown comes in the address, so
+    /// that a link, the browser's "back" and a reload show the same lists again. None of it is needed. The
+    /// ended runs have the plain names; the pools, the addresses and the open runs have names of their own
+    /// (<see cref="SettlementListNames"/>).
     /// </summary>
     [HttpGet("settlement")]
     public async Task<IActionResult> Settlement(string? account = null, string? kind = null, string? state = null,
-        string? from = null, string? to = null, string? tz = null, int skip = 0, int count = 0) =>
+        string? from = null, string? to = null, string? tz = null, int skip = 0, int count = 0,
+        string? poolAccount = null, string? poolAsset = null, string? poolShow = null, int poolSkip = 0, int poolCount = 0,
+        string? destAsset = null, string? destShow = null, int destSkip = 0, int destCount = 0,
+        string? openState = null, int openSkip = 0, int openCount = 0) =>
         Page("Settlement", await overview.ReadPageAsync(StoreId, new RunListQuery(account, kind, state, from, to, tz, skip, count),
+            new SettlementListsQuery(poolAccount, poolAsset, poolShow, poolSkip, poolCount, destAsset, destShow, destSkip, destCount,
+                openState, openSkip, openCount),
             HttpContext.RequestAborted));
 
     [HttpGet("settlement/runs/{runId}")]
@@ -51,12 +60,26 @@ public sealed class UIExchangePaySettlementController(
     public Task<IActionResult> Resume(string? note) =>
         DecideAsync(user => decisions.ResumeAsync(StoreId, user, note, HttpContext.RequestAborted), "Settlement goes on.");
 
-    [HttpPost("settlement/new-ledger")]
-    public async Task<IActionResult> NewLedger(string? note)
+    /// <summary>
+    /// Asks first. A new ledger brings every pool of the store to zero and cannot be taken back, so it is
+    /// reached only from the pause it ends and only by a second step: the dialog with a word to type where
+    /// the page's script runs, this page where it does not.
+    /// </summary>
+    [HttpGet("settlement/pauses/{pauseId}/new-ledger")]
+    public async Task<IActionResult> NewLedger(string pauseId) =>
+        await ledger.EndsWithNewLedgerAsync(StoreId, pauseId, HttpContext.RequestAborted)
+            ? View("Confirm", new ConfirmModel(
+                StringLocalizer[SettlementPageViewModel.NewLedgerTitle].Value,
+                StringLocalizer[SettlementPageViewModel.NewLedgerQuestion].Value,
+                StringLocalizer[SettlementPageViewModel.NewLedgerWord].Value))
+            : NotFound();
+
+    [HttpPost("settlement/pauses/{pauseId}/new-ledger")]
+    public async Task<IActionResult> NewLedgerPost(string pauseId, string? note)
     {
         if (UserId is not { } user)
             return Forbid();
-        if (await ledger.ResetLedgerAsync(StoreId, user, note, HttpContext.RequestAborted) is { } refusal)
+        if (await ledger.ResetLedgerAsync(StoreId, user, pauseId, note, HttpContext.RequestAborted) is { } refusal)
             Failure(StringLocalizer[refusal].Value);
         else
             Success(StringLocalizer["A new ledger was started. Payments credited from now on are settled; payments credited before stay as they are."].Value);
@@ -189,7 +212,8 @@ public sealed class UIExchangePaySettlementController(
             return await FollowUpAsync(runId, outcome.Refusal!, _ => new StepFollowUpViewModel
             {
                 StepId = stepId, Seen = seen, NeedsBalanceBox = true, FailedAtExchange = true,
-                BalanceBefore = outcome.BalanceBefore, BalanceNow = outcome.BalanceNow
+                BalanceBefore = outcome.BalanceBefore, BalanceNow = outcome.BalanceNow, CreditedSince = outcome.CreditedSince,
+                DepositsUncounted = outcome.DepositsUncounted
             });
         Report(outcome, amount == 0m
             ? "The withdrawal is settled as failed at the exchange."
@@ -210,7 +234,7 @@ public sealed class UIExchangePaySettlementController(
             "The run goes on as if the transfer back were done.", runId);
 
     [HttpPost("settlement/runs/{runId}/steps/{stepId}/happened")]
-    public async Task<IActionResult> StepHappened(string runId, string stepId, long seen, string? externalId, string? note)
+    public async Task<IActionResult> StepHappened(string runId, string stepId, long seen, string? externalId, bool differenceSeen, string? note)
     {
         if (UserId is not { } user)
             return Forbid();
@@ -218,7 +242,7 @@ public sealed class UIExchangePaySettlementController(
         try
         {
             using var deadline = ExchangeDeadline();
-            outcome = await decisions.StepHappenedAsync(StoreId, user, stepId, Seen(seen), externalId ?? "", note, deadline.Token);
+            outcome = await decisions.StepHappenedAsync(StoreId, user, stepId, Seen(seen), externalId ?? "", differenceSeen, note, deadline.Token);
         }
         catch (OperationCanceledException ex) when (TimedOut(ex))
         {
@@ -230,6 +254,12 @@ public sealed class UIExchangePaySettlementController(
             {
                 StepId = stepId, Seen = seen, NeedsWord = true, ExternalId = externalId?.Trim(),
                 IsSale = model.Steps.FirstOrDefault(s => s.Id == stepId)?.Kind == Data.SettlementStepKind.Sell
+            });
+        // The exchange lists the id for a withdrawal that differs from this one: shown, and decided with a box.
+        if (outcome.NeedsDifferenceBox && !differenceSeen)
+            return await FollowUpAsync(runId, outcome.Refusal!, _ => new StepFollowUpViewModel
+            {
+                StepId = stepId, Seen = seen, NeedsDifferenceBox = true, ExternalId = externalId?.Trim(), Note = note
             });
         Report(outcome, "The request is settled as it happened.");
         return BackToRun(runId);
@@ -301,7 +331,8 @@ public sealed class UIExchangePaySettlementController(
             return await FollowUpAsync(runId, outcome.Refusal!, _ => new StepFollowUpViewModel
             {
                 StepId = stepId, Seen = seen, NeedsBalanceBox = true, FailedAtExchange = failedAtExchange,
-                BalanceBefore = outcome.BalanceBefore, BalanceNow = outcome.BalanceNow
+                BalanceBefore = outcome.BalanceBefore, BalanceNow = outcome.BalanceNow, CreditedSince = outcome.CreditedSince,
+                DepositsUncounted = outcome.DepositsUncounted
             });
         Report(outcome, failedAtExchange ? "The request is settled as failed at the exchange." : "The request is settled as not sent.");
         return BackToRun(runId);
@@ -309,23 +340,12 @@ public sealed class UIExchangePaySettlementController(
 
     // ---- Helpers --------------------------------------------------------------------------------------
 
-    private static DateTimeOffset Seen(long ticks) =>
-        ticks is > 0 and <= 3155378975999999999 ? new DateTimeOffset(ticks, TimeSpan.Zero) : DateTimeOffset.MinValue;
-
     private async Task<IActionResult> DecideAsync(Func<string, Task<DecisionOutcome>> decide, string done, string? runId = null)
     {
         if (UserId is not { } user)
             return Forbid();
         Report(await decide(user), done);
         return runId is null ? BackToPage() : BackToRun(runId);
-    }
-
-    private void Report(DecisionOutcome outcome, string done)
-    {
-        if (outcome.Written)
-            Success(StringLocalizer[done].Value);
-        else
-            Failure(StringLocalizer[outcome.Refusal!].Value);
     }
 
     /// <summary>The run's page again, with the second form a decision asked for and its sentence above it.</summary>

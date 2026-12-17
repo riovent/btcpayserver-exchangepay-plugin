@@ -1,5 +1,6 @@
 @using BTCPayServer.Models.InvoicingModels
 @using BTCPayServer.Plugins.ExchangePay.Payments
+@using BTCPayServer.Plugins.ExchangePay.Services
 @using BTCPayServer.Services
 @using BTCPayServer.Services.Invoices
 @using ExchangePay.Core
@@ -8,6 +9,8 @@
 @model InvoiceDetailsModel
 @inject PaymentMethodHandlerDictionary Handlers
 @inject DisplayFormatter DisplayFormatter
+@inject StoreNames Names
+@inject Microsoft.AspNetCore.Authorization.IAuthorizationService Authorization
 
 @{
     // One state has one name on the plugin's list of deposits and here: the two are read side by side.
@@ -26,6 +29,12 @@
         DepositState.Held => "bg-warning text-dark",
         _ => "bg-secondary"
     };
+
+    // What the invoice's store calls its networks today, and where it looks at their transactions. BTCPay
+    // Server names the store on the invoice's own page and hands only the invoice to its list. A store whose
+    // names cannot be read gets the ones that come with the plugin: this view must not fail the page.
+    var storeId = Model.StoreId ?? Model.Entity?.StoreId;
+    var book = await Names.GetOrBuiltInAsync(storeId, Context.RequestAborted);
 
     var rows = Model.Payments
         .Select(payment =>
@@ -54,8 +63,10 @@
                     ? ""
                     : details.IsInternal
                         ? StringLocalizer["Transfer inside the exchange"].Value
-                        : details.NetworkName ?? (details.NetworkId is null ? "" : NetworkCatalog.DisplayName(details.NetworkId, null)),
+                        : details.NetworkId is null ? details.NetworkName ?? "" : book.Network(details.NetworkId, details.NetworkName),
                 TxId = string.IsNullOrEmpty(details?.TxId) ? null : details.TxId,
+                // A transfer inside the exchange is on no network, whatever the exchange calls its id.
+                TxLink = details is null || details.IsInternal ? null : book.TxLink(details.NetworkId, details.TxId),
                 // An exchange without an id of its own for a deposit reports the transaction id as both.
                 DepositId = string.IsNullOrEmpty(details?.DepositId) || details.DepositId == details.TxId ? null : details.DepositId
             };
@@ -63,6 +74,9 @@
         .Where(row => row is not null)
         .Select(row => row!)
         .ToList();
+
+    // Who may only look at invoices sees the payment, not which exchange account of the store took it.
+    var showAccount = rows.Count > 0 && await AccountDataViewers.IncludesAsync(Context, Authorization, storeId);
 }
 
 @if (rows.Count > 0)
@@ -73,7 +87,10 @@
             <table class="table table-hover mb-0">
                 <thead>
                 <tr>
-                    <th class="w-175px" text-translate="true">Account</th>
+                    @if (showAccount)
+                    {
+                        <th class="w-175px" text-translate="true">Account</th>
+                    }
                     <th class="w-175px" text-translate="true">Network</th>
                     <th text-translate="true">Destination</th>
                     <th text-translate="true">Deposit</th>
@@ -87,11 +104,14 @@
                     <tr>
                         @if (row.Details is not { } details)
                         {
-                            <td colspan="5" class="text-warning" text-translate="true">The details stored with this payment can't be read.</td>
+                            <td colspan="@(showAccount ? 5 : 4)" class="text-warning" text-translate="true">The details stored with this payment can't be read.</td>
                         }
                         else
                         {
-                            <td>@row.Account</td>
+                            @if (showAccount)
+                            {
+                                <td>@row.Account</td>
+                            }
                             <td>@row.Network</td>
                             <td>
                                 @* The address this payer was shown, as BTCPay Server shows it for its own payments. *@
@@ -103,7 +123,7 @@
                             <td>
                                 @if (row.TxId is not null)
                                 {
-                                    <div class="d-flex flex-wrap align-items-center gap-1"><span class="small text-muted" text-translate="true">Transaction</span> <vc:truncate-center text="@row.TxId" classes="truncate-center-id" /></div>
+                                    <div class="d-flex flex-wrap align-items-center gap-1"><span class="small text-muted" text-translate="true">Transaction</span> <vc:truncate-center text="@row.TxId" link="@row.TxLink" classes="truncate-center-id" /></div>
                                 }
                                 @if (row.DepositId is not null)
                                 {

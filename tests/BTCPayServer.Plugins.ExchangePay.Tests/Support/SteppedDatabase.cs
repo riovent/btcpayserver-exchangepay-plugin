@@ -20,9 +20,12 @@ internal sealed class SteppedDatabase : IDbContextFactory<ExchangePayDbContext>
     private Func<Task>? _afterStatement;
     private Func<string, bool>? _query;
     private Func<Task>? _beforeQuery;
+    private Func<string, bool>? _committed;
+    private Func<Task>? _afterCommit;
+    private Func<Task>? _dueAtCommit;
 
     public SteppedDatabase(TestDatabase database) =>
-        _inner = database.FactoryWith(new Saves(this), new Statements(this));
+        _inner = database.FactoryWith(new Saves(this), new Statements(this), new Commits(this));
 
     /// <summary>Runs once, before the next save of the rows a context has loaded and changed.</summary>
     public void BeforeNextSave(Func<Task> step) => Volatile.Write(ref _beforeSave, step);
@@ -39,6 +42,17 @@ internal sealed class SteppedDatabase : IDbContextFactory<ExchangePayDbContext>
     {
         Volatile.Write(ref _written, accepts);
         Volatile.Write(ref _afterStatement, step);
+    }
+
+    /// <summary>
+    /// Runs once, when what the next accepted statement wrote can be seen by others: after the statement
+    /// where it runs alone, and after the commit where it runs in a transaction. A step that changes the
+    /// same row from another connection would wait for that commit, so it cannot run before it.
+    /// </summary>
+    public void AfterNextCommitOf(Func<string, bool> accepts, Func<Task> step)
+    {
+        Volatile.Write(ref _committed, accepts);
+        Volatile.Write(ref _afterCommit, step);
     }
 
     /// <summary>Runs once, before the next query whose text is accepted. A step that throws is a query that failed.</summary>
@@ -96,7 +110,26 @@ internal sealed class SteppedDatabase : IDbContextFactory<ExchangePayDbContext>
                 Volatile.Write(ref owner._written, null);
                 await step();
             }
+            if (Volatile.Read(ref owner._committed) is { } seen && seen(command.CommandText) &&
+                Interlocked.Exchange(ref owner._afterCommit, null) is { } later)
+            {
+                Volatile.Write(ref owner._committed, null);
+                if (command.Transaction is null)
+                    await later();
+                else
+                    Volatile.Write(ref owner._dueAtCommit, later);
+            }
             return result;
+        }
+    }
+
+    private sealed class Commits(SteppedDatabase owner) : DbTransactionInterceptor
+    {
+        public override async Task TransactionCommittedAsync(DbTransaction transaction, TransactionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Exchange(ref owner._dueAtCommit, null) is { } step)
+                await step();
         }
     }
 }

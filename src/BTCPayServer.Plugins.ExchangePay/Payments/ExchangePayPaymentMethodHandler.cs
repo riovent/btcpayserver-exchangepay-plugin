@@ -14,6 +14,7 @@ public sealed class ExchangePayPaymentMethodHandler(
     AssetDefinition asset,
     StoreSettingsService storeSettings,
     ExchangePayPromptService prompts,
+    RemovalState removal,
     ILogger<ExchangePayPaymentMethodHandler> logger) : IPaymentMethodHandler
 {
     public AssetDefinition Asset => asset;
@@ -23,6 +24,11 @@ public sealed class ExchangePayPaymentMethodHandler(
     public async Task BeforeFetchingRates(PaymentMethodContext context)
     {
         var prompt = context.Prompt;
+        // While the plugin's data is being removed the prompt gets no currency and stays active: BTCPay
+        // then fetches no rate for it and asks ConfigurePrompt at once, which refuses, so that the
+        // invoice is made without this payment method.
+        if (removal.Begun)
+            return;
         // The currency comes first and without condition: BTCPay fetches the rate of every prompt that has
         // one right after this call, once, and keeps it for the life of the invoice.
         prompt.Currency = asset.Code;
@@ -57,6 +63,9 @@ public sealed class ExchangePayPaymentMethodHandler(
     {
         var invoice = context.InvoiceEntity;
         var prompt = context.Prompt;
+        // Held to the end: the removal waits for a prompt that is being made before it takes the tables away.
+        using var turn = removal.Enter()
+            ?? throw new PaymentMethodUnavailableException($"{asset.Code} can't be paid this way any more. Please pick another payment method.");
         var settings = await storeSettings.GetAsync(context.Store.Id);
         if (settings.Mode == MatchMode.ExactAmount && (invoice.Price <= 0m || invoice.IsUnsetTopUp()))
             throw new PaymentMethodUnavailableException(new ReserveResult(ReserveOutcome.AmountRequired, null, null, null).PayerMessage(asset.Code));
@@ -74,12 +83,14 @@ public sealed class ExchangePayPaymentMethodHandler(
         if (networks.Count == 0)
             throw new PaymentMethodUnavailableException($"No exchange account takes {asset.Code} right now. Please pick another payment method.");
 
-        ExchangePayPromptService.ApplyNoSelection(prompt, asset, settings.Mode, networks);
+        var assetName = await prompts.AssetNameAsync(context.Store.Id, asset);
+        ExchangePayPromptService.ApplyNoSelection(prompt, asset, settings.Mode, networks, assetName);
+        ExchangePayPromptService.OfferGiftCards(prompt, await prompts.GiftCardsAsync(context.Store.Id));
         if (networks.Count != 1)
             return;
 
         // Nothing to choose: take the only network at once.
-        var result = await prompts.ReserveAsync(invoice, prompt, asset, networks[0].Id, config, settings, networks, false);
+        var result = await prompts.ReserveAsync(invoice, prompt, asset, networks[0].Id, config, settings, networks, assetName, false);
         if (!result.Ok)
             throw new PaymentMethodUnavailableException(result.PayerMessage(asset.Code));
         // Lets the merchant find the invoice by the address it was paid to.
@@ -96,6 +107,9 @@ public sealed class ExchangePayPaymentMethodHandler(
         prompt.AccountId = null;
         prompt.AccountLabel = null;
         prompt.ReservationId = null;
+        // What the checkout offers is no secret to a payer; whoever reads the invoice through the API
+        // without the right to see the store's accounts is told nothing about the exchanges it uses.
+        prompt.GiftCards = null;
     }
 
     object IPaymentMethodHandler.ParsePaymentMethodConfig(JToken config) => ParsePaymentMethodConfig(config);

@@ -25,7 +25,7 @@ public class PushErrorTests
     {
         var text = Describe(new ExchangeApiException(ExchangeKind.Okx, HttpStatusCode.Unauthorized, "60009", "Login failed."));
 
-        Assert.Equal("Okx: Login failed. (code 60009) [HTTP 401]", text);
+        Assert.Equal("OKX: Login failed. (code 60009) [HTTP 401]", text);
     }
 
     [Fact]

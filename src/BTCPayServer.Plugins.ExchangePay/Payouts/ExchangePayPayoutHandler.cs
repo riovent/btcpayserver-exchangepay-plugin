@@ -5,6 +5,7 @@ using BTCPayServer.HostedServices;
 using BTCPayServer.Payments.Bitcoin;
 using BTCPayServer.Payouts;
 using ExchangePay.Core.Catalog;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Newtonsoft.Json.Linq;
 using PayoutData = BTCPayServer.Data.PayoutData;
@@ -23,11 +24,14 @@ public sealed class ExchangePayPayoutHandler : IPayoutHandler, IHasNetwork
     private readonly PayoutOffers _offers;
     private readonly IPayoutGateway _payouts;
     private readonly string _root;
+    private readonly IHttpContextAccessor? _requests;
 
     /// <param name="rootPath">What BTCPay Server is served below ("/" unless the operator set a root path).</param>
+    /// <param name="requests">The request a proof is read for, which says whether its visitor is signed in.</param>
     public ExchangePayPayoutHandler(AssetDefinition asset, BTCPayNetwork network, PayoutOffers offers, IPayoutGateway payouts,
-        string? rootPath = null)
+        string? rootPath = null, IHttpContextAccessor? requests = null)
     {
+        _requests = requests;
         _asset = asset;
         Network = network;
         _offers = offers;
@@ -54,13 +58,35 @@ public sealed class ExchangePayPayoutHandler : IPayoutHandler, IHasNetwork
     /// <summary>The amount limits of the pull payment are BTCPay's own.</summary>
     public (bool valid, string? error) ValidateClaimDestination(IClaimDestination claimDestination, PullPaymentBlob? pullPaymentBlob) => (true, null);
 
+    /// <summary>
+    /// BTCPay puts the proof's link on two pages: the store's list of payouts and the pull payment's own
+    /// page, which whoever was given its address opens without signing in. A visitor who is signed in is
+    /// led to the plugin's page of the withdrawal, and BTCPay decides there whether that visitor may see
+    /// it. Everybody else is led to the transaction on the network's explorer once the exchange has named
+    /// one, and nowhere before that: a link into the store's pages would end at the sign-in.
+    /// </summary>
+    /// <remarks>
+    /// The explorer is the one that comes with the plugin. The one a store chose is read from the
+    /// database, and BTCPay asks for a proof in the middle of building a page, where nothing can be waited for.
+    /// </remarks>
     public IPayoutProof ParseProof(PayoutData payout)
     {
         ArgumentNullException.ThrowIfNull(payout);
         var proof = payout.Proof is { Length: > 0 } json ? TryParse(json) : null;
         var storeId = payout.StoreDataId;
-        return PayoutProof.Read(proof, rowId => _root + WithdrawalPath(storeId, rowId))!;
+        var signedIn = _requests?.HttpContext?.User.Identity?.IsAuthenticated == true;
+        return PayoutProof.Read(proof, (rowId, txId) => signedIn
+            ? _root + WithdrawalPath(storeId, rowId)
+            : NameBook.BuiltInTxLink(NetworkOf(payout), txId))!;
     }
+
+    /// <summary>The network a payout goes to, read from the destination BTCPay stored with it.</summary>
+    private static string? NetworkOf(PayoutData payout) =>
+        payout.Blob is { Length: > 0 } blob && TryParse(blob) is { } stored
+        && stored.GetValue("destination", StringComparison.OrdinalIgnoreCase) is { Type: JTokenType.String } destination
+        && PayoutDestination.TryParse(destination.Value<string>(), out var parsed, out _)
+            ? parsed.NetworkId
+            : null;
 
     public void StartBackgroundCheck(Action<Type[]> subscribe)
     {

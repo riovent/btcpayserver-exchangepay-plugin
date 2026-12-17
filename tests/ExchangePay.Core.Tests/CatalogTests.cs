@@ -121,4 +121,59 @@ public class CatalogTests
             Assert.Equal(d.Kind, client.Exchange);
         });
     }
+
+    [Fact]
+    public void Only_the_exchange_whose_markets_go_by_the_holder_s_country_asks_for_the_country()
+    {
+        Assert.Equal(["kraken"], ExchangeRegistry.All.Where(d => d.WantsCountry).Select(d => d.Id));
+    }
+
+    [Fact]
+    public async Task An_exchange_asks_for_the_country_exactly_when_its_client_passes_the_country_on()
+    {
+        var wrong = new List<string>();
+        foreach (var descriptor in ExchangeRegistry.All)
+        {
+            // No answer is prepared: what counts is what the client asks the exchange.
+            var http = new FakeHttp();
+            var client = descriptor.CreateClient(http.Client(), new ExchangeConnectionOptions
+            {
+                Exchange = descriptor.Kind,
+                Credentials = new ExchangeCredentials("key", "c2VjcmV0", "passphrase"),
+                Country = "DE"
+            }, TimeProvider.System);
+            try
+            {
+                // Two assets every account may trade, wherever its holder lives.
+                await client.GetSpotMarketAsync("ETH", "USDC");
+            }
+            catch (Exception)
+            {
+                // The fake has no answer for any request, and an exchange without trading has no market.
+            }
+
+            var passedOn = http.Requests.Any(r => r.Uri.Query.Contains("country", StringComparison.OrdinalIgnoreCase) ||
+                                                  r.Body.Contains("country", StringComparison.OrdinalIgnoreCase));
+            if (descriptor.WantsCountry != passedOn)
+                wrong.Add($"{descriptor.Id} asks for the country: {descriptor.WantsCountry}. Its client passes one on: {passedOn}.");
+        }
+        Assert.Empty(wrong);
+    }
+
+    [Fact]
+    public void Only_the_exchange_that_may_ask_for_a_second_factor_before_a_sale_says_so()
+    {
+        Assert.Equal(["coinbase"], ExchangeRegistry.All.Where(d => d.SecondFactorMayBeAsked).Select(d => d.Id));
+    }
+
+    [Fact]
+    public void What_a_form_asks_of_one_exchange_is_asked_of_no_exchange_unless_its_descriptor_says_so()
+    {
+        // A descriptor that sets nothing asks for nothing: a new exchange gets neither question by itself.
+        var plain = ExchangeRegistry.All.First(d => !d.WantsCountry && !d.SecondFactorMayBeAsked) with { };
+        Assert.False(plain.WantsCountry);
+        Assert.False(plain.SecondFactorMayBeAsked);
+        Assert.True((plain with { WantsCountry = true }).WantsCountry);
+        Assert.True((plain with { SecondFactorMayBeAsked = true }).SecondFactorMayBeAsked);
+    }
 }

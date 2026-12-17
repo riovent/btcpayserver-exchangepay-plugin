@@ -71,6 +71,7 @@ public sealed class BitstampClient(HttpClient http, ExchangeConnectionOptions op
             var depositOpen = Enabled(currency, "deposit") ?? true;
             var withdrawOpen = Enabled(currency, "withdrawal") ?? true;
             var networks = currency.Arr("networks").ToArray();
+            var assetName = DisplayText(currency.Str("name"));
             foreach (var n in networks)
             {
                 var chain = n.Str("network");
@@ -85,6 +86,7 @@ public sealed class BitstampClient(HttpClient http, ExchangeConnectionOptions op
                     Asset = asset,
                     Chain = chain,
                     NetworkId = networkId,
+                    AssetName = assetName,
                     DepositEnabled = depositOpen && (Enabled(n, "deposit") ?? true),
                     WithdrawEnabled = withdrawOpen && (Enabled(n, "withdrawal") ?? true),
                     WithdrawFee = FeeOf(fees, asset, chain, networks.Length),
@@ -175,8 +177,10 @@ public sealed class BitstampClient(HttpClient http, ExchangeConnectionOptions op
         // anyway. An upper bound read in the wrong unit would hide every deposit.
         var since = query.From.ToUnixTimeSeconds().Inv();
         var result = new Dictionary<string, DepositRecord>();
+        var pages = Pages(PageSize);
         for (var offset = 0; ; offset += PageSize)
         {
+            pages.Next();
             var page = await SignedAsync(HttpMethod.Get, DepositsPath,
             [
                 new("limit", PageSize.Inv()),
@@ -289,6 +293,7 @@ public sealed class BitstampClient(HttpClient http, ExchangeConnectionOptions op
     /// </summary>
     internal async Task<JsonElement> SignedAsync(HttpMethod method, string path, IEnumerable<KeyValuePair<string, string?>> parameters, CancellationToken cancellationToken)
     {
+        RequireKeyThatCanBeSent();
         var encoded = RequestSigner.BuildQuery(parameters);
         var inQuery = method == HttpMethod.Get;
         var uri = Endpoint(inQuery && encoded.Length > 0 ? $"{path}?{encoded}" : path);
@@ -317,7 +322,7 @@ public sealed class BitstampClient(HttpClient http, ExchangeConnectionOptions op
     private Uri Endpoint(string pathAndQuery) => new(BaseUri.AbsoluteUri.TrimEnd('/') + "/" + pathAndQuery);
 
     protected override (string? Code, string Message) ReadError(JsonElement root) =>
-        (root.Str("code"), ErrorText(root) ?? "Request failed");
+        (root.Str("code"), ErrorText(root) ?? ExchangeWords.NoMessage);
 
     // Some calls answer HTTP 200 with {"status":"error",...} or {"error":...}.
     protected override (string? Code, string Message, HttpStatusCode? Status)? ReadBodyError(JsonElement root)
@@ -325,7 +330,7 @@ public sealed class BitstampClient(HttpClient http, ExchangeConnectionOptions op
         if (root.ValueKind != JsonValueKind.Object)
             return null;
         var failed = string.Equals(root.Str("status"), "error", StringComparison.OrdinalIgnoreCase) || root.TryGetProperty("error", out _);
-        return failed ? (root.Str("code"), ErrorText(root) ?? "Request failed", null) : null;
+        return failed ? (root.Str("code"), ErrorText(root) ?? ExchangeWords.NoMessage, null) : null;
     }
 
     /// <summary>The reason of an error answer. Bitstamp sends it as text, as a list or as lists per field.</summary>
@@ -346,7 +351,11 @@ public sealed class BitstampClient(HttpClient http, ExchangeConnectionOptions op
         JsonValueKind.String => e.GetString() ?? "",
         JsonValueKind.Number => e.GetRawText(),
         JsonValueKind.Array => string.Join("; ", e.EnumerateArray().Select(Flatten).Where(s => s.Length > 0)),
-        JsonValueKind.Object => string.Join("; ", e.EnumerateObject().Select(p => Flatten(p.Value)).Where(s => s.Length > 0)),
+        // Reasons per field keep the field's name; "__all__" is Bitstamp's name for "the request as a whole".
+        JsonValueKind.Object => string.Join("; ", e.EnumerateObject()
+            .Select(p => (p.Name, Text: Flatten(p.Value)))
+            .Where(p => p.Text.Length > 0)
+            .Select(p => p.Name == "__all__" ? p.Text : $"{p.Name}: {p.Text}")),
         _ => ""
     };
 }

@@ -22,7 +22,7 @@ public sealed class MigrationTests(TestDatabase database) : IClassFixture<TestDa
             .SqlQuery<string>($"SELECT table_name AS \"Value\" FROM information_schema.tables WHERE table_schema = {Schema}")
             .ToListAsync();
 
-        foreach (var table in new[] { "Accounts", "Reservations", "Deposits", "AddressCache", "StoreSettings" }.Concat(TestDatabase.SettlementTables))
+        foreach (var table in new[] { "Accounts", "AccountCatalogues", "Reservations", "Deposits", "AddressCache", "StoreSettings" }.Concat(TestDatabase.SettlementTables))
             Assert.Contains(table, tables);
     }
 
@@ -31,16 +31,18 @@ public sealed class MigrationTests(TestDatabase database) : IClassFixture<TestDa
     {
         await using var db = database.CreateContext();
         Assert.Equal(["20261213000000_Init", "20261214000000_SettlementAndPayouts", "20261214120000_SettlementLedgerSweep",
-                "20261215000000_StepPriceBeforeSend", "20261216100000_ListPages"],
+                "20261215000000_StepPriceBeforeSend", "20261216100000_ListPages", "20261216124450_AccountCatalogues",
+                "20261216135354_CreditedSince", "20261216161001_PayoutReportedAmount", "20261216185552_MoneyTableIndexes",
+                "20261216193220_DepositIdIndex", "20261217070610_GiftCards", "20261217111110_GiftCardDecisions"],
             await db.Database.GetAppliedMigrationsAsync());
     }
 
     [Fact]
     public async Task The_migrations_create_every_column_the_model_describes_and_no_other()
     {
-        // The migrations and the snapshot are written by hand. The_model_matches_the_migrations holds the
-        // snapshot against the model. This holds against the model what the migrations really create:
-        // every column, its type, and whether it may be empty.
+        // The tools write a migration, and a person may amend it afterwards. The_model_matches_the_migrations
+        // holds the snapshot against the model. This holds against the model what the migrations really
+        // create: every column, its type, and whether it may be empty.
         await using var db = database.CreateContext();
         var described = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var entity in db.Model.GetEntityTypes())
@@ -117,6 +119,25 @@ public sealed class MigrationTests(TestDatabase database) : IClassFixture<TestDa
         Assert.Equal("(\"ArrivalDepositId\" IS NOT NULL)", await ConditionOfAsync(ExchangePayDbContext.ArrivalIndex));
         Assert.Equal("(\"ReplacedAt\" IS NULL)", await ConditionOfAsync(ExchangePayDbContext.CurrentDestinationIndex));
         Assert.Equal("(\"LiftedAt\" IS NULL)", await ConditionOfAsync(ExchangePayDbContext.OpenPauseIndex));
+
+        // A gift card's code may be sent again only after rows that say it was not redeemed.
+        GiftCardRedemptionState[] mayBeRedeemed =
+        [
+            GiftCardRedemptionState.Sending, GiftCardRedemptionState.Unknown, GiftCardRedemptionState.Undecided, GiftCardRedemptionState.Redeemed
+        ];
+        GiftCardRedemptionState[] notRedeemed = [GiftCardRedemptionState.Refused, GiftCardRedemptionState.NotRedeemed];
+        Assert.Equal(Enum.GetValues<GiftCardRedemptionState>().Order(), mayBeRedeemed.Concat(notRedeemed).Order());
+        Assert.Equal($"(\"State\" = ANY (ARRAY[{Quoted(mayBeRedeemed)}]))", await ConditionOfAsync(ExchangePayDbContext.OpenGiftCardIndex));
+        // The service asks the same of a row before it sends a code as the index asks of it.
+        var mayHaveCredited = GiftCardPayments.MayHaveCredited.Compile();
+        Assert.All(Enum.GetValues<GiftCardRedemptionState>(), state => Assert.Equal(mayBeRedeemed.Contains(state), mayHaveCredited(new GiftCardRedemptionData
+        {
+            Id = "entry", StoreId = "store", InvoiceId = "invoice", AccountId = "account", AccountKey = "exchange:uid", CodeHash = "digest", CodeHint = "",
+            State = state
+        })));
+        // The lookups take the entries whose code was sent and whose outcome nobody knows.
+        GiftCardRedemptionState[] lookedUp = [GiftCardRedemptionState.Sending, GiftCardRedemptionState.Unknown];
+        Assert.Equal($"(\"State\" = ANY (ARRAY[{Quoted(lookedUp)}]))", await ConditionOfAsync(ExchangePayDbContext.LookedUpGiftCardIndex));
     }
 
     private static string Quoted<T>(IEnumerable<T> states) where T : struct, Enum =>
@@ -149,7 +170,7 @@ public sealed class MigrationTests(TestDatabase database) : IClassFixture<TestDa
     [Fact]
     public async Task The_migrations_create_every_index_the_model_describes_and_no_other()
     {
-        // The model and its snapshot can agree while the migration, which was amended by hand, creates
+        // The model and its snapshot can agree while a migration that was amended by hand creates
         // something else. What counts is what the database has after the migrations ran.
         await using var db = database.CreateContext();
         var described = db.Model.GetEntityTypes().SelectMany(t => t.GetIndexes())
@@ -169,6 +190,14 @@ public sealed class MigrationTests(TestDatabase database) : IClassFixture<TestDa
         // Primary keys are not indexes of the model, and the exclusion constraint is SQL the model cannot describe.
         foreach (var name in created.Keys.Where(n => n.StartsWith("PK_", StringComparison.Ordinal) || n == ExchangePayDbContext.ClaimExclusion).ToArray())
             created.Remove(name);
+        // Neither can it describe an index over a text in small letters: the two over transaction ids are
+        // SQL of their migration, and are what they are named for.
+        foreach (var name in new[] { ExchangePayDbContext.PayoutTxIdIndex, ExchangePayDbContext.StepTxIdIndex })
+        {
+            Assert.True(created.Remove(name, out var definition), name);
+            Assert.Contains("(lower(\"TxId\"))", definition);
+            Assert.StartsWith("CREATE INDEX", definition);
+        }
 
         Assert.Equal(described.Keys.Order(StringComparer.Ordinal), created.Keys.Order(StringComparer.Ordinal));
         foreach (var (name, index) in described)
@@ -203,15 +232,16 @@ public sealed class MigrationTests(TestDatabase database) : IClassFixture<TestDa
         Assert.Equal("((\"InvoiceId\" IS NULL) AND (\"SetAsideAt\" IS NULL))", await ConditionOfAsync(ExchangePayDbContext.UndecidedIndex));
 
         // The ledger's sweep: what a counted deposit is, apart from the store's ledger start, by the
-        // names its state and its payment's status are stored under.
+        // names its state and its payment's status are stored under. Money that was credited to a wallet
+        // the sales do not sell from is never counted.
         Assert.Equal(
             "((\"SettlementCounted\" IS NULL) AND (\"InvoiceId\" IS NOT NULL) AND (\"PaymentId\" IS NOT NULL) AND " +
-            "(\"State\" = 'Settled') AND (\"PaymentStatus\" = 'Settled') AND (\"Amount\" > (0)::numeric))",
+            "(\"State\" = 'Settled') AND (\"PaymentStatus\" = 'Settled') AND (\"Amount\" > (0)::numeric) AND (NOT \"OutsideLedger\"))",
             await ConditionOfAsync(ExchangePayDbContext.UncountedIndex));
         Assert.Equal(
             "((\"SettlementCounted\" IS NOT NULL) AND ((\"InvoiceId\" IS NULL) OR (\"PaymentId\" IS NULL) OR " +
             "(\"State\" <> 'Settled') OR (\"PaymentStatus\" IS NULL) OR (\"PaymentStatus\" <> 'Settled') OR " +
-            "(\"SettlementCounted\" <> \"Amount\")))",
+            "(\"SettlementCounted\" <> \"Amount\") OR \"OutsideLedger\"))",
             await ConditionOfAsync(ExchangePayDbContext.MiscountedIndex));
     }
 

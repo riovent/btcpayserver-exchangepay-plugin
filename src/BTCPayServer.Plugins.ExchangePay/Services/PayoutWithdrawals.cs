@@ -3,6 +3,7 @@ using BTCPayServer.Client.Models;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Payouts;
 using ExchangePay.Core;
+using ExchangePay.Core.Catalog;
 using ExchangePay.Core.Exchanges;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -51,8 +52,11 @@ public sealed record PayoutStartResult
     public string? HistoryOf { get; init; }
 }
 
-/// <summary>The rows the worker has something to do for.</summary>
-public sealed record PayoutWork(IReadOnlyList<string> Process, IReadOnlyList<string> Sync);
+/// <summary>
+/// The rows the worker has something to do for, and for each of them the key of the exchange account it
+/// is paid from: rows of one account are worked one after the other, accounts side by side.
+/// </summary>
+public sealed record PayoutWork(IReadOnlyList<string> Process, IReadOnlyList<string> Sync, IReadOnlyDictionary<string, string> HoldKeys);
 
 /// <summary>
 /// The withdrawal that pays a BTCPay payout. A person starts it on the Send
@@ -71,11 +75,15 @@ public sealed partial class PayoutWithdrawals(
     PayoutLateResults lateResults,
     IPayoutGateway gateway,
     SettlementSignal signal,
+    CreditedSince credited,
     ILogger<PayoutWithdrawals> logger)
 {
     /// <summary>How long the Send page has to mark the payout before the worker looks at a row it left <c>Created</c>.</summary>
     public static readonly TimeSpan CreatedGrace = TimeSpan.FromMinutes(1);
+    /// <summary>How many rows one pass of the worker carries on.</summary>
     public const int Batch = 100;
+    /// <summary>How many rows on their way one pass compares with BTCPay's payouts.</summary>
+    public const int CompareBatch = Batch * 10;
     public const int MaxErrorLength = 500;
 
     public const string SendAction = "PayoutSend";
@@ -109,6 +117,8 @@ public sealed partial class PayoutWithdrawals(
     public const string AbsentText = "{0} did not list this withdrawal at {1} and at {2}. ";
     public const string BalanceNotLowerText = "The balance is not lower than before the request.";
     public const string BalanceLowerText = "The balance is lower than before the request.";
+    public const string BalanceHiddenText =
+        "The balance is not lower than before the request, but what was credited to the account since then may hide what left it.";
     public const string EarlierNotLookedUpText =
         "An earlier withdrawal of this payout could not be looked up at its exchange. Nothing was sent; the payout can be sent again.";
     public const string EarlierTurnedUpText =
@@ -117,7 +127,7 @@ public sealed partial class PayoutWithdrawals(
     private const string Schema = ExchangePayConstants.DatabaseSchema;
 
     /// <summary>One payout is worked on by one transaction at a time.</summary>
-    internal const string PayoutLock = "SELECT pg_advisory_xact_lock(hashtext('exchangepay-payout:' || {0}))";
+    internal static string PayoutLock(string payoutId) => "payout|" + payoutId;
 
     internal const string LockRow =
         $"SELECT * FROM \"{Schema}\".\"PayoutWithdrawals\" WHERE \"Id\" = {{0}} FOR UPDATE";
@@ -163,7 +173,14 @@ public sealed partial class PayoutWithdrawals(
     /// first, <c>Created</c>, with what it reserves and the person's decision, under the payout's lock; only
     /// then is BTCPay's payout marked, and the row becomes <c>Queued</c>. The worker sends it.
     /// </summary>
-    public async Task<PayoutStartResult> StartAsync(PayoutSendRequest request, CancellationToken cancellationToken = default)
+    public Task<PayoutStartResult> StartAsync(PayoutSendRequest request, CancellationToken cancellationToken = default) =>
+        StartAsync(request, reads: null, cancellationToken);
+
+    /// <summary>
+    /// The same, for one of several payouts of one press: what the press has read at the exchanges so far
+    /// is used, and added to, so that an account is not asked again for every payout it pays.
+    /// </summary>
+    public async Task<PayoutStartResult> StartAsync(PayoutSendRequest request, PayoutReads? reads, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
         var view = await gateway.GetAsync(request.StoreId, request.PayoutId, cancellationToken);
@@ -189,7 +206,7 @@ public sealed partial class PayoutWithdrawals(
             }
         }
 
-        var planned = await planner.PlanAsync(request.StoreId, request.AccountId, asset!, destination!, amount, own: null, refresh: true, cancellationToken);
+        var planned = await planner.PlanAsync(request.StoreId, request.AccountId, asset!, destination!, amount, own: null, refresh: true, reads, cancellationToken);
         if (planned.Plan is not { } plan)
             return Refused(planned.Refusal!);
         if (request.Amount != amount || request.Destination != destination!.ToString() || request.Fee != plan.Fee || request.Total != plan.Total)
@@ -202,7 +219,7 @@ public sealed partial class PayoutWithdrawals(
         {
             refusal = await SettlementSql.TransactAsync(dbFactory, async db =>
             {
-                await db.Database.ExecuteSqlRawAsync(PayoutLock, [request.PayoutId], cancellationToken);
+                await NamedLocks.TakeAsync(db, PayoutLock(request.PayoutId), cancellationToken);
                 var current = await gateway.GetAsync(request.StoreId, request.PayoutId, cancellationToken);
                 if (current is null)
                     return PayoutGoneText;
@@ -298,7 +315,7 @@ public sealed partial class PayoutWithdrawals(
         {
             marked = await SettlementSql.TransactAsync(dbFactory, async db =>
             {
-                await db.Database.ExecuteSqlRawAsync(PayoutLock, [request.PayoutId], CancellationToken.None);
+                await NamedLocks.TakeAsync(db, PayoutLock(request.PayoutId), CancellationToken.None);
                 var row = await LockAsync(db, rowId, PayoutWithdrawalState.Created, leased: false);
                 if (row is null)
                 {
@@ -369,45 +386,95 @@ public sealed partial class PayoutWithdrawals(
 
     /// <summary>
     /// What the worker has to do in this pass: rows to carry on, and rows whose payout in BTCPay is not in
-    /// the state the row asks for. Rows on their way are compared with BTCPay every pass.
+    /// the state the row asks for.
+    /// <para>
+    /// A pass carries on at most <see cref="Batch"/> rows, the ones that have been due longest first. A row
+    /// that cannot move is left out, so that it takes no place from one that can: a queued row that
+    /// already says it waits for its exchange account's hold, for as long as somebody else has that hold,
+    /// and a row to look up at an exchange account whose exchange asked for fewer requests, until that
+    /// wait is over. However many rows wait behind one exchange account, the rows of every other one are
+    /// reached.
+    /// </para>
+    /// <para>
+    /// Rows on their way are compared with BTCPay <see cref="CompareBatch"/> at a time, oldest first; a
+    /// pass carries on where the one before stopped and starts over after the last row.
+    /// </para>
     /// </summary>
-    public async Task<PayoutWork> FindWorkAsync(CancellationToken cancellationToken = default)
+    public Task<PayoutWork> FindWorkAsync(CancellationToken cancellationToken = default) => FindWorkAsync([], cancellationToken);
+
+    /// <summary>
+    /// The same, without the rows of the exchange accounts named by <paramref name="exceptHoldKeys"/>: the
+    /// accounts that are still at work on what an earlier pass found. Their rows would only take the places
+    /// of rows that can be worked.
+    /// </summary>
+    public async Task<PayoutWork> FindWorkAsync(IReadOnlyCollection<string> exceptHoldKeys, CancellationToken cancellationToken)
     {
+        var except = exceptHoldKeys.Count > 0;
         List<string> process;
         List<string> sync;
         List<PayoutWithdrawalData> open;
+        var holdKeys = new Dictionary<string, string>(StringComparer.Ordinal);
         var owner = Owner;
+        var after = compareAfter;
         await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
         {
             var now = await db.NowAsync(cancellationToken);
             var grace = now - CreatedGrace;
-            process = await db.PayoutWithdrawals.AsNoTracking()
+            process = (await db.PayoutWithdrawals.AsNoTracking()
                 .Where(w => (w.LeaseOwner == owner || w.LeaseOwner == null || w.LeaseUntil < now) &&
+                            (!except || !exceptHoldKeys.Contains(w.HoldKey)) &&
                             ((w.State == PayoutWithdrawalState.Created && w.CreatedAt <= grace) ||
-                             (w.State == PayoutWithdrawalState.Queued && (w.NextLookupAt == null || w.NextLookupAt <= now)) ||
+                             (w.State == PayoutWithdrawalState.Queued && (w.NextLookupAt == null || w.NextLookupAt <= now) &&
+                              !(w.Error == WaitsForHoldText && db.ExchangeAccountLimits.Any(l =>
+                                  l.HoldKey == w.HoldKey && l.HeldBy != null && l.HeldBy != AccountLimits.PayoutHolderPrefix + w.Id))) ||
                              w.State == PayoutWithdrawalState.Sending ||
                              ((w.State == PayoutWithdrawalState.Accepted || w.State == PayoutWithdrawalState.Unknown ||
-                               w.State == PayoutWithdrawalState.Duplicate) && w.NextLookupAt <= now)))
-                .OrderBy(w => w.CreatedAt).Select(w => w.Id).Take(Batch).ToListAsync(cancellationToken);
-            sync = await db.PayoutWithdrawals.AsNoTracking()
+                               w.State == PayoutWithdrawalState.Duplicate) && w.NextLookupAt <= now &&
+                              !db.ExchangeAccountLimits.Any(l => l.HoldKey == w.HoldKey && l.RateLimitedUntil > now))))
+                .OrderBy(w => w.NextLookupAt ?? w.CreatedAt).ThenBy(w => w.CreatedAt).ThenBy(w => w.Id)
+                .Select(w => new { w.Id, w.HoldKey }).Take(Batch).ToListAsync(cancellationToken))
+                .Select(w => Noted(w.Id, w.HoldKey)).ToList();
+            sync = (await db.PayoutWithdrawals.AsNoTracking()
                 .Where(w => (w.State == PayoutWithdrawalState.Completed || w.State == PayoutWithdrawalState.Failed ||
                              w.State == PayoutWithdrawalState.Refused || w.State == PayoutWithdrawalState.NotSent ||
                              w.State == PayoutWithdrawalState.TakenBack) &&
-                            (w.SyncedState == null || w.SyncedState == InProgressMark))
-                .OrderBy(w => w.UpdatedAt).Select(w => w.Id).Take(Batch).ToListAsync(cancellationToken);
-            open = await db.PayoutWithdrawals.AsNoTracking()
+                            (w.SyncedState == null || w.SyncedState == InProgressMark) &&
+                            (!except || !exceptHoldKeys.Contains(w.HoldKey)))
+                .OrderBy(w => w.UpdatedAt).Select(w => new { w.Id, w.HoldKey }).Take(Batch).ToListAsync(cancellationToken))
+                .Select(w => Noted(w.Id, w.HoldKey)).ToList();
+            var onTheirWay = db.PayoutWithdrawals.AsNoTracking()
                 .Where(w => w.State == PayoutWithdrawalState.Queued || w.State == PayoutWithdrawalState.Sending ||
-                            w.State == PayoutWithdrawalState.Accepted || w.State == PayoutWithdrawalState.Unknown)
-                .OrderBy(w => w.CreatedAt).Take(Batch * 10).ToListAsync(cancellationToken);
+                            w.State == PayoutWithdrawalState.Accepted || w.State == PayoutWithdrawalState.Unknown);
+            if (after is not null)
+                onTheirWay = onTheirWay.Where(w => w.CreatedAt > after.CreatedAt || (w.CreatedAt == after.CreatedAt && string.Compare(w.Id, after.Id) > 0));
+            open = await onTheirWay.OrderBy(w => w.CreatedAt).ThenBy(w => w.Id).Take(CompareBatch).ToListAsync(cancellationToken);
         }
+        // A full list has rows behind it: the next pass goes on after its last one. A list that is not
+        // full was the end, and the next pass starts over.
+        compareAfter = open.Count == CompareBatch ? new CompareCursor(open[^1].CreatedAt, open[^1].Id) : null;
         if (open.Count > 0)
         {
             var views = (await gateway.GetManyAsync(open.Select(w => w.PayoutId).Distinct().ToList(), cancellationToken))
                 .ToDictionary(v => v.Id, StringComparer.Ordinal);
-            sync.AddRange(open.Where(w => NeedsSync(w, views.GetValueOrDefault(w.PayoutId) is { } v && v.StoreId == w.StoreId ? v : null)).Select(w => w.Id));
+            // The rows on their way of an account that is left out wait with the rest of its work.
+            sync.AddRange(open.Where(w => !(except && exceptHoldKeys.Contains(w.HoldKey)) &&
+                                          NeedsSync(w, views.GetValueOrDefault(w.PayoutId) is { } v && v.StoreId == w.StoreId ? v : null))
+                .Select(w => Noted(w.Id, w.HoldKey)));
         }
-        return new PayoutWork(process, sync);
+        return new PayoutWork(process, sync, holdKeys);
+
+        string Noted(string id, string holdKey)
+        {
+            holdKeys[id] = holdKey;
+            return id;
+        }
     }
+
+    /// <summary>The last row on its way that was compared with BTCPay, when there are more behind it.</summary>
+    private sealed record CompareCursor(DateTimeOffset CreatedAt, string Id);
+
+    // Kept by this process alone: every process compares all rows, each in its own passes.
+    private volatile CompareCursor? compareAfter;
 
     /// <summary>True when BTCPay's payout is not what a row on its way asks for, and the difference was not noted yet.</summary>
     internal static bool NeedsSync(PayoutWithdrawalData row, PayoutView? view)
@@ -472,7 +539,7 @@ public sealed partial class PayoutWithdrawals(
     {
         var queued = await SettlementSql.TransactAsync<bool?>(dbFactory, async db =>
         {
-            await db.Database.ExecuteSqlRawAsync(PayoutLock, [row.PayoutId], cancellationToken);
+            await NamedLocks.TakeAsync(db, PayoutLock(row.PayoutId), cancellationToken);
             var locked = await LockAsync(db, row.Id, PayoutWithdrawalState.Created, leased: false);
             if (locked is null)
                 return null;
@@ -528,11 +595,13 @@ public sealed partial class PayoutWithdrawals(
             return;
         if (held == false)
         {
-            await WaitAsync(row, WaitsForHoldText, atOnce: true);
+            // The row keeps the time it has been due since, and with it its place among the rows that wait:
+            // it is left out of the passes until the hold is free, and then it is taken in its turn.
+            await WaitAsync(row, WaitsForHoldText, until: row.NextLookupAt, atOnce: true);
             return;
         }
 
-        IExchangeClient client;
+        IWithdrawals client;
         try
         {
             client = clients.GetClient(account);
@@ -540,6 +609,14 @@ public sealed partial class PayoutWithdrawals(
         catch (AccountUnavailableException e)
         {
             await WaitAsync(row, e.Message);
+            return;
+        }
+        // A client that does not withdraw through the exchange's API throws before any request leaves, and
+        // what a call throws is never read as a refusal. Here it is certain that nothing left: the row is
+        // taken back, and no person has to settle an outcome that is not in doubt.
+        if (!client.SupportsWithdrawal)
+        {
+            await TakeBackAsync(row, SettlementForwarding.CannotWithdrawText);
             return;
         }
 
@@ -590,6 +667,10 @@ public sealed partial class PayoutWithdrawals(
         }
 
         var destination = new PayoutDestination(row.NetworkId, row.Address, row.Memo);
+        // What was credited to the account before this time is in the balance the plan reads.
+        DateTimeOffset balanceAt;
+        await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
+            balanceAt = await db.NowAsync(cancellationToken);
         var planned = await planner.PlanAsync(row.StoreId, row.AccountId, row.Asset, destination, row.PayoutAmount, own: row, refresh: true, cancellationToken);
         if (planned.ReadFailed)
         {
@@ -616,7 +697,7 @@ public sealed partial class PayoutWithdrawals(
         var started = time.GetTimestamp();
         var moved = await SettlementSql.TransactAsync(dbFactory, async db =>
         {
-            await db.Database.ExecuteSqlRawAsync(PayoutLock, [row.PayoutId], cancellationToken);
+            await NamedLocks.TakeAsync(db, PayoutLock(row.PayoutId), cancellationToken);
             var renewed = await db.Database.SqlQueryRaw<DateTimeOffset>(RenewLease, row.Id, Owner, MoneyRequests.LeaseDuration).ToListAsync(cancellationToken);
             if (renewed.Count == 0)
                 return (Move.LeaseLost, (PayoutWithdrawalData?)null, (string?)null);
@@ -640,6 +721,7 @@ public sealed partial class PayoutWithdrawals(
             locked.RequestedAt = renewed[0];
             locked.LookupUntil = renewed[0] + MoneyRequests.LookupSpan;
             locked.BalanceBefore = plan.Balance;
+            locked.BalanceBeforeAt = balanceAt;
             locked.NextLookupAt = null;
             locked.Error = null;
             locked.UpdatedAt = renewed[0];
@@ -745,6 +827,7 @@ public sealed partial class PayoutWithdrawals(
             locked.RequestedAt = null;
             locked.LookupUntil = null;
             locked.BalanceBefore = null;
+            locked.BalanceBeforeAt = null;
             locked.NextLookupAt = now;
             locked.Error = NotInTimeText;
             locked.UpdatedAt = now;
@@ -847,7 +930,7 @@ public sealed partial class PayoutWithdrawals(
             }
         }
 
-        IExchangeClient client;
+        IWithdrawals client;
         try
         {
             client = clients.GetClient(account);
@@ -873,12 +956,12 @@ public sealed partial class PayoutWithdrawals(
             found = await client.GetWithdrawalAsync(row.ExternalId, row.ClientId, row.Asset, linked.Token) is { } status
                 ? MoneyRequests.FromWithdrawalStatus(status)
                 : null;
-            await NoteAnsweredAsync(row.HoldKey);
+            await AccountBackoff.NoteAnsweredAsync(dbFactory, logger, row.HoldKey);
         }
         catch (Exception e)
         {
             // A lookup that throws settles nothing, whatever it throws.
-            await NoteFailureAsync(row.HoldKey, e);
+            await AccountBackoff.NoteFailureAsync(dbFactory, logger, row.HoldKey, e);
             logger.LogWarning(e, "Withdrawal {RowId} (client id {ClientId}): the lookup failed. It settles nothing.", row.Id, row.ClientId);
             await ScheduleAsync(row, next, countLookup: true);
             return;
@@ -890,7 +973,7 @@ public sealed partial class PayoutWithdrawals(
             if (found is { State: SettlementStepState.Done or SettlementStepState.Failed })
                 await EndDuplicateAsync(row, found);
             else
-                await ScheduleAsync(row, next, countLookup: true, externalId: found?.ExternalId, rawStatus: found?.RawStatus, txId: found?.TxId);
+                await ScheduleAsync(row, next, countLookup: true, externalId: found?.ExternalId, rawStatus: found?.RawStatus, txId: found?.TxId, fee: found?.Fee);
             return;
         }
 
@@ -913,7 +996,7 @@ public sealed partial class PayoutWithdrawals(
             var newTxId = !string.IsNullOrWhiteSpace(found.TxId) && found.TxId != row.TxId;
             await ScheduleAsync(row, next, countLookup: true, absentSeenAt: unlisted ? row.AbsentSeenAt ?? before : null,
                 clearAbsence: row.State == PayoutWithdrawalState.Accepted && !unlisted,
-                externalId: found.ExternalId, rawStatus: found.RawStatus, txId: found.TxId);
+                externalId: found.ExternalId, rawStatus: found.RawStatus, txId: found.TxId, fee: found.Fee);
             if (newTxId)
                 await TrySyncAsync(row.Id);
             return;
@@ -960,7 +1043,7 @@ public sealed partial class PayoutWithdrawals(
     /// decides: the times of two lookups that count, five minutes apart, and what the balance says. The row
     /// stays <c>Unknown</c> and keeps its hold.
     /// </summary>
-    private async Task AbsentAsync(PayoutWithdrawalData row, IExchangeClient client, AccountData account, DateTimeOffset before, bool clocksAgree,
+    private async Task AbsentAsync(PayoutWithdrawalData row, IWithdrawals client, AccountData account, DateTimeOffset before, bool clocksAgree,
         DateTimeOffset? next, CancellationToken cancellationToken)
     {
         var counts = clocksAgree &&
@@ -994,27 +1077,43 @@ public sealed partial class PayoutWithdrawals(
             IReadOnlyCollection<string> assets = [row.Asset];
             balance = (await client.GetBalancesAsync(assets, linked.Token))
                 .Where(b => string.Equals(b.Asset, row.Asset, StringComparison.OrdinalIgnoreCase)).Sum(b => b.Available);
-            await NoteAnsweredAsync(row.HoldKey);
+            await AccountBackoff.NoteAnsweredAsync(dbFactory, logger, row.HoldKey);
         }
         catch (Exception e)
         {
-            await NoteFailureAsync(row.HoldKey, e);
+            await AccountBackoff.NoteFailureAsync(dbFactory, logger, row.HoldKey, e);
             logger.LogWarning(e, "Withdrawal {RowId}: the balance could not be read after the second lookup that did not find it.", row.Id);
             await ScheduleAsync(row, next, countLookup: true);
             return;
         }
-        var notLower = row.BalanceBefore is { } balanceBefore && balance >= balanceBefore;
+        // What arrived since the request can hide what left: the balance is held against both.
+        BalanceReading reading;
+        try
+        {
+            reading = await credited.JudgeAsync(row.AccountKey, row.Asset, row.BalanceBefore, row.BalanceBeforeAt, balance, depositsReachWallet: true,
+                cancellationToken);
+        }
+        catch (Exception e)
+        {
+            await AccountBackoff.NoteFailureAsync(dbFactory, logger, row.HoldKey, e);
+            logger.LogWarning(e, "Withdrawal {RowId}: the deposits credited since the request could not be read after the second lookup that did not find it.", row.Id);
+            await ScheduleAsync(row, next, countLookup: true);
+            return;
+        }
         var evidence = string.Format(CultureInfo.InvariantCulture, AbsentText, PayoutPlanner.ExchangeName(account.Exchange), At(firstNull), At(before)) +
-                       (notLower ? BalanceNotLowerText : BalanceLowerText);
-        logger.LogWarning("Withdrawal {RowId} of payout {PayoutId} (client id {ClientId}): two lookups did not find it; {Asset} is {Balance} now and was {Before} before the request. It stays unknown until a person decides.",
-            row.Id, row.PayoutId, row.ClientId, row.Asset, balance, row.BalanceBefore);
+                       (reading.Lower ? BalanceLowerText : reading.Objects ? BalanceHiddenText : BalanceNotLowerText);
+        logger.LogWarning("Withdrawal {RowId} of payout {PayoutId} (client id {ClientId}): two lookups did not find it; {Asset} is {Balance} now and was {Before} before the request, and {Credited} was credited since. It stays unknown until a person decides.",
+            row.Id, row.PayoutId, row.ClientId, row.Asset, balance, row.BalanceBefore, reading.Credited);
         await ScheduleAsync(row, next, countLookup: true, error: evidence);
     }
+
+    /// <summary>What the evidence of two lookups that did not find a row ends with: what the balance said.</summary>
+    private static readonly string[] BalanceEvidence = [BalanceNotLowerText, BalanceLowerText, BalanceHiddenText];
 
     /// <summary>True once the answers of two lookups that did not find the row are written on it.</summary>
     public static bool HasAbsenceEvidence(PayoutWithdrawalData row) =>
         row.State == PayoutWithdrawalState.Unknown && row.Error is { } error &&
-        (error.EndsWith(BalanceNotLowerText, StringComparison.Ordinal) || error.EndsWith(BalanceLowerText, StringComparison.Ordinal));
+        BalanceEvidence.Any(text => error.EndsWith(text, StringComparison.Ordinal));
 
     private static string At(DateTimeOffset at) => at.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
 
@@ -1044,7 +1143,7 @@ public sealed partial class PayoutWithdrawals(
             return;
         await SettlementSql.TransactAsync(dbFactory, async db =>
         {
-            await db.Database.ExecuteSqlRawAsync(PayoutLock, [payoutId], cancellationToken);
+            await NamedLocks.TakeAsync(db, PayoutLock(payoutId), cancellationToken);
             var row = (await db.PayoutWithdrawals.FromSqlRaw(LockRow, rowId).ToListAsync(cancellationToken)).SingleOrDefault();
             if (row is null || row.State is PayoutWithdrawalState.Created or PayoutWithdrawalState.Duplicate)
                 return false;
@@ -1167,10 +1266,7 @@ public sealed partial class PayoutWithdrawals(
                 SettlementStepState.Refused => PayoutWithdrawalState.Refused,
                 _ => PayoutWithdrawalState.Unknown
             };
-            locked.ExternalId = answer.ExternalId ?? locked.ExternalId;
-            locked.RawStatus = answer.RawStatus ?? locked.RawStatus;
-            locked.Fee = answer.Fee ?? locked.Fee;
-            locked.TxId = answer.TxId ?? locked.TxId;
+            KeepFigures(locked, answer);
             if (newState != PayoutWithdrawalState.Unknown)
                 locked.AnsweredAt ??= now;
             if (oldState != PayoutWithdrawalState.Sending)
@@ -1237,9 +1333,25 @@ public sealed partial class PayoutWithdrawals(
     }
 
     /// <summary>
+    /// What an answer of the exchange says of a withdrawal is kept on its row: the exchange's id, its word
+    /// for the state, the fee, the amount it lists for a completed withdrawal and the transaction. What an
+    /// answer does not say stays as it was.
+    /// </summary>
+    internal static void KeepFigures(PayoutWithdrawalData row, Answer answer)
+    {
+        row.ExternalId = answer.ExternalId ?? row.ExternalId;
+        row.RawStatus = answer.RawStatus ?? row.RawStatus;
+        row.Fee = answer.Fee ?? row.Fee;
+        row.ReportedAmount = answer.Received ?? row.ReportedAmount;
+        row.TxId = answer.TxId ?? row.TxId;
+    }
+
+    /// <summary>
     /// Books a completed withdrawal: what left the account comes out of the row's part of the
     /// pool, and what the pool gave beyond that goes back to it. A withdrawal that completes after its
-    /// reservation was given back takes the amount from the pool, which owes what it no longer has.
+    /// reservation was given back takes the amount from the pool, which owes what it no longer has. Where
+    /// more left the account than the row was confirmed with (a fee on top above the confirmed one), the
+    /// pool pays that difference as far as it has it, and the entry says what it did not have.
     /// </summary>
     internal static async Task BookCompletedAsync(ExchangePayDbContext db, PayoutWithdrawalData row, DateTimeOffset now, string? decisionId, string note,
         decimal? left = null)
@@ -1252,7 +1364,8 @@ public sealed partial class PayoutWithdrawals(
             return;
         await db.SettlementPools.FromSqlRaw(SettlementSql.LockPool, poolId).AsNoTracking().ToListAsync(CancellationToken.None);
         // Where a person gave the amount that left the account, that figure stands for it.
-        var booked = Math.Min(row.PoolAmount, left ?? Left(row));
+        var took = left ?? Left(row);
+        var booked = Math.Min(row.PoolAmount, took);
         if (held)
         {
             await db.Database.ExecuteSqlRawAsync(SettlementSql.TakeReserved, [poolId, row.PoolAmount], CancellationToken.None);
@@ -1261,6 +1374,18 @@ public sealed partial class PayoutWithdrawals(
         }
         else
             await db.Database.ExecuteSqlRawAsync(SettlementLedger.Debit, [poolId, booked], CancellationToken.None);
+        // The row holds no more in the pool than it was confirmed with. What left beyond that is taken
+        // from what the pool has now, and never becomes a debt of the pool.
+        if (took - Confirmed(row) is > 0m and var above)
+        {
+            var more = await SettlementSql.TakeAsFarAsAvailableAsync(db, poolId, above, CancellationToken.None);
+            booked += more;
+            if (more < above)
+            {
+                var missing = $"{Digits.Plain(above)} {row.Asset} more than confirmed left the account, {Digits.Plain(more)} of that booked";
+                note = note.Length == 0 ? missing : $"{note}; {missing}";
+            }
+        }
         await db.Database.ExecuteSqlRawAsync(SettlementSql.AddPayoutEntry,
             [poolId, nameof(SettlementEntryKind.PayoutOut), -booked, row.Id, note, decisionId!], CancellationToken.None);
     }
@@ -1332,7 +1457,7 @@ public sealed partial class PayoutWithdrawals(
 
     /// <summary>Sets when the row is looked at next, and what the last lookup left, guarded by the row's state and the lease.</summary>
     private async Task ScheduleAsync(PayoutWithdrawalData row, DateTimeOffset? next, bool countLookup, DateTimeOffset? absentSeenAt = null,
-        bool clearAbsence = false, string? error = null, string? externalId = null, string? rawStatus = null, string? txId = null)
+        bool clearAbsence = false, string? error = null, string? externalId = null, string? rawStatus = null, string? txId = null, decimal? fee = null)
     {
         await SettlementSql.TransactAsync(dbFactory, async db =>
         {
@@ -1371,6 +1496,13 @@ public sealed partial class PayoutWithdrawals(
                 locked.TxId = txId;
                 changed = true;
             }
+            // The fee an exchange names for a withdrawal that is on its way is the most a person can know of
+            // it should the exchange never report its end.
+            if (fee is not null && locked.Fee != fee)
+            {
+                locked.Fee = fee;
+                changed = true;
+            }
             // A page's form is made for what a person saw; a lookup that found nothing new does not change that.
             if (changed)
                 locked.UpdatedAt = now;
@@ -1390,37 +1522,8 @@ public sealed partial class PayoutWithdrawals(
         return await db.PayoutWithdrawals.AsNoTracking().FirstOrDefaultAsync(w => w.Id == rowId, cancellationToken);
     }
 
-    private async Task NoteAnsweredAsync(string holdKey)
-    {
-        try
-        {
-            await using var db = await dbFactory.CreateDbContextAsync(CancellationToken.None);
-            await AccountLimits.NoteAnsweredAsync(db, holdKey, CancellationToken.None);
-        }
-        catch (Exception e)
-        {
-            logger.LogWarning(e, "The back-off of {HoldKey} could not be reset.", holdKey);
-        }
-    }
-
-    private async Task NoteFailureAsync(string holdKey, Exception exception)
-    {
-        if (exception is not ExchangeApiException { IsRateLimited: true })
-            return;
-        try
-        {
-            await using var db = await dbFactory.CreateDbContextAsync(CancellationToken.None);
-            await AccountLimits.NoteRateLimitedAsync(db, holdKey, CancellationToken.None);
-        }
-        catch (Exception e)
-        {
-            logger.LogWarning(e, "The back-off of {HoldKey} could not be written.", holdKey);
-        }
-    }
-
-    /// <summary>An address as the log shows it: its first six and last four characters.</summary>
-    internal static string Short(string address) =>
-        address.Length <= 12 ? address : string.Concat(address.AsSpan(0, 6), "...", address.AsSpan(address.Length - 4));
+    /// <summary>An address as the log shows it.</summary>
+    internal static string Short(string address) => AddressText.Short(address);
 
     internal static string? Cut(string? text) => text is { Length: > MaxErrorLength } ? text[..MaxErrorLength] : text;
 }

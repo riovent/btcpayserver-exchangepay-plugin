@@ -473,12 +473,12 @@ public sealed class AccountServiceTests(TestDatabase database) : IClassFixture<T
             new() { Asset = "TON", ExchangeAsset = "TONCOIN", Chain = "TON", NetworkId = "ton", DepositEnabled = false, MemoRequired = true, WithdrawFee = 0.1m }
         ];
 
-        var parsed = AccountService.ParseCatalogue(AccountService.SerializeCatalogue(networks));
+        var parsed = AccountCatalogues.Parse(AccountCatalogues.Serialize(networks));
 
         Assert.Equal(networks, parsed);
-        Assert.Empty(AccountService.ParseCatalogue(null));
-        Assert.Empty(AccountService.ParseCatalogue("  "));
-        Assert.Empty(AccountService.ParseCatalogue("{ not json"));
+        Assert.Empty(AccountCatalogues.Parse(null));
+        Assert.Empty(AccountCatalogues.Parse("  "));
+        Assert.Empty(AccountCatalogues.Parse("{ not json"));
     }
     [Theory]
     [InlineData("okx", "4711", "okx:4711", "okx:4711")]

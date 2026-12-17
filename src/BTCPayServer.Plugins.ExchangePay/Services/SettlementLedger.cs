@@ -53,6 +53,8 @@ public sealed class SettlementLedger(
     internal const int SweepBatch = 500;
     private const int SyncTries = 3;
 
+    internal const string NoMismatchPauseText =
+        "A new ledger ends the pause that says the books do not add up. That pause is not open any more. Load the page again.";
     internal const string RunOpenText =
         "A sale, a transfer or a payout of this store has not ended. Start the ledger again once it has ended.";
     internal const string MainAccountNotFoundText = "The main account was not found in this store.";
@@ -112,7 +114,7 @@ public sealed class SettlementLedger(
         deposit.InvoiceId is not null && deposit.PaymentId is not null &&
         deposit.State == DepositState.Settled &&
         deposit.PaymentStatus == nameof(RecordedPaymentStatus.Settled) &&
-        deposit.Amount > 0 &&
+        deposit.Amount > 0 && !deposit.OutsideLedger &&
         ledgerStartAt is { } start && deposit.FirstSeen >= start;
 
     /// <summary>
@@ -309,6 +311,8 @@ public sealed class SettlementLedger(
         ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
         ArgumentException.ThrowIfNullOrWhiteSpace(userId);
         ArgumentNullException.ThrowIfNull(settings);
+        if (settings.IsEffective)
+            throw new ArgumentException("The settings as they hold for one account are not the store's and can't be saved as them.", nameof(settings));
         var errors = settings.Validate().ToList();
         var target = settings.TargetAsset?.Trim().ToUpperInvariant();
         if (!string.IsNullOrEmpty(target) && assets.Catalog.Find(target) is null)
@@ -329,7 +333,7 @@ public sealed class SettlementLedger(
             wanted.LedgerStartAt = stored.Settlement.LedgerStartAt;
             if (wanted.Enabled && !stored.Settlement.Enabled)
             {
-                var (refusal, start) = await ResetLockedAsync(db, storeId, userId, "", "settlement switched on", stored, time.GetUtcNow(), cancellationToken);
+                var (refusal, start) = await ResetLockedAsync(db, storeId, userId, "", "settlement switched on", null, stored, time.GetUtcNow(), cancellationToken);
                 if (refusal is not null)
                     return ((string?)refusal, (string?)null);
                 wanted.LedgerStartAt = start;
@@ -376,20 +380,30 @@ public sealed class SettlementLedger(
     /// Starts a store's ledger again because a person said so (decision <c>ResetLedger</c>):
     /// every pool of the store is brought to zero with one entry, no deposit of the store is counted
     /// any more, and only deposits first seen from now on are counted. Refused while the store has a run or
-    /// a payout withdrawal that has not ended.
+    /// a payout withdrawal that has not ended. The decision is offered beside the pause it ends and names
+    /// that pause (<paramref name="pauseId"/>): it is refused unless the pause is the store's own, says that
+    /// the books do not add up and is still open, so that a form kept from an earlier pause, a form sent
+    /// twice, or a request made up by hand starts nothing.
     /// </summary>
     /// <returns>Why it was refused; null when the ledger was started again.</returns>
-    public async Task<string?> ResetLedgerAsync(string storeId, string userId, string? note, CancellationToken cancellationToken = default)
+    public async Task<string?> ResetLedgerAsync(string storeId, string userId, string pauseId, string? note,
+        CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
         ArgumentException.ThrowIfNullOrWhiteSpace(userId);
+        ArgumentNullException.ThrowIfNull(pauseId);
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var (refused, json) = await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
             db.ChangeTracker.Clear();
             await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
             var (stored, _) = await StoreSettingsService.LockAsync(db, storeId, cancellationToken);
-            var (refusal, start) = await ResetLockedAsync(db, storeId, userId, note?.Trim() ?? "", "by a person", stored, time.GetUtcNow(), cancellationToken);
+            // Asked while the settings row is held: every new ledger of the store holds that row, so the
+            // pause one of them lifted is seen as lifted here.
+            if (!await EndedByNewLedger(db, storeId, pauseId).AnyAsync(cancellationToken))
+                return ((string?)NoMismatchPauseText, (string?)null);
+            var (refusal, start) = await ResetLockedAsync(db, storeId, userId, DecisionText.Note(note), "by a person", pauseId, stored,
+                time.GetUtcNow(), cancellationToken);
             if (refusal is not null)
                 return ((string?)refusal, (string?)null);
             stored.Settlement.LedgerStartAt = start;
@@ -406,12 +420,33 @@ public sealed class SettlementLedger(
     }
 
     /// <summary>
+    /// Whether a pause is the one a new ledger ends for this store: the page asks before it shows the
+    /// question, and the decision asks again inside its transaction.
+    /// </summary>
+    public async Task<bool> EndsWithNewLedgerAsync(string storeId, string pauseId, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
+        ArgumentNullException.ThrowIfNull(pauseId);
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        return await EndedByNewLedger(db, storeId, pauseId).AnyAsync(cancellationToken);
+    }
+
+    /// <summary>The open pause of this store, by its id, that says the books do not add up.</summary>
+    private static IQueryable<SettlementPauseData> EndedByNewLedger(ExchangePayDbContext db, string storeId, string pauseId)
+    {
+        var scope = SettlementPauseData.StoreScope(storeId);
+        return db.SettlementPauses.AsNoTracking().Where(p =>
+            p.Id == pauseId && p.Scope == scope && p.Reason == SettlementPauseReason.LedgerMismatch && p.LiftedAt == null);
+    }
+
+    /// <summary>
     /// The writes of a new ledger, inside a transaction that holds the store's settings row. The caller
     /// writes the returned start into the settings. <paramref name="now"/> is the server's clock, the one
     /// a deposit's <see cref="DepositData.FirstSeen"/> is taken from, because the two are compared.
     /// </summary>
     private static async Task<(string? Refusal, DateTimeOffset Start)> ResetLockedAsync(ExchangePayDbContext db, string storeId,
-        string userId, string note, string why, ExchangePayStoreSettings stored, DateTimeOffset now, CancellationToken cancellationToken)
+        string userId, string note, string why, string? pauseId, ExchangePayStoreSettings stored, DateTimeOffset now,
+        CancellationToken cancellationToken)
     {
         if (await db.SettlementRuns.AnyAsync(r => r.StoreId == storeId && r.FinishedAt == null, cancellationToken) ||
             await db.PayoutWithdrawals.Where(PayoutWithdrawals.OnItsWay).AnyAsync(w => w.StoreId == storeId, cancellationToken))
@@ -439,6 +474,7 @@ public sealed class SettlementLedger(
             Details = JsonConvert.SerializeObject(new
             {
                 why,
+                pauseId,
                 previousLedgerStartAt = stored.Settlement.LedgerStartAt,
                 ledgerStartAt = now,
                 pools = pools.Select(p => new
@@ -473,6 +509,18 @@ public sealed class SettlementLedger(
                 .SetProperty(p => p.LiftedAt, now)
                 .SetProperty(p => p.LiftedBy, userId), cancellationToken);
         return (null, now);
+    }
+
+    /// <summary>
+    /// Makes the store's pools due now and wakes the worker: a limit or a switch that kept a pool from
+    /// being planned, the store's or one an exchange or an account has of its own, may be different now.
+    /// </summary>
+    public async Task PlanStoreNowAsync(string storeId, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        await PlanStoreNowAsync(db, storeId, cancellationToken);
+        signal.Raise();
     }
 
     /// <summary>

@@ -27,6 +27,7 @@ public static class OkxExchange
         // OKX's documentation: the chain's fixed fee is charged on top of "amt", and the adapter sends the
         // amount of the request as "amt". Taken from the documentation; no live withdrawal has shown it yet.
         WithdrawFeeMode = WithdrawFeeMode.OnTop,
+        WithdrawalDestinationProblem = OkxClient.DestinationProblem,
         InternalTransferIdLabel = "OKX UID",
         KeyHints =
         [

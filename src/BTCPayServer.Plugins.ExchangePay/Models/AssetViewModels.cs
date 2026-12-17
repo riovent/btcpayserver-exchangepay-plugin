@@ -2,6 +2,7 @@ using System.Globalization;
 using BTCPayServer.Models;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Services;
+using ExchangePay.Core;
 using ExchangePay.Core.Catalog;
 
 namespace BTCPayServer.Plugins.ExchangePay.Models;
@@ -17,8 +18,7 @@ public static class AssetStates
     public static readonly IReadOnlyList<string> All = [Accepted, NotAccepted, Attention];
 
     /// <summary>The state an address names, or null when it names none.</summary>
-    public static string? Find(string? value) =>
-        All.FirstOrDefault(state => string.Equals(state, value?.Trim(), StringComparison.OrdinalIgnoreCase));
+    public static string? Find(string? value) => ListWords.Named(All, value);
 
     public static bool Matches(string state, AssetRowViewModel asset) => state switch
     {
@@ -105,7 +105,7 @@ public sealed class AssetRowViewModel
     public static AssetRowViewModel From(StoreAsset asset) => new()
     {
         Code = asset.Asset.Code,
-        Name = asset.Asset.Name,
+        Name = asset.Name,
         Accepted = asset.Accepted,
         Unreadable = asset.Unreadable,
         EveryNetwork = asset.Limit is null,
@@ -207,8 +207,10 @@ public sealed class AssetViewModel
     public List<AssetNetworkViewModel> Networks { get; init; } = [];
     public int ReceivingAccounts { get; init; }
 
-    public static AssetViewModel From(string storeId, StoreAsset asset, AssetInput input, int receivingAccounts)
+    /// <param name="names">The store's names, for a network the store chose and no account offers now.</param>
+    public static AssetViewModel From(string storeId, StoreAsset asset, AssetInput input, int receivingAccounts, NameBook? names = null)
     {
+        names ??= NameBook.BuiltIn;
         // With "every network" all boxes start ticked, so switching to "only these" starts from what payers get now.
         var every = !string.Equals(input.Scope, AssetInput.Chosen, StringComparison.Ordinal);
         var ticked = (input.Networks ?? [])
@@ -218,7 +220,7 @@ public sealed class AssetViewModel
             Id = n.Id,
             Name = n.Name,
             Accounts = n.Accounts,
-            MinDeposit = n.MinDeposit is { } min ? Plain(min) : null,
+            MinDeposit = n.MinDeposit is { } min ? Digits.Plain(min) : null,
             MemoRequired = n.MemoRequired,
             Ticked = every || ticked.Contains(n.Id)
         }).ToList();
@@ -229,8 +231,8 @@ public sealed class AssetViewModel
             networks.Add(new AssetNetworkViewModel
             {
                 Id = id,
-                Name = NetworkCatalog.DisplayName(id),
-                MemoRequired = NetworkCatalog.Find(id)?.HasMemo ?? false,
+                Name = names.Network(id),
+                MemoRequired = names.MemoWhenExchangeIsSilent(id),
                 Ticked = every || ticked.Contains(id)
             });
         }
@@ -238,7 +240,7 @@ public sealed class AssetViewModel
         {
             StoreId = storeId,
             Code = asset.Asset.Code,
-            Name = asset.Asset.Name,
+            Name = asset.Name,
             Configured = asset.Configured,
             Unreadable = asset.Unreadable,
             Input = input,
@@ -246,6 +248,4 @@ public sealed class AssetViewModel
             ReceivingAccounts = receivingAccounts
         };
     }
-
-    private static string Plain(decimal value) => value.ToString("0.##################", CultureInfo.InvariantCulture);
 }

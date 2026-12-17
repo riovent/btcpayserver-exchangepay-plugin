@@ -141,6 +141,7 @@ public sealed class BybitClient(HttpClient http, ExchangeConnectionOptions optio
             var asset = row.Str("coin")?.ToUpperInvariant();
             if (string.IsNullOrEmpty(asset))
                 continue;
+            var assetName = DisplayText(row.Str("name"));
             foreach (var c in row.Arr("chains"))
             {
                 // "chain" is the code the other calls expect back; "chainType" is only a label.
@@ -159,7 +160,8 @@ public sealed class BybitClient(HttpClient http, ExchangeConnectionOptions optio
                     Asset = asset,
                     Chain = chain,
                     NetworkId = networkId,
-                    ChainName = NullIfEmpty(c.Str("chainType")),
+                    ChainName = DisplayText(c.Str("chainType")),
+                    AssetName = assetName,
                     DepositEnabled = c.Bool("chainDeposit") ?? false,
                     WithdrawEnabled = (c.Bool("chainWithdraw") ?? false) && flatFee is not null,
                     MinDeposit = Positive(c.Dec("depositMin")),
@@ -168,6 +170,9 @@ public sealed class BybitClient(HttpClient http, ExchangeConnectionOptions optio
                     // left unknown, so nothing is swept over this chain without knowing what it costs.
                     WithdrawFee = percentageFee > 0 ? null : flatFee,
                     WithdrawMin = c.Dec("withdrawMin"),
+                    // Each chain has its own figure, and -1 stands for "no limit". The figure of the coin
+                    // ("remainAmount") is one Bybit asks to ignore.
+                    WithdrawMax = Positive(c.Dec("withdrawMax")),
                     WithdrawPrecision = (int?)c.Long("minAccuracy"),
                     // The catalogue has no memo flag; a tag only shows up with the address itself.
                     MemoRequired = null,
@@ -223,8 +228,10 @@ public sealed class BybitClient(HttpClient http, ExchangeConnectionOptions optio
         Func<JsonElement, DepositRecord> parse, Dictionary<string, DepositRecord> into, CancellationToken cancellationToken)
     {
         string? cursor = null;
+        var pages = Pages(PageSize);
         while (true)
         {
+            pages.Next();
             var page = await SignedAsync(HttpMethod.Get, path,
             [
                 new("startTime", start.ToUnixTimeMilliseconds().Inv()),
@@ -488,22 +495,6 @@ public sealed class BybitClient(HttpClient http, ExchangeConnectionOptions optio
         return new WithdrawalStatus { WithdrawalId = withdrawalId, State = WithdrawalState.Unknown, RawStatus = ExchangeLookup.NotListed };
     }
 
-    /// <summary>
-    /// Reads the entry a lookup found. An entry that cannot be read does not tell where the request stands.
-    /// That is "cannot tell" as well: the request exists, so it must not pass for missing or refused.
-    /// </summary>
-    private T ReadListed<T>(Func<T> read, string what)
-    {
-        try
-        {
-            return read();
-        }
-        catch (Exception e) when (e is FormatException or OverflowException)
-        {
-            throw UnknownOutcome($"The {what} is listed, but its entry could not be read.");
-        }
-    }
-
     internal static WithdrawalStatus ParseWithdrawal(JsonElement row)
     {
         var status = row.Str("status") ?? "";
@@ -518,7 +509,11 @@ public sealed class BybitClient(HttpClient http, ExchangeConnectionOptions optio
             TxId = txId,
             Fee = row.Dec("withdrawFee"),
             Amount = row.Dec("amount"),
-            RawStatus = status
+            RawStatus = status,
+            // The records carry no id of the request that made them.
+            Asset = NullIfEmpty(row.Str("coin"))?.ToUpperInvariant(),
+            Address = NullIfEmpty(row.Str("toAddress")),
+            Memo = NullIfEmpty(row.Str("tag"))
         };
     }
 
@@ -652,7 +647,7 @@ public sealed class BybitClient(HttpClient http, ExchangeConnectionOptions optio
             // Bybit refuses a second transfer with the same id ("TransferId exist").
             w.WriteString("transferId", transferId);
             w.WriteString("coin", request.Asset.ToUpperInvariant());
-            w.WriteString("amount", Plain(request.Amount));
+            w.WriteString("amount", Digits.Plain(request.Amount));
             w.WriteString("fromAccountType", WalletCode(request.From));
             w.WriteString("toAccountType", WalletCode(request.To));
             w.WriteEndObject();
@@ -756,7 +751,7 @@ public sealed class BybitClient(HttpClient http, ExchangeConnectionOptions optio
             w.WriteString("symbol", request.Market.Symbol);
             w.WriteString("side", "Sell");
             w.WriteString("orderType", "Market");
-            w.WriteString("qty", Plain(request.Amount));
+            w.WriteString("qty", Digits.Plain(request.Amount));
             // Says outright that the quantity is in the coin that is sold, not in the coin it is sold for.
             w.WriteString("marketUnit", "baseCoin");
             // Never on borrowed funds.
@@ -877,9 +872,6 @@ public sealed class BybitClient(HttpClient http, ExchangeConnectionOptions optio
         return other is { } fee ? (fee.Fee, fee.Asset) : (null, null);
     }
 
-    /// <summary>An amount without trailing zeros, so a strict count of its decimals cannot trip over them.</summary>
-    private static string Plain(decimal value) => value.ToString("0.############################", CultureInfo.InvariantCulture);
-
     /// <summary>Sends a request that needs no key and returns the answer's <c>result</c>.</summary>
     private async Task<JsonElement> PublicAsync(string path, IEnumerable<KeyValuePair<string, string?>> query, CancellationToken cancellationToken)
     {
@@ -894,6 +886,7 @@ public sealed class BybitClient(HttpClient http, ExchangeConnectionOptions optio
     /// </summary>
     internal async Task<JsonElement> SignedAsync(HttpMethod method, string path, IEnumerable<KeyValuePair<string, string?>> query, string? body, CancellationToken cancellationToken)
     {
+        RequireKeyThatCanBeSent();
         var queryString = RequestSigner.BuildQuery(query);
         var timestamp = NowMs();
         var signature = RequestSigner.Bybit(Credentials.ApiSecret, timestamp, Credentials.ApiKey, RecvWindow, body ?? queryString);
@@ -910,7 +903,7 @@ public sealed class BybitClient(HttpClient http, ExchangeConnectionOptions optio
     }
 
     protected override (string? Code, string Message) ReadError(JsonElement root) =>
-        (root.Str("retCode"), Redact(NullIfEmpty(root.Str("retMsg")) ?? "Request failed"));
+        (root.Str("retCode"), Credentials.Redact(NullIfEmpty(root.Str("retMsg")) ?? ExchangeWords.NoMessage));
 
     /// <summary>Bybit answers HTTP 200 with a non-zero <c>retCode</c> when a request fails.</summary>
     protected override (string? Code, string Message, HttpStatusCode? Status)? ReadBodyError(JsonElement root)
@@ -930,18 +923,4 @@ public sealed class BybitClient(HttpClient http, ExchangeConnectionOptions optio
         "10005" or "10010" => HttpStatusCode.Forbidden,
         _ => null
     };
-
-    // Bybit repeats the signed string in some error messages. It holds the API key and never the secret;
-    // neither is passed on.
-    private string Redact(string message)
-    {
-        foreach (var value in new[] { Credentials.ApiSecret, Credentials.ApiKey })
-        {
-            if (value.Length >= 4)
-                message = message.Replace(value, "***", StringComparison.Ordinal);
-        }
-        return message;
-    }
-
-    private static decimal? Positive(decimal? value) => value is > 0 ? value : null;
 }

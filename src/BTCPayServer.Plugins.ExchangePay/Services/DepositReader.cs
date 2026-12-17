@@ -1,6 +1,7 @@
-using System.Collections.Concurrent;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using ExchangePay.Core;
+using ExchangePay.Core.Exchanges;
+using ExchangePay.Core.Matching;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -9,10 +10,35 @@ namespace BTCPayServer.Plugins.ExchangePay.Services;
 /// <summary>One read of an account's deposit history.</summary>
 /// <param name="AccountKey">The exchange account, whichever store connected it.</param>
 /// <param name="Assets">The assets to ask for. Some exchanges can only be asked per asset.</param>
-public sealed record HistoryRead(string AccountKey, DateTimeOffset From, DateTimeOffset To, IReadOnlyCollection<string> Assets);
+public sealed record HistoryRead(string AccountKey, DateTimeOffset From, DateTimeOffset To, IReadOnlyCollection<string> Assets)
+{
+    /// <summary>
+    /// How much earlier a read begins than what it has to return, beyond the difference there may be
+    /// between an exchange's clock and this server's (<see cref="DepositAttributor.ClockSkew"/>).
+    /// </summary>
+    public static readonly TimeSpan Margin = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// The read that returns what arrived on the account from <paramref name="arrivedFrom"/> on. Every
+    /// read that asks for deposits it knows the time of begins here, so that the rule is written once.
+    /// </summary>
+    public static HistoryRead Covering(string accountKey, DateTimeOffset arrivedFrom, DateTimeOffset to, IReadOnlyCollection<string> assets) =>
+        new(accountKey, arrivedFrom - DepositAttributor.ClockSkew - Margin, to, assets);
+}
 
 /// <param name="SeenAt">When the read began: the "first seen" time of every deposit it found.</param>
-public sealed record HistoryReadResult(DateTimeOffset SeenAt, ProcessSummary Summary);
+public sealed record HistoryReadResult(DateTimeOffset SeenAt, ProcessSummary Summary)
+{
+    /// <summary>The exchange's ids of the deposits its answer held.</summary>
+    public IReadOnlySet<string> DepositIds { get; init; } = EmptyIds;
+
+    private static readonly IReadOnlySet<string> EmptyIds = new HashSet<string>(StringComparer.Ordinal);
+}
+
+/// <summary>What asking the exchange about one deposit again came to.</summary>
+/// <param name="SeenAt">When the read began.</param>
+/// <param name="Returned">Whether the exchange's answer held the deposit.</param>
+public sealed record DepositReadAgain(DateTimeOffset SeenAt, bool Returned);
 
 /// <summary>Reads the deposit history of exchange accounts and processes what it finds.</summary>
 public interface IAccountHistoryReader
@@ -31,7 +57,7 @@ public interface IAccountHistoryReader
 public sealed class DepositReader(
     IDbContextFactory<ExchangePayDbContext> dbFactory,
     ExchangeClientProvider clients,
-    AccountService accounts,
+    AccountMarks marks,
     DepositService deposits,
     TimeProvider time,
     ILogger<DepositReader> logger) : IAccountHistoryReader
@@ -40,10 +66,10 @@ public sealed class DepositReader(
     public static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(90);
 
     private readonly KeyedLock _locks = new();
-    private readonly ConcurrentDictionary<(string AccountKey, string Asset), DateTimeOffset> _lastRead = new();
+    private readonly RecentReads<(string AccountKey, string Asset), DateTimeOffset> _lastRead = new(at => at);
 
     public DateTimeOffset? LastRead(string accountKey, string asset) =>
-        _lastRead.TryGetValue((accountKey, asset.ToUpperInvariant()), out var at) ? at : null;
+        _lastRead.TryGet((accountKey, asset.ToUpperInvariant()), out var at) ? at : null;
 
     public async Task<HistoryReadResult> ReadAsync(HistoryRead read, CancellationToken cancellationToken = default)
     {
@@ -67,7 +93,7 @@ public sealed class DepositReader(
             timeout.CancelAfter(ReadTimeout);
             // Taken before the request leaves: a deposit this read returns was on the exchange by now at the latest.
             var seenAt = time.GetUtcNow();
-            var client = clients.GetClient(account, out credentials);
+            IDepositSource client = clients.GetClient(account, out credentials);
             var records = await client.GetDepositsAsync(new DepositQuery
             {
                 From = read.From.ToUniversalTime(),
@@ -78,9 +104,13 @@ public sealed class DepositReader(
             await turn.EnsureHeldAsync(timeout.Token);
             var summary = await deposits.ProcessAsync(account, assets, records, seenAt, timeout.Token);
             foreach (var asset in assets)
-                _lastRead[(read.AccountKey, asset)] = seenAt;
-            await accounts.MarkReadAsync(read.AccountKey, seenAt, CancellationToken.None);
-            return new HistoryReadResult(seenAt, summary);
+                _lastRead.Note((read.AccountKey, asset), seenAt, seenAt);
+            await marks.MarkReadAsync(read.AccountKey, seenAt, CancellationToken.None);
+            return new HistoryReadResult(seenAt, summary)
+            {
+                DepositIds = records.Where(r => !string.IsNullOrWhiteSpace(r.DepositId)).Select(r => r.DepositId)
+                    .ToHashSet(StringComparer.Ordinal)
+            };
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
@@ -88,7 +118,7 @@ public sealed class DepositReader(
             var authenticationFailed = ex is ExchangeApiException { IsAuthenticationError: true } or AccountUnavailableException;
             try
             {
-                await accounts.MarkErrorAsync(account.Id, text, authenticationFailed, CancellationToken.None);
+                await marks.MarkErrorAsync(account.Id, text, authenticationFailed, CancellationToken.None);
             }
             catch (Exception markError)
             {
@@ -107,6 +137,23 @@ public sealed class DepositReader(
                 throw clean;
             throw;
         }
+    }
+
+    /// <summary>
+    /// Asks the exchange about one stored deposit again: reads its asset on its account from before the
+    /// deposit arrived until now and acts on the answer as every read does. A deposit the answer held
+    /// counts as seen at that moment, whether or not anything about it changed.
+    /// </summary>
+    /// <remarks>Throws what <see cref="ReadAsync"/> throws.</remarks>
+    public async Task<DepositReadAgain> ReadAgainAsync(DepositData deposit, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(deposit);
+        var arrived = deposit.Timestamp < deposit.FirstSeen ? deposit.Timestamp : deposit.FirstSeen;
+        var result = await ReadAsync(HistoryRead.Covering(deposit.AccountKey, arrived, time.GetUtcNow(), [deposit.Asset]), cancellationToken);
+        var returned = result.DepositIds.Contains(deposit.DepositId);
+        if (returned)
+            await deposits.NoteSeenAsync(deposit.Id, result.SeenAt, CancellationToken.None);
+        return new DepositReadAgain(result.SeenAt, returned);
     }
 
     /// <summary>

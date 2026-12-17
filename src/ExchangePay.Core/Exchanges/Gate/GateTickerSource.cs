@@ -16,11 +16,7 @@ public sealed class GateTickerSource : ITickerSource
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, Url);
         request.Headers.Add("Accept", "application/json");
-        using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
-        return Parse(doc.RootElement);
+        return await PublicAnswer.ReadAsync(http, request, (root, _) => Parse(root), cancellationToken).ConfigureAwait(false);
     }
 
     internal static IReadOnlyList<Ticker> Parse(JsonElement root)

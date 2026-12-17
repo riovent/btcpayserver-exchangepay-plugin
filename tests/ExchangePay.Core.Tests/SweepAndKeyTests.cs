@@ -101,6 +101,66 @@ public class SweepAndKeyTests
     }
 
     [Fact]
+    public void One_transfer_takes_no_more_than_the_exchange_sends_in_one_withdrawal()
+    {
+        var policy = new SweepPolicy { MinAmount = 10m, MaxFeePercent = 5m };
+        var capped = SweepPlanner.Routes("USDT", [Net("tron", 1m, min: 10m) with { WithdrawMax = 500m }], [Net("tron", null)], false);
+
+        // More than the limit is there: the limit is sent, and the rest stays for the next transfer.
+        var d = SweepPlanner.Plan(policy, 1800m, capped);
+        Assert.True(d.ShouldSweep);
+        Assert.Equal(500m, d.Amount);
+
+        // Exactly the limit and its fee, and less than the limit: nothing is cut.
+        Assert.Equal(500m, SweepPlanner.Plan(policy, 501m, capped).Amount);
+        Assert.Equal(499.5m, SweepPlanner.Plan(policy, 500.5m, capped).Amount);
+        Assert.Equal(120m, SweepPlanner.Plan(policy, 121m, capped).Amount);
+    }
+
+    [Fact]
+    public void A_limit_with_more_decimals_than_a_withdrawal_takes_is_rounded_down_not_up()
+    {
+        var routes = SweepPlanner.Routes("USDT", [Net("tron", 1m, precision: 2) with { WithdrawMax = 99.999m }], [Net("tron", null)], false);
+        var d = SweepPlanner.Plan(new SweepPolicy { MaxFeePercent = 5m }, 1000m, routes);
+        Assert.True(d.ShouldSweep);
+        Assert.Equal(99.99m, d.Amount);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void No_limit_and_a_limit_that_is_not_a_positive_figure_cut_nothing(int? limit)
+    {
+        var routes = SweepPlanner.Routes("USDT", [Net("tron", 1m) with { WithdrawMax = limit }], [Net("tron", null)], false);
+        Assert.Equal(1799m, SweepPlanner.Plan(new SweepPolicy { MaxFeePercent = 5m }, 1800m, routes).Amount);
+    }
+
+    [Fact]
+    public void The_other_limits_are_held_against_the_amount_the_exchange_s_limit_leaves()
+    {
+        // The limit leaves 40, which is below the store's own smallest transfer of 50.
+        var small = SweepPlanner.Routes("USDT", [Net("tron", 1m) with { WithdrawMax = 40m }], [Net("tron", null)], false);
+        var below = SweepPlanner.Plan(new SweepPolicy { MinAmount = 50m, MaxFeePercent = 5m }, 1800m, small);
+        Assert.False(below.ShouldSweep);
+        Assert.Equal(SweepRefusal.BelowMinimum, below.Refusal);
+
+        // The fee is one percent of the whole pool, and five percent of what one withdrawal may take.
+        var share = SweepPlanner.Plan(new SweepPolicy { MaxFeePercent = 2m }, 1800m,
+            SweepPlanner.Routes("USDT", [Net("tron", 2m) with { WithdrawMax = 40m }], [Net("tron", null)], false));
+        Assert.False(share.ShouldSweep);
+        Assert.Equal(SweepRefusal.FeeShare, share.Refusal);
+
+        // A network whose limit refuses is passed over for the next one, like with any other limit.
+        var two = SweepPlanner.Routes("USDT",
+            [Net("bsc", 0.1m) with { WithdrawMax = 40m }, Net("tron", 1m) with { WithdrawMax = 900m }], [Net("bsc", null), Net("tron", null)], false);
+        var next = SweepPlanner.Plan(new SweepPolicy { MinAmount = 50m, MaxFeePercent = 5m }, 1800m, two);
+        Assert.True(next.ShouldSweep);
+        Assert.Equal("tron", next.Route!.Source.NetworkId);
+        Assert.Equal(900m, next.Amount);
+    }
+
+    [Fact]
     public void Rounds_down()
     {
         Assert.Equal(1.23m, SweepPlanner.RoundDown(1.239m, 2));

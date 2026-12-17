@@ -369,7 +369,15 @@ def release(options, signature, token, say, sleep=time.sleep, clock=time.monoton
                            f"fields: {fields(answer)}). {NOTHING_RELEASED} Build {build} is finished at the "
                            "directory and not released.")
     built = built.strip().lower()
-    if not options.commit.startswith(built):
+    # Only the whole id says which commit was built. Two commits can begin with the same digits, and
+    # whoever can push to the repository can look for a second commit that begins like the signed one.
+    if len(built) != len(options.commit):
+        raise ReleaseError(f"The directory names the commit it built as {built}: {len(built)} digits, where the "
+                           f"commit the signature was made for has {len(options.commit)} ({options.commit}). A "
+                           f"part of an id does not say which commit was built. {NOTHING_RELEASED} Build {build} "
+                           "is finished at the directory and not released: compare the commit on the build's "
+                           "page with the signed one yourself before releasing it by hand (docs/releasing.md).")
+    if built != options.commit:
         raise ReleaseError(f"The directory built commit {built}, and the signature was made for commit "
                            f"{options.commit}. {NOTHING_RELEASED} Build {build} is finished at the directory: "
                            "do not release it with this run's signature.")
@@ -707,6 +715,8 @@ def _cases():
         ("a release refused for its signature", {"refuse_signature": True}, {}, 1,
          "Signature verification failed", True),
         ("a build of another commit", {"commit": "f" * 40}, {}, 1, "The directory built commit", False),
+        ("a build whose commit is named in part", {"commit": _TEST["commit"][:12]}, {}, 1,
+         "does not say which commit was built", False),
         ("a build whose commit is not named", {"commit": ""}, {}, 1, "does not name the commit", False),
         ("a build of another version", {"built_version": "1.2.4"}, {}, 1, "The directory built version", False),
         ("a build whose version is not named", {"built_version": ""}, {}, 1, "does not name the version", False),

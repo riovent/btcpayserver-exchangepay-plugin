@@ -62,9 +62,9 @@ public sealed class DepositOutlookTests(TestDatabase database) : IClassFixture<T
     private static async Task<Dictionary<string, DepositOutlook>> SameAsTheWatcherAsync(TestHost host)
     {
         var rows = await host.AllDepositsAsync();
-        var outlooks = await host.Deposits.OutlookAsync(rows);
+        var outlooks = await host.DepositQueries.OutlookAsync(rows);
         var targets = (await host.Watcher.LoadTargetsAsync()).ToDictionary(t => t.AccountKey, StringComparer.Ordinal);
-        var tried = (await host.Deposits.ListOwedAsync(host.Now - DepositWatcher.FollowLimit)).Select(o => o.Id).ToHashSet(StringComparer.Ordinal);
+        var tried = (await host.Deposits.ListOwedAsync(host.Now - DepositFollowPolicy.FollowLimit)).Select(o => o.Id).ToHashSet(StringComparer.Ordinal);
         foreach (var row in rows)
         {
             var outlook = outlooks[row.Id];
@@ -98,7 +98,7 @@ public sealed class DepositOutlookTests(TestDatabase database) : IClassFixture<T
         foreach (var need in Enum.GetValues<DepositNeed>())
         {
             var leftAlone = store.Count(r => outlooks[r.Id].Need == need && outlooks[r.Id].LeftAlone is not null);
-            Assert.Equal(leftAlone, await host.Deposits.CountLeftAloneAsync(store.Key, need));
+            Assert.Equal(leftAlone, await host.DepositQueries.CountLeftAloneAsync(store.Key, need));
         }
         return rows.ToDictionary(r => r.DepositId, r => outlooks[r.Id], StringComparer.Ordinal);
     }
@@ -128,7 +128,7 @@ public sealed class DepositOutlookTests(TestDatabase database) : IClassFixture<T
         await CreditedAsync(host, StoreA, a, "unwritten-old", DepositState.Failed);
         await CreditedAsync(host, StoreB, b, "unwritten-no-key", DepositState.Settled);
         host.Payments.Failure = null;
-        await host.Accounts.MarkErrorAsync(b.View.Id, "The key was refused.", true);
+        await host.AccountMarks.MarkErrorAsync(b.View.Id, "The key was refused.", true);
 
         var now = host.Now + Minute;
         await DateAsync("unfinished-old", now - 15 * Day, now - 15 * Day);
@@ -141,7 +141,7 @@ public sealed class DepositOutlookTests(TestDatabase database) : IClassFixture<T
             await db.Reservations.Where(r => r.Id == open.Id).ExecuteUpdateAsync(s => s.SetProperty(r => r.From, now - 20 * Day));
         host.Time.Now = now;
         var stored = (await host.AllDepositsAsync()).ToDictionary(d => d.DepositId, StringComparer.Ordinal);
-        DateTimeOffset Limit(string id) => stored[id].FirstSeen + DepositWatcher.FollowLimit;
+        DateTimeOffset Limit(string id) => stored[id].FirstSeen + DepositFollowPolicy.FollowLimit;
 
         var says = await SameAsTheWatcherAsync(host);
 
@@ -158,10 +158,10 @@ public sealed class DepositOutlookTests(TestDatabase database) : IClassFixture<T
         Assert.Equal(DepositOutlook.Nothing, says["paid"]);
         Assert.Equal(DepositOutlook.Nothing, says["stray"]);
         // The pages count the ones the watcher leaves alone: two that wait for a read and one that waits for its payment.
-        Assert.Equal((2, 1, 0), (await host.Deposits.CountLeftAloneAsync(StoreA, DepositNeed.Read),
-            await host.Deposits.CountLeftAloneAsync(StoreA, DepositNeed.Payment), await host.Deposits.CountLeftAloneAsync(StoreA, DepositNeed.Nothing)));
-        Assert.Equal((1, 0), (await host.Deposits.CountLeftAloneAsync(StoreB, DepositNeed.Read), await host.Deposits.CountLeftAloneAsync(StoreB, DepositNeed.Payment)));
-        Assert.Equal(0, await host.Deposits.CountLeftAloneAsync(StoreC, DepositNeed.Read));
+        Assert.Equal((2, 1, 0), (await host.DepositQueries.CountLeftAloneAsync(StoreA, DepositNeed.Read),
+            await host.DepositQueries.CountLeftAloneAsync(StoreA, DepositNeed.Payment), await host.DepositQueries.CountLeftAloneAsync(StoreA, DepositNeed.Nothing)));
+        Assert.Equal((1, 0), (await host.DepositQueries.CountLeftAloneAsync(StoreB, DepositNeed.Read), await host.DepositQueries.CountLeftAloneAsync(StoreB, DepositNeed.Payment)));
+        Assert.Equal(0, await host.DepositQueries.CountLeftAloneAsync(StoreC, DepositNeed.Read));
 
         // The last invoice that could be paid there is over: only the server's own follow is left.
         await EndAsync(host, open.Id);
@@ -201,12 +201,12 @@ public sealed class DepositOutlookTests(TestDatabase database) : IClassFixture<T
         host.Payments.Failure = null;
         host.Advance(Minute);
         // First read exactly the watcher's limit ago, or a moment less.
-        var firstSeen = host.Now - DepositWatcher.FollowLimit + (over ? TimeSpan.Zero : Tick);
+        var firstSeen = host.Now - DepositFollowPolicy.FollowLimit + (over ? TimeSpan.Zero : Tick);
         await DateAsync("dep-1", firstSeen, firstSeen);
 
         var says = (await SameAsTheWatcherAsync(host))["dep-1"];
 
-        Assert.Equal(over ? null : firstSeen + DepositWatcher.FollowLimit, says.Until);
+        Assert.Equal(over ? null : firstSeen + DepositFollowPolicy.FollowLimit, says.Until);
         Assert.Equal(over ? DepositLeftAlone.FirstReadTooLongAgo : null, says.LeftAlone);
         Assert.Equal(!over, says.ByItself);
     }
@@ -220,12 +220,12 @@ public sealed class DepositOutlookTests(TestDatabase database) : IClassFixture<T
         var account = await host.AddAccountAsync(StoreA);
         await CreditedAsync(host, StoreA, account, "dep-1", DepositState.Processing);
         host.Advance(Minute);
-        var dated = host.Now - DepositWatcher.FollowReach - (beyond ? Tick : TimeSpan.Zero);
+        var dated = host.Now - DepositFollowPolicy.FollowReach - (beyond ? Tick : TimeSpan.Zero);
         await DateAsync("dep-1", timestamp: dated);
 
         var says = (await SameAsTheWatcherAsync(host))["dep-1"];
 
-        Assert.Equal(beyond ? null : dated + DepositWatcher.FollowReach, says.Until);
+        Assert.Equal(beyond ? null : dated + DepositFollowPolicy.FollowReach, says.Until);
         Assert.Equal(beyond ? DepositLeftAlone.DatedTooFarBack : null, says.LeftAlone);
     }
 
@@ -247,7 +247,7 @@ public sealed class DepositOutlookTests(TestDatabase database) : IClassFixture<T
 
         var says = (await SameAsTheWatcherAsync(host))["dep-1"];
 
-        Assert.Equal(new DepositOutlook(DepositNeed.Read, deposit.FirstSeen + DepositWatcher.FollowLimit, reached, null), says);
+        Assert.Equal(new DepositOutlook(DepositNeed.Read, deposit.FirstSeen + DepositFollowPolicy.FollowLimit, reached, null), says);
     }
 
     [Fact]
@@ -263,7 +263,7 @@ public sealed class DepositOutlookTests(TestDatabase database) : IClassFixture<T
         host.Time.Now = now;
         var rows = await host.AllDepositsAsync();
 
-        var says = await host.Deposits.OutlookAsync(rows);
+        var says = await host.DepositQueries.OutlookAsync(rows);
 
         // The account is read from 25 days back for the second deposit, which happens to return the first.
         var target = Assert.Single(await host.Watcher.LoadTargetsAsync());
@@ -273,10 +273,10 @@ public sealed class DepositOutlookTests(TestDatabase database) : IClassFixture<T
         // What the page says is that no read is made for its sake. A read that returns it still counts.
         account.Exchange.Put(host.Deposit("old", 40m, timestamp: old.Timestamp));
         account.Exchange.Put(host.Deposit("dated", 40m, state: DepositState.Processing, timestamp: now - 25 * Day));
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         await host.WatchAsync();
         Assert.Equal(DepositState.Settled, (await host.DepositAsync("old")).State);
-        Assert.Equal(DepositOutlook.Nothing, (await host.Deposits.OutlookAsync([await host.DepositAsync("old")]))[old.Id]);
+        Assert.Equal(DepositOutlook.Nothing, (await host.DepositQueries.OutlookAsync([await host.DepositAsync("old")]))[old.Id]);
     }
 
     [Fact]
@@ -316,10 +316,10 @@ public sealed class DepositOutlookTests(TestDatabase database) : IClassFixture<T
             var expected = rows.Where(r => DepositOutlook.NeedOf(r) == need).Select(r => r.Id).Order().ToArray();
             Assert.NotEmpty(expected);
 
-            var listed = await host.Deposits.ListAsync(StoreA, new DepositFilter { Need = need, Take = DepositService.MaxPageSize });
+            var listed = await host.DepositQueries.ListAsync(StoreA, new DepositFilter { Need = need, Take = DepositQueries.MaxPageSize });
 
             Assert.Equal(expected, listed.Select(r => r.Id).Order());
-            Assert.Equal(expected.Length, await host.Deposits.CountAsync(StoreA, new DepositFilter { Need = need }));
+            Assert.Equal(expected.Length, await host.DepositQueries.CountAsync(StoreA, new DepositFilter { Need = need }));
         }
     }
 
@@ -380,7 +380,7 @@ public sealed class DepositOutlookTests(TestDatabase database) : IClassFixture<T
         Assert.Equal(new DepositOutlook(DepositNeed.Read, null, false, DepositLeftAlone.NoWorkingKey), DepositOutlook.Of(row, now, false, usdt));
         // A payment that is missing is written from what is stored, with or without a key.
         var unwritten = Row(DepositState.Settled, paymentId: null);
-        Assert.Equal(new DepositOutlook(DepositNeed.Payment, TestHost.Start + DepositWatcher.FollowLimit, false, null),
+        Assert.Equal(new DepositOutlook(DepositNeed.Payment, TestHost.Start + DepositFollowPolicy.FollowLimit, false, null),
             DepositOutlook.Of(unwritten, now, false, usdt));
     }
 }

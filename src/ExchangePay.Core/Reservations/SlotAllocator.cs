@@ -12,6 +12,16 @@ public sealed record SlotCandidate
     public int Priority { get; init; }
     /// <summary>When the account last held a reservation for this asset. Null when it never did.</summary>
     public DateTimeOffset? LastUsed { get; init; }
+    /// <summary>
+    /// What one invoice holds on this account, when the account has a rule of its own. Null: the rule the
+    /// caller asks for all candidates.
+    /// </summary>
+    public LockScope? Scope { get; init; }
+    /// <summary>
+    /// Exact-amount mode: how many amounts are kept apart on this account, when the account has a number
+    /// of its own. Null: the number the caller gives for all candidates.
+    /// </summary>
+    public int? MaxAmountSlots { get; init; }
 }
 
 /// <summary>Which free account gets the next invoice.</summary>
@@ -53,9 +63,22 @@ public static class SlotAllocator
         };
     }
 
-    /// <summary>The lock an account really gets: per network only where the exchange makes that safe.</summary>
-    public static LockScope EffectiveScope(SlotCandidate candidate, LockScope wanted) =>
-        wanted == LockScope.Network && candidate.NetworkScopeAllowed ? LockScope.Network : LockScope.Asset;
+    /// <summary>
+    /// The lock an account really gets: per network only where the exchange makes that safe. The account's
+    /// own rule comes before the one asked for all candidates, and is held to the same condition.
+    /// </summary>
+    public static LockScope EffectiveScope(SlotCandidate candidate, LockScope wanted)
+    {
+        ArgumentNullException.ThrowIfNull(candidate);
+        return (candidate.Scope ?? wanted) == LockScope.Network && candidate.NetworkScopeAllowed ? LockScope.Network : LockScope.Asset;
+    }
+
+    /// <summary>How many amounts are kept apart on an account: its own number, or the one given for all.</summary>
+    public static int EffectiveMaxSlots(SlotCandidate candidate, int maxSlots)
+    {
+        ArgumentNullException.ThrowIfNull(candidate);
+        return candidate.MaxAmountSlots is { } own ? Math.Max(own, 1) : maxSlots;
+    }
 
     /// <summary>Reserved-address mode: the first account nobody else holds for this asset (or asset and network).</summary>
     public static SlotChoice? PickReserved(
@@ -78,6 +101,10 @@ public static class SlotAllocator
     /// account, and so on. A customer pays the extra only when every account is busy at the plain amount.
     /// </summary>
     /// <param name="amountForSlot">What the customer would be asked to pay for slot 0, 1, 2...</param>
+    /// <param name="maxSlots">
+    /// How many amounts are kept apart on an account that has no number of its own
+    /// (<see cref="SlotCandidate.MaxAmountSlots"/>). An account is not asked for a step beyond its number.
+    /// </param>
     public static SlotChoice? PickExact(
         IEnumerable<SlotCandidate> candidates, string asset, string networkId, LockScope wanted,
         IReadOnlyCollection<Claim> active, SlotOrder order, Func<int, decimal> amountForSlot, int maxSlots)
@@ -88,13 +115,16 @@ public static class SlotAllocator
         var ordered = Order(candidates, order);
         if (ordered.Count == 0)
             return null;
-        for (var slot = 0; slot < maxSlots; slot++)
+        var furthest = ordered.Max(c => EffectiveMaxSlots(c, maxSlots));
+        for (var slot = 0; slot < furthest; slot++)
         {
             var amount = amountForSlot(slot);
             if (amount <= 0)
                 continue;
             foreach (var candidate in ordered)
             {
+                if (slot >= EffectiveMaxSlots(candidate, maxSlots))
+                    continue;
                 var claim = Claim.Create(candidate.AccountKey, asset, networkId, MatchMode.ExactAmount,
                     EffectiveScope(candidate, wanted), amount);
                 if (!active.Any(claim.Overlaps))

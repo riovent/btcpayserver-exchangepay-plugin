@@ -9,7 +9,7 @@ namespace BTCPayServer.Plugins.ExchangePay.Hosting;
 /// disagree (<see cref="SettlementLedger.SweepAsync"/>). Nothing to do on a server where no store ever
 /// switched settlement on.
 /// </summary>
-public sealed class SettlementSweep(SettlementLedger ledger, TimeProvider time, ILogger<SettlementSweep> logger) : IPeriodicTask
+public sealed class SettlementSweep(SettlementLedger ledger, RemovalState removal, TimeProvider time, ILogger<SettlementSweep> logger) : IPeriodicTask
 {
     public static readonly TimeSpan Interval = TimeSpan.FromMinutes(5);
     private const string WholeRun = "run";
@@ -18,6 +18,10 @@ public sealed class SettlementSweep(SettlementLedger ledger, TimeProvider time, 
 
     public async Task Do(CancellationToken cancellationToken)
     {
+        // The server goes on calling this until it restarts, also while the plugin's data is being removed.
+        using var turn = removal.Enter();
+        if (turn is null)
+            return;
         try
         {
             await ledger.SweepAsync(cancellationToken);

@@ -19,7 +19,7 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
 {
     private const string Store = "store-unfinished";
     private static readonly TimeSpan Second = TimeSpan.FromSeconds(1);
-    private static readonly TimeSpan WindowMargin = DepositAttributor.ClockSkew + DepositWatcher.HistoryMargin;
+    private static readonly TimeSpan WindowMargin = DepositAttributor.ClockSkew + HistoryRead.Margin;
 
     private static int Reads(TestAccount account) => account.Exchange.DepositQueries.Count;
 
@@ -69,7 +69,7 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         Assert.Equal(1, await host.WatchAsync());
         Assert.Equal(RecordedPaymentStatus.Processing, host.Payments.Single().Status);
         Report(host, account, deposit, DepositState.Settled);
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         Assert.Equal(1, await host.WatchAsync());
 
         var payment = host.Payments.Single();
@@ -104,7 +104,7 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         await host.WatchAsync();
 
         Report(host, account, deposit, DepositState.Failed);
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         Assert.Equal(1, await host.WatchAsync());
 
         var payment = host.Payments.Single();
@@ -131,7 +131,7 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         for (var i = 0; i < 5; i++)
         {
             Assert.Equal(1, await host.WatchAsync());
-            host.Advance(DepositWatcher.FollowInterval);
+            host.Advance(DepositFollowPolicy.FollowInterval);
         }
 
         Assert.Equal(1, host.Payments.AddCalls);
@@ -152,7 +152,7 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         // The exchange finishes the deposit while BTCPay Server's database can't be written.
         Report(host, account, deposit, DepositState.Settled);
         host.Payments.Failure = new InvalidOperationException("The database is not available.");
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         Assert.Equal(1, await host.WatchAsync());
         var row = await host.DepositAsync("dep-1");
         Assert.Equal(DepositState.Settled, row.State);
@@ -162,7 +162,7 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         // The deposit is final now, its payment is not: the account is read again.
         host.Payments.Failure = null;
         Assert.Single(await host.Watcher.LoadTargetsAsync());
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         Assert.Equal(1, await host.WatchAsync());
 
         Assert.Equal(RecordedPaymentStatus.Settled, host.Payments.Single().Status);
@@ -261,14 +261,14 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         account.Exchange.Put(host.Deposit("dep-held", 35m, state: DepositState.Held));
         await host.Reader.ReadAsync(new HistoryRead(account.AccountKey, host.Now.AddMinutes(-5), host.Now, ["USDT"]));
         var aside = await host.DepositAsync("dep-aside");
-        Assert.True(await host.Deposits.SetAsideAsync(Store, aside.Id, true));
+        Assert.True(await host.DepositDecisions.SetAsideAsync(Store, aside.Id, true));
         Assert.All(await host.AllDepositsAsync(), d => Assert.Null(d.InvoiceId));
         Assert.NotNull((await host.DepositAsync("dep-aside")).SetAsideAt);
 
         Assert.Empty(await host.Watcher.LoadTargetsAsync());
         for (var i = 0; i < 4; i++)
         {
-            host.Advance(DepositWatcher.FollowInterval);
+            host.Advance(DepositFollowPolicy.FollowInterval);
             Assert.Equal(0, await host.WatchAsync());
         }
 
@@ -290,7 +290,7 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         var reads = Reads(account);
 
         Assert.Empty(await host.Watcher.LoadTargetsAsync());
-        foreach (var wait in new[] { DepositWatcher.FollowInterval, DepositWatcher.MaxBackoff, TimeSpan.FromHours(20) })
+        foreach (var wait in new[] { DepositFollowPolicy.FollowInterval, DepositWatcher.MaxBackoff, TimeSpan.FromHours(20) })
         {
             host.Advance(wait);
             host.Watcher.RequestRead(account.AccountKey, TimeSpan.Zero);
@@ -318,7 +318,7 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         Assert.True((await host.Accounts.DeleteAsync(Store, account.Id)).Ok);
 
         Assert.Empty(await host.Watcher.LoadTargetsAsync());
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         Assert.Equal(0, await host.WatchAsync());
         Assert.Equal(reads, Reads(account));
     }
@@ -332,7 +332,7 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         var second = await host.AddAccountAsync("store-other", uid: "4242");
         var deposit = await CreditedAsync(host, first, "inv-1", "dep-1", DepositState.Pending);
         await StopWatchingAsync(host);
-        await host.Accounts.MarkErrorAsync(first.Id, "Invalid API-key.", true);
+        await host.AccountMarks.MarkErrorAsync(first.Id, "Invalid API-key.", true);
         second.Exchange.Put(host.Deposit(deposit.DepositId, deposit.Amount, state: DepositState.Settled, timestamp: deposit.Timestamp));
         var through = Reads(first);
 
@@ -353,20 +353,20 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         var account = await host.AddAccountAsync(Store);
         await CreditedAsync(host, account, "inv-1", "dep-1", DepositState.Pending);
         await StopWatchingAsync(host);
-        Assert.Equal(TimeSpan.FromMinutes(10), DepositWatcher.FollowInterval);
-        Assert.True(DepositWatcher.FollowInterval > DepositWatcher.LateInterval);
+        Assert.Equal(TimeSpan.FromMinutes(10), DepositFollowPolicy.FollowInterval);
+        Assert.True(DepositFollowPolicy.FollowInterval > DepositWatcher.LateInterval);
 
         var target = Assert.Single(await host.Watcher.LoadTargetsAsync());
-        Assert.Equal(DepositWatcher.FollowInterval, target.Interval);
+        Assert.Equal(DepositFollowPolicy.FollowInterval, target.Interval);
         Assert.Equal(1, await host.WatchAsync());
         Assert.Equal(0, await host.WatchAsync());
         var reads = Reads(account);
 
-        host.Advance(DepositWatcher.FollowInterval - Second);
+        host.Advance(DepositFollowPolicy.FollowInterval - Second);
         Assert.Equal(0, await host.WatchAsync());
         host.Advance(Second);
         Assert.Equal(1, await host.WatchAsync());
-        host.Advance(DepositWatcher.FollowInterval - Second);
+        host.Advance(DepositFollowPolicy.FollowInterval - Second);
         Assert.Equal(0, await host.WatchAsync());
         host.Advance(Second);
         Assert.Equal(1, await host.WatchAsync());
@@ -423,7 +423,7 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
 
         // Ten minutes after the wide read both are due, and one read serves both.
         var before = Reads(account);
-        host.Time.Now = followedAt + DepositWatcher.FollowInterval;
+        host.Time.Now = followedAt + DepositFollowPolicy.FollowInterval;
         Report(host, account, deposit, DepositState.Settled);
         Assert.Equal(1, await host.WatchAsync());
         Assert.Equal(before + 1, Reads(account));
@@ -485,9 +485,9 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         account.Exchange.FailNextRead(new HttpRequestException("connection refused"));
 
         Assert.Equal(1, await host.WatchAsync());
-        Assert.Equal(host.Now + DepositWatcher.FollowInterval, host.Watcher.NotBefore(account.AccountKey));
+        Assert.Equal(host.Now + DepositFollowPolicy.FollowInterval, host.Watcher.NotBefore(account.AccountKey));
         Report(host, account, deposit, DepositState.Settled);
-        host.Advance(DepositWatcher.FollowInterval - Second);
+        host.Advance(DepositFollowPolicy.FollowInterval - Second);
         Assert.Equal(0, await host.WatchAsync());
         host.Advance(Second);
         Assert.Equal(1, await host.WatchAsync());
@@ -572,8 +572,8 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         var account = await host.AddAccountAsync(Store);
         var deposit = await CreditedAsync(host, account, "inv-1", "dep-1", DepositState.Held);
         await StopWatchingAsync(host);
-        Assert.Equal(TimeSpan.FromDays(14), DepositWatcher.FollowLimit);
-        var end = deposit.FirstSeen + DepositWatcher.FollowLimit;
+        Assert.Equal(TimeSpan.FromDays(14), DepositFollowPolicy.FollowLimit);
+        var end = deposit.FirstSeen + DepositFollowPolicy.FollowLimit;
 
         // A day before the end, and one second before it: still asked about.
         host.Time.Now = end - TimeSpan.FromDays(1);
@@ -585,7 +585,7 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
 
         host.Time.Now = end;
         Assert.Empty(await host.Watcher.LoadTargetsAsync());
-        foreach (var wait in new[] { TimeSpan.Zero, DepositWatcher.FollowInterval, TimeSpan.FromDays(3) })
+        foreach (var wait in new[] { TimeSpan.Zero, DepositFollowPolicy.FollowInterval, TimeSpan.FromDays(3) })
         {
             host.Advance(wait);
             host.Watcher.RequestRead(account.AccountKey, TimeSpan.Zero);
@@ -615,7 +615,7 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         Assert.Equal(DepositState.Held, (await host.DepositAsync("dep-1")).State);
         Assert.Contains(host.Payments.Logs, l => l.InvoiceId == "inv-1" && l.Warning && l.Message.Contains("is holding deposit dep-1"));
 
-        host.Time.Now = deposit.FirstSeen + DepositWatcher.FollowLimit;
+        host.Time.Now = deposit.FirstSeen + DepositFollowPolicy.FollowLimit;
         Assert.Empty(await host.Watcher.LoadTargetsAsync());
         Assert.Equal(0, await host.WatchAsync());
     }
@@ -629,14 +629,14 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         await StopWatchingAsync(host);
         Assert.Equal(1, await host.WatchAsync());
         var reads = Reads(account);
-        Assert.Equal(TimeSpan.FromDays(30), DepositWatcher.FollowReach);
-        Assert.True(DepositWatcher.FollowReach > DepositWatcher.FollowLimit);
+        Assert.Equal(TimeSpan.FromDays(30), DepositFollowPolicy.FollowReach);
+        Assert.True(DepositFollowPolicy.FollowReach > DepositFollowPolicy.FollowLimit);
 
         // An exchange that suddenly dates the deposit years back must not make every read ask for years.
         await using (var db = database.CreateContext())
             await db.Deposits.Where(d => d.Id == deposit.Id)
                 .ExecuteUpdateAsync(s => s.SetProperty(d => d.Timestamp, new DateTimeOffset(2019, 1, 1, 0, 0, 0, TimeSpan.Zero)));
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
 
         Assert.Empty(await host.Watcher.LoadTargetsAsync());
         Assert.Equal(0, await host.WatchAsync());
@@ -650,7 +650,7 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
         var account = await host.AddAccountAsync(Store);
         var deposit = await CreditedAsync(host, account, "inv-1", "dep-1", DepositState.Pending);
         await StopWatchingAsync(host);
-        var dated = host.Now - DepositWatcher.FollowReach + TimeSpan.FromHours(1);
+        var dated = host.Now - DepositFollowPolicy.FollowReach + TimeSpan.FromHours(1);
         await using (var db = database.CreateContext())
             await db.Deposits.Where(d => d.Id == deposit.Id).ExecuteUpdateAsync(s => s.SetProperty(d => d.Timestamp, dated));
 
@@ -658,6 +658,6 @@ public sealed class UnfinishedDepositTests(TestDatabase database) : IClassFixtur
 
         var query = account.Exchange.DepositQueries[^1];
         Assert.Equal(dated - WindowMargin, query.From);
-        Assert.True(query.To - query.From <= DepositWatcher.FollowReach + WindowMargin);
+        Assert.True(query.To - query.From <= DepositFollowPolicy.FollowReach + WindowMargin);
     }
 }

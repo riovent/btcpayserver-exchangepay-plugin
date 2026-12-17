@@ -41,6 +41,8 @@ public static class CoinbaseExchange
             "Create the key for the default portfolio. A key sees and sells only the balances of its own portfolio, so a key of another portfolio would trade there and not where payments arrive."
         ],
         Chains = CoinbaseChains.Map,
+        // Accounts in the EU can be asked for a second factor before an order is carried out or listed.
+        SecondFactorMayBeAsked = true,
         CreateClient = (http, options, time) => new CoinbaseClient(http, options, time),
         Tickers = new CoinbaseTickerSource()
     };

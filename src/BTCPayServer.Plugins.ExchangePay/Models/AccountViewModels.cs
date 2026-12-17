@@ -2,24 +2,8 @@ using BTCPayServer.Models;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using ExchangePay.Core;
-using ExchangePay.Core.Exchanges;
 
 namespace BTCPayServer.Plugins.ExchangePay.Models;
-
-/// <summary>What the form of an exchange shows beyond the fields every exchange has.</summary>
-public static class ExchangeFormRules
-{
-    /// <summary>
-    /// Exchanges whose form asks for the country of the account holder: Kraken, which uses it only to tell
-    /// which markets an account may trade on. Without a country a Kraken account sells only on the markets
-    /// every account may trade, so the field stays optional.
-    /// </summary>
-    public static bool WantsCountry(ExchangeDescriptor descriptor)
-    {
-        ArgumentNullException.ThrowIfNull(descriptor);
-        return string.Equals(descriptor.Id, "kraken", StringComparison.OrdinalIgnoreCase);
-    }
-}
 
 /// <summary>What the list says about an account in its "Status" column.</summary>
 public static class AccountStates
@@ -35,8 +19,7 @@ public static class AccountStates
         !account.Enabled ? Disabled : account.AuthFailedAt is not null ? KeyRefused : Enabled;
 
     /// <summary>The state an address names, or null when it names none.</summary>
-    public static string? Find(string? value) =>
-        All.FirstOrDefault(state => string.Equals(state, value?.Trim(), StringComparison.OrdinalIgnoreCase));
+    public static string? Find(string? value) => ListWords.Named(All, value);
 }
 
 /// <summary>
@@ -165,6 +148,9 @@ public sealed class AccountFormInput
     /// <summary>Set by the form when it showed the switch for paying payouts, so that a form without it changes nothing about it.</summary>
     public bool PayingShown { get; set; }
     public bool PayPayouts { get; set; }
+    /// <summary>Set by the form when it showed the switch for gift cards, so that a form without it changes nothing about it.</summary>
+    public bool GiftCardsShown { get; set; }
+    public bool TakeGiftCards { get; set; }
     /// <summary>The networks for transfers, first choice first; empty entries are skipped.</summary>
     public List<string?> ForwardNetworks { get; set; } = [];
 
@@ -211,12 +197,19 @@ public sealed class AccountFormViewModel
 
     public AccountRole Role { get; init; } = AccountRole.Receive;
 
+    /// <summary>How many settings the account has a value of its own for.</summary>
+    public int OwnValues { get; set; }
+    /// <summary>How many settings the account's exchange has a value of its own for in this store.</summary>
+    public int ExchangeOwnValues { get; set; }
+
     /// <summary>What the form says about selling; null for a new account, which has not been read yet.</summary>
     public SellingViewModel? Selling { get; set; }
     /// <summary>What the form says about sending funds to the main account; null for a new account.</summary>
     public ForwardingViewModel? Forwarding { get; set; }
     /// <summary>Null on the form of a new account: an account pays payouts only after it was saved and allowed to.</summary>
     public PayingViewModel? Paying { get; set; }
+    /// <summary>Null where the exchange redeems no gift cards through its API, and on the form of a new account.</summary>
+    public GiftCardsViewModel? GiftCards { get; set; }
 
     public KeyTestViewModel? KeyTest { get; set; }
     /// <summary>The webhook address with its last part left out, to show where the exchange has to call.</summary>
@@ -234,10 +227,12 @@ public sealed class SellingViewModel
     public bool MayTrade { get; init; }
     /// <summary>Empty: the store's choice.</summary>
     public string SettlementTarget { get; init; } = "";
-    /// <summary>The asset the store sells for, shown with the first choice of the list.</summary>
+    /// <summary>The asset the account sells for without a choice of its own, shown with the first choice of the list.</summary>
     public required string StoreTarget { get; init; }
+    /// <summary>True when <see cref="StoreTarget"/> is the choice the store made for the account's exchange, not the store's own.</summary>
+    public bool TargetFromExchange { get; init; }
     public IReadOnlyList<string> Targets { get; init; } = [];
-    /// <summary>Coinbase may ask for a second factor for a sale.</summary>
+    /// <summary>The exchange may ask for a second factor for a sale (the descriptor's <c>SecondFactorMayBeAsked</c>).</summary>
     public bool SecondFactorMayBeAsked { get; init; }
     /// <summary>What the exchange's key and account need for selling (the descriptor's <c>SellingKeyHints</c>).</summary>
     public IReadOnlyList<string> Hints { get; init; } = [];
@@ -274,6 +269,24 @@ public sealed class PayingViewModel
     /// <summary>Why the switch is not shown, when it is not.</summary>
     public string? WhyNot { get; init; }
     public bool PayPayouts { get; init; }
+}
+
+/// <summary>The part of the account form about taking the exchange's gift cards as payment for invoices.</summary>
+public sealed class GiftCardsViewModel
+{
+    /// <summary>Payers pay to the account, so the switch is shown.</summary>
+    public bool CanTake { get; init; }
+    /// <summary>Why the switch is not shown, when it is not.</summary>
+    public string? WhyNot { get; init; }
+    public bool TakeGiftCards { get; init; }
+    /// <summary>What the exchange calls its gift card.</summary>
+    public string ProductName { get; init; } = "";
+    /// <summary>The word the exchange has for what a payer types to redeem a card.</summary>
+    public string CodeLabel { get; init; } = "";
+    /// <summary>What a merchant has to know before taking the cards, in the exchange's own terms.</summary>
+    public IReadOnlyList<string> Notes { get; init; } = [];
+    /// <summary>What the API key needs for redeeming, as far as the exchange says.</summary>
+    public IReadOnlyList<string> KeyHints { get; init; } = [];
 }
 
 /// <summary>A webhook address that was made a moment ago. It is shown once and not kept by the page.</summary>

@@ -1,0 +1,198 @@
+@using BTCPayServer.Plugins.ExchangePay.Configuration
+@model OwnSettingsEditViewModel
+@{
+    var title = Model.ForExchange
+        ? StringLocalizer["Settings of {0} accounts", Model.Name]
+        : StringLocalizer["Settings of the account \"{0}\"", Model.Name];
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, title).SetCategory(WellKnownCategories.Store));
+    var saveAction = Model.ForExchange ? "ExchangeSettings" : "AccountSettings";
+    var clearAction = Model.ForExchange ? "ClearExchangeSettings" : "ClearAccountSettings";
+    var index = 0;
+}
+
+<form method="post" asp-action="@saveAction" asp-route-storeId="@Model.StoreId" asp-route-exchange="@(Model.ForExchange ? Model.Id : null)" asp-route-accountId="@(Model.ForExchange ? null : Model.Id)" autocomplete="off" id="OwnSettingsForm">
+    <div class="sticky-header align-items-start">
+        <div class="d-flex flex-column gap-1 flex-grow-1">
+            <h2 class="mb-0">@ViewData["Title"]</h2>
+            <p class="text-secondary mb-0" id="OwnSettingsScope">
+                @if (Model.ForExchange)
+                {
+                    @StringLocalizer["What is set here holds for every account of this store at {0}, but for an account that has a value of its own.", Model.Name]
+                }
+                else
+                {
+                    @StringLocalizer["What is set here holds for this {0} account alone, before the values of its exchange and of the store.", Model.ExchangeName]
+                }
+            </p>
+        </div>
+        <div class="d-flex gap-3">
+            <a asp-action="OwnSettings" asp-route-storeId="@Model.StoreId" class="btn btn-secondary" role="button" id="BackToList" text-translate="true">Back</a>
+            <button id="page-primary" type="submit" class="btn btn-primary" text-translate="true">Save</button>
+        </div>
+    </div>
+    <partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Settings")" />
+    <partial name="_StatusMessage" />
+
+    <div class="row">
+        <div class="col-xl-8 col-xxl-constrain">
+            @if (!ViewContext.ModelState.IsValid)
+            {
+                <div asp-validation-summary="All" class="@(ViewContext.ModelState.ErrorCount.Equals(1) ? "no-marker" : "")"></div>
+            }
+            <p class="text-secondary" id="OwnSettingsHow" text-translate="true">Leave a field empty, or choose the first entry of a list, to have no value of its own there: the value named under the field then holds.</p>
+            @if (Model.MainAccount)
+            {
+                <div class="alert alert-info" role="alert" id="MainAccountNote" text-translate="true">A main account takes no payments and sells nothing. It is only read, so that a transfer to it can be planned. That is why this page has only what does something for it.</div>
+            }
+            @if (!Model.ForExchange && Model.ExchangeOwn > 0)
+            {
+                <p class="text-secondary" id="ExchangeOwnNote">
+                    @StringLocalizer["{0} has {1} value(s) of its own in this store. They hold for this account where it has none.", Model.ExchangeName, Model.ExchangeOwn]
+                    <a asp-action="ExchangeSettings" asp-route-storeId="@Model.StoreId" asp-route-exchange="@Model.ExchangeId" id="ToExchangeSettings">@StringLocalizer["Settings of {0} accounts", Model.ExchangeName]</a>
+                </p>
+            }
+
+            @foreach (var group in Model.Groups)
+            {
+                <h3 class="settings-section__heading @(group == Model.Groups[0] ? "" : "settings-section__heading--spaced")">@group.Title</h3>
+                <div class="settings-section" id="Group_@group.Group" data-group="@group.Group">
+                    @if (group.Note is { } groupNote)
+                    {
+                        <div class="alert alert-warning" role="alert" data-group-note>@groupNote</div>
+                    }
+                    @foreach (var row in group.Rows)
+                    {
+                        var fieldId = "Own_" + row.Key.Replace('.', '_');
+                        var last = row == group.Rows[^1];
+                        <div class="form-group @(last ? "mb-0" : "")" data-setting="@row.Key">
+                            <input type="hidden" name="Values[@index].Key" value="@row.Key" />
+                            <label for="@fieldId" class="form-label">@row.Label</label>
+                            @if (row.Kind is SettingKind.YesNo or SettingKind.Choice)
+                            {
+                                <select id="@fieldId" name="Values[@index].Value" class="form-select w-auto @(row.Error is null ? "" : "is-invalid")">
+                                    <option value="" selected="@(!row.HasOwn)">@StringLocalizer["No value of its own ({0})", row.AboveShown]</option>
+                                    @foreach (var choice in row.Choices)
+                                    {
+                                        <option value="@choice.Value" selected="@(row.Own == choice.Value)">@choice.Label</option>
+                                    }
+                                    @if (row.HasOwn && row.Choices.All(choice => choice.Value != row.Own))
+                                    {
+                                        @* A stored value the list does not have is shown, so that it can be seen and taken away. *@
+                                        <option value="@row.Own" selected="selected">@row.Own</option>
+                                    }
+                                </select>
+                            }
+                            else if (row.Unit is { } unit)
+                            {
+                                <div class="input-group w-200px">
+                                    <input id="@fieldId" name="Values[@index].Value" class="form-control @(row.Error is null ? "" : "is-invalid")" inputmode="@(row.Kind == SettingKind.Whole ? "numeric" : "decimal")" value="@row.Own" placeholder="@row.Above" maxlength="@SettingOverrides.MaxValueLength" />
+                                    <span class="input-group-text">@unit</span>
+                                </div>
+                            }
+                            else
+                            {
+                                <input id="@fieldId" name="Values[@index].Value" class="form-control w-200px @(row.Error is null ? "" : "is-invalid")" inputmode="@(row.Kind == SettingKind.Whole ? "numeric" : "decimal")" value="@row.Own" placeholder="@row.Above" maxlength="@SettingOverrides.MaxValueLength" />
+                            }
+                            @if (row.Error is { } error)
+                            {
+                                <div class="text-danger small" data-error>@error</div>
+                            }
+                            <div class="form-text" data-above>
+                                @if (row.AboveFrom == SettingLayer.Exchange)
+                                {
+                                    @StringLocalizer["Without a value of its own: {0}, the value of {1} accounts.", row.AboveShown, Model.ExchangeName]
+                                }
+                                else
+                                {
+                                    @StringLocalizer["Without a value of its own: {0}, the store's value.", row.AboveShown]
+                                }
+                            </div>
+                            <div class="form-text" data-help>
+                                @if (row.Range is { } range)
+                                {
+                                    <span data-range>@range.</span>
+                                }
+                                @row.Help
+                            </div>
+                            @if (row.Note is { } note)
+                            {
+                                <div class="form-text text-warning" data-note>@note</div>
+                            }
+                            @if (row.Advice is { } advice)
+                            {
+                                <div class="form-text" data-advice>@advice</div>
+                            }
+                        </div>
+                        index++;
+                    }
+                </div>
+            }
+        </div>
+    </div>
+</form>
+
+<div class="row">
+    <div class="col-xl-8 col-xxl-constrain">
+        @if (Model.HasOwn)
+        {
+            <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Back to the values above</h3>
+            <div class="settings-section" id="ClearSection">
+                <p>
+                    @if (Model.ForExchange)
+                    {
+                        @StringLocalizer["Takes away every value {0} has of its own in this store. The store's values then hold for its accounts.", Model.Name]
+                    }
+                    else
+                    {
+                        <span text-translate="true">Takes away every value this account has of its own. The values of its exchange and of the store then hold for it.</span>
+                    }
+                </p>
+                <form method="post" asp-action="@clearAction" asp-route-storeId="@Model.StoreId" asp-route-exchange="@(Model.ForExchange ? Model.Id : null)" asp-route-accountId="@(Model.ForExchange ? null : Model.Id)" id="ClearForm">
+                    <button type="submit" id="ClearOwnSettings" class="btn btn-outline-danger" text-translate="true">Remove all values of its own</button>
+                </form>
+            </div>
+        }
+
+        @if (Model.ForExchange)
+        {
+            <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">The store's accounts at this exchange</h3>
+            <div class="settings-section" id="AccountsThere">
+                @if (Model.AccountsThere.Count == 0)
+                {
+                    <p class="mb-0" id="NoAccountsThere" text-translate="true">The store has no account there yet. What is set here holds for the accounts you connect there later.</p>
+                }
+                else
+                {
+                    <ul class="mb-0">
+                        @foreach (var account in Model.AccountsThere)
+                        {
+                            <li data-account="@account.Id">
+                                <a asp-action="AccountSettings" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id">@account.Label</a>:
+                                @if (account.Own == 0)
+                                {
+                                    <span text-translate="true">no value of its own</span>
+                                }
+                                else
+                                {
+                                    @StringLocalizer["{0} value(s) of its own", account.Own]
+                                }
+                            </li>
+                        }
+                    </ul>
+                }
+            </div>
+        }
+
+        <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">What holds for the whole store</h3>
+        <div class="settings-section" id="StoreWide">
+            <p text-translate="true">These have one value for the store, and no exchange or account has its own:</p>
+            <ul>
+                @foreach (var setting in Model.StoreWide)
+                {
+                    <li><strong>@setting.Label</strong>: @setting.Why</li>
+                }
+            </ul>
+            <a asp-controller="UIExchangePaySettings" asp-action="Settings" asp-route-storeId="@Model.StoreId" id="ToStoreSettings" text-translate="true">The store's settings</a>
+        </div>
+    </div>
+</div>

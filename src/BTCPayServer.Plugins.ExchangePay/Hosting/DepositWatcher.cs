@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using ExchangePay.Core;
@@ -78,7 +79,7 @@ internal sealed record WatchTarget(string AccountKey, IReadOnlyList<string> Asse
     /// <summary>
     /// The account's credited deposits whose payment can still change, as far as the read for
     /// <see cref="Assets"/> does not return them anyway: their assets and the arrival of the oldest one.
-    /// Read every <see cref="DepositWatcher.FollowInterval"/>. Null when there is none.
+    /// Read every <see cref="DepositFollowPolicy.FollowInterval"/>. Null when there is none.
     /// </summary>
     public ReadWindow? Unfinished { get; init; }
 
@@ -108,37 +109,31 @@ public sealed class DepositWatcher(
     StoreSettingsService storeSettings,
     PushState push,
     TimeProvider time,
-    ILogger<DepositWatcher> logger) : BackgroundService
+    ILogger<DepositWatcher> logger) : BackgroundService, IDepositReadRequests
 {
     /// <summary>How often the watcher looks for reads that are due.</summary>
     public static readonly TimeSpan Tick = TimeSpan.FromSeconds(2);
-    /// <summary>With a push connection the history is only read as a safety net.</summary>
-    public static readonly TimeSpan PushedInterval = TimeSpan.FromSeconds(60);
-    /// <summary>Accounts that only have released reservations inside their late window.</summary>
-    public static readonly TimeSpan LateInterval = TimeSpan.FromMinutes(3);
-    public static readonly TimeSpan HistoryMargin = TimeSpan.FromMinutes(1);
     /// <summary>
-    /// How often an account is read for deposits that were credited to an invoice before the exchange had
-    /// finished them. While the invoice can still be paid the reads above return such a deposit anyway; this
-    /// pace is for the time after that. A deposit that is still open then waits for confirmations to unlock,
-    /// for a form its owner has to fill in or for a review at the exchange, so minutes do not matter, and
-    /// every read of a wide window costs calls the exchange counts against the key.
+    /// With a push connection the history is only read as a safety net. What a store has until it, an
+    /// exchange or an account is given another time (<see cref="ExchangePayStoreSettings.PushedPollSeconds"/>).
     /// </summary>
-    public static readonly TimeSpan FollowInterval = TimeSpan.FromMinutes(10);
+    public static readonly TimeSpan PushedInterval = TimeSpan.FromSeconds(ExchangePayStoreSettings.DefaultPushedPollSeconds);
     /// <summary>
-    /// For how long after it was first seen a credited deposit is followed. An exchange finishes an ordinary
-    /// deposit within hours; the slow cases are deposits it holds until the account's owner acts or until a
-    /// review ends, and those take days. Two weeks cover them. A deposit that is still open after that needs
-    /// a person at the exchange anyway, and the deposit's page can still ask about it on request. Without an
-    /// end a deposit the exchange never finishes would have its account read for ever.
+    /// Accounts that only have released reservations inside their late window. What a store has until it,
+    /// an exchange or an account is given another time (<see cref="ExchangePayStoreSettings.LatePollSeconds"/>).
     /// </summary>
-    public static readonly TimeSpan FollowLimit = TimeSpan.FromDays(14);
+    public static readonly TimeSpan LateInterval = TimeSpan.FromSeconds(ExchangePayStoreSettings.DefaultLatePollSeconds);
+    /// <summary>Between two reads of an account with a waiting invoice when nothing says how long: never the case in practice.</summary>
+    private static readonly TimeSpan FallbackInterval = TimeSpan.FromSeconds(15);
     /// <summary>
-    /// A read for unfinished deposits never reaches further back than this: the longest stretch the deposits
-    /// page reads on request, which every exchange answers in a few calls. The exchange's own time of a
-    /// deposit decides where the read begins, and one odd time must not make every read ask for years.
+    /// How many accounts the watcher reads at the same moment. A read keeps two of the server's database
+    /// connections while it runs, one of them for as long as its exchange takes to answer, and the pool
+    /// they come from is BTCPay Server's own, 100 connections unless the server was given another number.
+    /// Sixteen reads are 32 connections at most, a third of that pool. After a restart every watched
+    /// account is due in the same look; with more accounts than this the others wait for their turn here
+    /// and are read moments later.
     /// </summary>
-    public static readonly TimeSpan FollowReach = TimeSpan.FromDays(30);
+    public const int MaxReadsAtOnce = 16;
     /// <summary>
     /// How long the list of unfinished deposits is kept before it is loaded again. It only changes when an
     /// account is read (the watcher's own reads drop it) or a person acts on a page.
@@ -146,7 +141,7 @@ public sealed class DepositWatcher(
     internal static readonly TimeSpan UnfinishedListAge = TimeSpan.FromSeconds(30);
     /// <summary>
     /// The longest wait between two tries to write the payment of a deposit that has an owner and no
-    /// payment. The first tries are <see cref="FollowInterval"/> apart; every failed try doubles the wait
+    /// payment. The first tries are <see cref="DepositFollowPolicy.FollowInterval"/> apart; every failed try doubles the wait
     /// up to this. A write that keeps failing has a cause time alone rarely cures (the invoice was
     /// deleted, its payment method was removed), so it is not worth a try every ten minutes.
     /// </summary>
@@ -178,6 +173,7 @@ public sealed class DepositWatcher(
 
     private readonly ConcurrentDictionary<string, KeyState> _states = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _wake = new(0);
+    private readonly SemaphoreSlim _readTurns = new(MaxReadsAtOnce, MaxReadsAtOnce);
     private volatile UnfinishedList? _unfinished;
     // Touched only by the pass that holds _owedGate.
     private readonly Dictionary<string, OwedTry> _owedTries = new(StringComparer.Ordinal);
@@ -330,9 +326,9 @@ public sealed class DepositWatcher(
     /// Writes the payments of deposits that belong to an invoice, are final at the exchange and have no
     /// payment on record. Such a deposit is not returned by any read once its invoice is no longer
     /// watched, and it needs none: everything the payment says is stored. Bounded like the follow of
-    /// unfinished deposits: a look every <see cref="FollowInterval"/>, for <see cref="FollowLimit"/> from
+    /// unfinished deposits: a look every <see cref="DepositFollowPolicy.FollowInterval"/>, for <see cref="DepositFollowPolicy.FollowLimit"/> from
     /// the day the deposit was first seen; after that the deposit's page still offers the write. A try
-    /// that fails is repeated after <see cref="FollowInterval"/>, doubling to <see cref="MaxOwedRetry"/>.
+    /// that fails is repeated after <see cref="DepositFollowPolicy.FollowInterval"/>, doubling to <see cref="MaxOwedRetry"/>.
     /// A deposit whose account is being read at the moment waits for that read: the read returns what
     /// the exchange says now, which can be more than what is stored (the exchange took the deposit
     /// back), and it writes the payment itself when it returns the deposit. Written from what is stored
@@ -349,13 +345,13 @@ public sealed class DepositWatcher(
         {
             var now = time.GetUtcNow();
             // A clock that was set back must not put the next look off for longer than one interval.
-            if (_owedNext is { } next && now < next && next - now <= FollowInterval)
+            if (_owedNext is { } next && now < next && next - now <= DepositFollowPolicy.FollowInterval)
                 return 0;
             // Set before the look: a database that cannot be reached is asked again after a short wait,
             // not on every pass of the watcher.
             _owedNext = now + MinRetry;
-            var owed = await deposits.ListOwedAsync(now - FollowLimit, cancellationToken);
-            _owedNext = now + FollowInterval;
+            var owed = await deposits.ListOwedAsync(now - DepositFollowPolicy.FollowLimit, cancellationToken);
+            _owedNext = now + DepositFollowPolicy.FollowInterval;
 
             var known = owed.Select(o => o.Id).ToHashSet(StringComparer.Ordinal);
             foreach (var id in _owedTries.Keys.Where(id => !known.Contains(id)).ToArray())
@@ -428,7 +424,7 @@ public sealed class DepositWatcher(
     /// <summary>The wait before the next try after a payment could not be written <paramref name="failures"/> times in a row.</summary>
     internal static TimeSpan OwedRetry(int failures)
     {
-        var wait = FollowInterval;
+        var wait = DepositFollowPolicy.FollowInterval;
         for (var i = 1; i < failures && wait < MaxOwedRetry; i++)
             wait += wait;
         return wait < MaxOwedRetry ? wait : MaxOwedRetry;
@@ -452,7 +448,7 @@ public sealed class DepositWatcher(
                 if (now < state.NotBefore)
                     continue;
                 var followDue = target.Unfinished is not null &&
-                                (state.LastFollow is not { } last || now - last >= FollowInterval || last > now);
+                                (state.LastFollow is not { } last || now - last >= DepositFollowPolicy.FollowInterval || last > now);
                 if (!hinted && !followDue && !IsDue(target, now))
                     continue;
                 // An account that is read for nothing else has only the unfinished deposits to ask about.
@@ -494,12 +490,17 @@ public sealed class DepositWatcher(
     {
         // Nothing of the read runs under the caller's lock; everything below runs on its own.
         await Task.Yield();
-        var now = time.GetUtcNow();
+        var entered = false;
         try
         {
+            // The account counts as being read while it waits for its turn: no second read of it is
+            // started, and a hint that arrives meanwhile is kept for the look after this read.
+            await _readTurns.WaitAsync(cancellationToken);
+            entered = true;
+            // Taken with the turn: the read reaches up to the moment it really begins.
+            var now = time.GetUtcNow();
             var window = target.Window(withUnfinished);
-            var from = window.From - DepositAttributor.ClockSkew - HistoryMargin;
-            var result = await reader.ReadAsync(new HistoryRead(target.AccountKey, from, now, window.Assets), cancellationToken);
+            var result = await reader.ReadAsync(HistoryRead.Covering(target.AccountKey, window.From, now, window.Assets), cancellationToken);
             lock (state)
             {
                 state.Failures = 0;
@@ -532,6 +533,8 @@ public sealed class DepositWatcher(
         }
         finally
         {
+            if (entered)
+                _readTurns.Release();
             // What was read may have finished a deposit or credited a new one that is not final.
             _unfinished = null;
             lock (state)
@@ -576,10 +579,13 @@ public sealed class DepositWatcher(
                 .Where(a => keys.Contains(a.AccountKey) && a.AuthFailedAt == null)
                 .Select(a => a.AccountKey).Distinct().ToListAsync(cancellationToken))
             .ToHashSet(StringComparer.Ordinal);
-        var waitingStores = (await db.Reservations.AsNoTracking()
-                .Where(r => r.Active && r.Address != null && keys.Contains(r.AccountKey))
-                .Select(r => new { r.AccountKey, r.StoreId }).Distinct().ToListAsync(cancellationToken))
-            .ToLookup(x => x.AccountKey, x => x.StoreId, StringComparer.Ordinal);
+        // Who waits on each exchange account, or can still be paid late on it: one exchange account can be
+        // connected to several stores, and each of them, its exchange or the account itself can have times
+        // of its own. The shortest of them is the one the exchange account is read at.
+        var holders = (await db.Reservations.AsNoTracking()
+                .Where(r => r.Address != null && (r.Active || r.LateUntil > now) && keys.Contains(r.AccountKey))
+                .Select(r => new { r.AccountKey, r.StoreId, r.AccountId, r.Active }).Distinct().ToListAsync(cancellationToken))
+            .ToLookup(x => x.AccountKey, StringComparer.Ordinal);
         var reserved = groups.ToLookup(g => g.AccountKey, StringComparer.Ordinal);
 
         var targets = new List<WatchTarget>();
@@ -590,7 +596,7 @@ public sealed class DepositWatcher(
             var account = reserved[key].ToArray();
             if (account.Length == 0)
             {
-                targets.Add(new WatchTarget(key, [], unfinished[key].Min(u => u.Arrived), false, FollowInterval)
+                targets.Add(new WatchTarget(key, [], unfinished[key].Min(u => u.Arrived), false, DepositFollowPolicy.FollowInterval)
                 {
                     Unfinished = ToWindow(unfinished[key])
                 });
@@ -598,22 +604,22 @@ public sealed class DepositWatcher(
             }
 
             var waiting = account.Any(g => g.Active > 0);
-            var interval = LateInterval;
-            if (waiting)
+            var exchangeId = AccountService.ExchangeOfKey(key);
+            var pushed = waiting && push.IsConnected(key);
+            TimeSpan? shortest = null;
+            foreach (var holder in holders[key])
             {
-                var minimum = ExchangeRegistry.Find(key.Split(':')[0])?.MinPollInterval ?? TimeSpan.FromSeconds(10);
-                if (push.IsConnected(key))
-                {
-                    interval = Max(PushedInterval, minimum);
-                }
-                else
-                {
-                    var seconds = int.MaxValue;
-                    foreach (var storeId in waitingStores[key])
-                        seconds = Math.Min(seconds, (await storeSettings.GetAsync(storeId, cancellationToken)).PollSeconds);
-                    interval = Max(TimeSpan.FromSeconds(seconds == int.MaxValue ? 15 : seconds), minimum);
-                }
+                // While an invoice waits, only the ones that wait count; after that, the ones a late payment can come to.
+                if (holder.Active != waiting)
+                    continue;
+                var own = await storeSettings.GetForAccountAsync(holder.StoreId, exchangeId, holder.AccountId, cancellationToken);
+                var wanted = !waiting ? own.LatePollInterval : pushed ? own.PushedPollInterval : own.PollInterval;
+                if (shortest is null || wanted < shortest)
+                    shortest = wanted;
             }
+            // Never more often than the exchange allows, whatever anyone asked for.
+            var minimum = ExchangeRegistry.Find(exchangeId)?.MinPollInterval ?? TimeSpan.FromSeconds(10);
+            var interval = Max(shortest ?? (!waiting ? LateInterval : pushed ? PushedInterval : FallbackInterval), minimum);
             var assets = account.Select(g => g.Asset).Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal).ToArray();
             var from = account.Min(g => g.From);
             // The read for the invoices starts the clock tolerance and a margin before the oldest of them, so
@@ -642,8 +648,8 @@ public sealed class DepositWatcher(
     /// (<see cref="DepositService.PaymentCanChange"/>): the exchange has not finished them, or it has and
     /// the payment on record is not the one their state calls for. A deposit nobody owns is not among
     /// them (nothing was credited, a person decides about it), and neither is one that was first seen
-    /// longer ago than <see cref="FollowLimit"/> or that the exchange dates further back than
-    /// <see cref="FollowReach"/>.
+    /// longer ago than <see cref="DepositFollowPolicy.FollowLimit"/> or that the exchange dates further back
+    /// than <see cref="DepositFollowPolicy.FollowReach"/>.
     /// </summary>
     private async Task<IReadOnlyList<UnfinishedGroup>> LoadUnfinishedAsync(ExchangePayDbContext db, DateTimeOffset now, CancellationToken cancellationToken)
     {
@@ -651,8 +657,8 @@ public sealed class DepositWatcher(
         if (_unfinished is { } known && now >= known.LoadedAt && now - known.LoadedAt < UnfinishedListAge)
             return known.Groups;
 
-        var since = now - FollowLimit;
-        var reach = now - FollowReach;
+        var since = now - DepositFollowPolicy.FollowLimit;
+        var reach = now - DepositFollowPolicy.FollowReach;
         var rows = await db.Deposits.AsNoTracking()
             .Where(DepositService.PaymentCanChange)
             .Where(d => d.FirstSeen > since && d.Timestamp >= reach)

@@ -24,6 +24,7 @@ public sealed class UIExchangePayOverviewController(
     ExchangePayDefaultRules.Plan defaultRules,
     ExchangePayDefaultRules.Others otherRules,
     ILogger<UIExchangePayOverviewController> logger,
+    StoreNames names,
     IStringLocalizer stringLocalizer)
     : ExchangePayStoreController(stringLocalizer)
 {
@@ -51,13 +52,15 @@ public sealed class UIExchangePayOverviewController(
         var store = CurrentStore;
         // Every part is read by itself, so one that fails takes no other part with it.
         var all = await ReadAsync("accounts", () => accounts.ListAsync(StoreId, cancellationToken));
+        // Names that cannot be read are no reason to lose the page: it then says what comes with the plugin.
+        var book = await names.GetOrBuiltInAsync(StoreId, cancellationToken);
         var described = all is null
             ? null
-            : Read("assets", () => StoreAssets.Describe(store, assets.All, all.Where(a => a.CanReceive).ToList()));
+            : Read("assets", () => StoreAssets.Describe(store, assets.All, all.Where(a => a.CanReceive).ToList(), book));
         var settings = await ReadAsync("settings", () => storeSettings.GetAsync(StoreId, cancellationToken));
         var load = settings is null || all is null || described is null
             ? null
-            : await ReadAsync("claims", () => overview.LoadAsync(StoreId, settings, all, described, cancellationToken));
+            : await ReadAsync("claims", () => overview.LoadAsync(StoreId, settings, all, described, book, cancellationToken));
 
         return new OverviewViewModel
         {
@@ -73,6 +76,7 @@ public sealed class UIExchangePayOverviewController(
                     Mode = settings.Mode,
                     Scope = settings.LockScope,
                     MaxAmountSlots = settings.MaxAmountSlots,
+                    OwnRules = load?.OwnRules ?? false,
                     Assets = load?.Assets
                 }
         };

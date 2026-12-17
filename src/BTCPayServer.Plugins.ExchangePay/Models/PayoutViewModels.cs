@@ -55,6 +55,8 @@ public sealed class PayoutSendRowViewModel
     public string? Note { get; init; }
 
     public bool CanSend => Reason is null && Offers.Count > 0;
+    /// <summary>The destination names a memo and no account that can pay knows one on the network.</summary>
+    public bool MemoNotExpected => Offers.Count > 0 && Offers.All(o => o.MemoNotExpected);
 }
 
 /// <summary>What one account would do for a payout: the figures the person confirms.</summary>
@@ -66,6 +68,8 @@ public sealed class PayoutOfferViewModel
     public decimal Fee { get; init; }
     /// <summary>What leaves the account: the amount and the fee.</summary>
     public decimal Total { get; init; }
+    /// <summary>The payout names a memo, and this account's exchange knows none on the network.</summary>
+    public bool MemoNotExpected { get; init; }
     /// <summary>How much of it comes out of the store's settlement pool.</summary>
     public decimal PoolAmount { get; init; }
 }
@@ -144,8 +148,12 @@ public sealed class PayoutWithdrawalsViewModel
     public bool Short { get; init; }
     /// <summary>The withdrawals that have not ended are the list that is shown a page at a time.</summary>
     public bool ShowsOpen { get; init; }
+    /// <summary>The withdrawals that wait for a person are the list that is shown a page at a time, every one of them.</summary>
+    public bool ShowsNeeds { get; init; }
     /// <summary>What the ended withdrawals were narrowed to.</summary>
     public PayoutFilterViewModel Filter { get; init; } = new();
+    /// <summary>What the withdrawals that have not ended were narrowed to, where they are the list that is paged.</summary>
+    public PayoutOpenFilterViewModel OpenFilter { get; init; } = new();
     /// <summary>Where in its list the page is; null for a store without a withdrawal.</summary>
     public ListPagerViewModel? Pager { get; init; }
 }
@@ -177,6 +185,19 @@ public sealed class PayoutFilterViewModel
     public bool Asked => Active || Days.Asked;
 }
 
+/// <summary>What the payout withdrawals that have not ended are narrowed to when they are paged through.</summary>
+public sealed class PayoutOpenFilterViewModel
+{
+    /// <summary>The assets the store ever paid out, for the reader to choose from.</summary>
+    public IReadOnlyList<string> Assets { get; init; } = [];
+    /// <summary>The state the withdrawals are in; null for every state a withdrawal that has not ended can be in.</summary>
+    public PayoutWithdrawalState? State { get; init; }
+    public string? Asset { get; init; }
+
+    /// <summary>Something narrows the list.</summary>
+    public bool Active => State is not null || Asset is not null;
+}
+
 /// <summary>The page of one payout withdrawal: the detail of a run's page, and the decisions that are open.</summary>
 public sealed class PayoutWithdrawalViewModel
 {
@@ -206,7 +227,11 @@ public sealed class PayoutWithdrawalViewModel
     public string? ExternalId { get; init; }
     public string? RawStatus { get; init; }
     public string? TxId { get; init; }
+    /// <summary>Where the transaction can be looked at on its network; null when there is no such place.</summary>
+    public string? TxLink { get; init; }
     public decimal? Fee { get; init; }
+    /// <summary>The amount the exchange lists for the completed withdrawal, when it lists one.</summary>
+    public decimal? ReportedAmount { get; init; }
     public decimal? BalanceBefore { get; init; }
     public string? Error { get; init; }
     /// <summary>What BTCPay's payout was when the plugin last compared the two.</summary>
@@ -249,9 +274,25 @@ public sealed class PayoutFollowUpViewModel
     /// <summary>The exchange cannot look the withdrawal up by its id: the form takes the person's word.</summary>
     public bool NeedsWord { get; init; }
     public string? ExternalId { get; init; }
-    /// <summary>The balance is lower than before the request: the form takes the decision only with its box ticked.</summary>
+    /// <summary>
+    /// The exchange lists the id for a withdrawal that differs from this one: the form takes "it happened"
+    /// only with its box ticked.
+    /// </summary>
+    public bool NeedsDifferenceBox { get; init; }
+    /// <summary>The note the first form carried, kept for the second.</summary>
+    public string? Note { get; init; }
+    /// <summary>
+    /// The balance does not show that nothing left the account: the form takes the decision only with its
+    /// box ticked.
+    /// </summary>
     public bool NeedsBalanceBox { get; init; }
     public bool FailedAtExchange { get; init; }
     public decimal? BalanceBefore { get; init; }
     public decimal? BalanceNow { get; init; }
+    /// <summary>What deposits put into the balance since the request, when they were read.</summary>
+    public decimal? CreditedSince { get; init; }
+    /// <summary>What was credited to the account since the request could not be counted.</summary>
+    public bool DepositsUncounted { get; init; }
+    /// <summary>What the balance would be at least, had nothing left the account. Null unless deposits were counted.</summary>
+    public decimal? BalanceExpected => BalanceBefore + CreditedSince;
 }

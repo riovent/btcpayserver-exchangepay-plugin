@@ -101,7 +101,7 @@ public sealed class BitgetPushClient(PushClientContext context)
                 // The login carries the key, the passphrase and a signature. No known answer repeats them, and
                 // none of them, however an answer writes it, gets into the last problem: see PushError.
                 throw new ExchangeApiException(ExchangeKind.Bitget, null, code,
-                    _credentials.Redact(NullIfEmpty(root.Str("msg")) ?? $"The {step} was rejected."));
+                    _credentials.Redact(Strings.NullIfEmpty(root.Str("msg")) ?? $"The {step} was rejected."));
             }
             if (name != step)
                 continue;
@@ -157,6 +157,4 @@ public sealed class BitgetPushClient(PushClientContext context)
     }
 
     private static bool IsJson(string message) => message.AsSpan().TrimStart().StartsWith("{");
-
-    private static string? NullIfEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s;
 }

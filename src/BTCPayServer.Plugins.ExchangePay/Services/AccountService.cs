@@ -1,10 +1,7 @@
-using System.Collections.Concurrent;
 using System.Data;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using ExchangePay.Core;
@@ -21,18 +18,13 @@ public sealed class AccountService(
     ExchangeClientProvider clients,
     SecretProtector secrets,
     ExchangePayAssets assets,
-    IStoreGateway stores,
+    AccountCatalogues catalogues,
+    CatalogueReader catalogueReader,
     TimeProvider time,
-    ILogger<AccountService> logger) : IDisposable
+    ILogger<AccountService> logger)
 {
     public const int MaxAccountsPerStore = 50;
     public const int MaxLabelLength = 64;
-
-    private static readonly JsonSerializerOptions CatalogueJson = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-    };
 
     /// <summary>Raised after accounts of a store were added, changed or removed.</summary>
     public event Action<string>? Changed;
@@ -46,7 +38,8 @@ public sealed class AccountService(
             .Where(a => a.StoreId == storeId)
             .OrderBy(a => a.Priority).ThenBy(a => a.CreatedAt).ThenBy(a => a.Id)
             .ToListAsync(cancellationToken);
-        return rows.Select(ToView).ToArray();
+        var lists = await catalogues.OfAsync(db, rows.Select(a => a.Id), cancellationToken);
+        return rows.Select(row => ToView(row, lists[row.Id])).ToArray();
     }
 
     public async Task<AccountView?> GetAsync(string storeId, string accountId, CancellationToken cancellationToken = default)
@@ -54,7 +47,7 @@ public sealed class AccountService(
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var row = await db.Accounts.AsNoTracking()
             .FirstOrDefaultAsync(a => a.StoreId == storeId && a.Id == accountId, cancellationToken);
-        return row is null ? null : ToView(row);
+        return row is null ? null : ToView(row, await catalogues.OfAsync(db, row.Id, cancellationToken));
     }
 
     /// <summary>The stored row, credentials still protected. For the services that talk to the exchange.</summary>
@@ -64,15 +57,56 @@ public sealed class AccountService(
         return await db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == accountId, cancellationToken);
     }
 
-    /// <summary>The accounts payers may be sent to: enabled, receiving, and not rejected by the exchange.</summary>
-    internal async Task<IReadOnlyList<AccountData>> GetReceivingAccountsAsync(string storeId, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// The accounts payers may be sent to, in the order they are tried, each with the assets and networks
+    /// its exchange takes.
+    /// </summary>
+    internal async Task<IReadOnlyList<(AccountData Account, IReadOnlyList<AssetNetwork> Catalogue)>> GetReceivingAccountsAsync(
+        string storeId, CancellationToken cancellationToken = default)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        return await db.Accounts.AsNoTracking()
-            .Where(a => a.StoreId == storeId && a.Enabled && a.Role == AccountRole.Receive && a.AuthFailedAt == null)
-            .OrderBy(a => a.Priority).ThenBy(a => a.CreatedAt).ThenBy(a => a.Id)
-            .ToListAsync(cancellationToken);
+        var rows = await Receiving(db, storeId).ToListAsync(cancellationToken);
+        var lists = await catalogues.OfAsync(db, rows.Select(a => a.Id), cancellationToken);
+        return rows.Select(row => (row, lists[row.Id])).ToArray();
     }
+
+    /// <summary>
+    /// What the accounts payers may be sent to take, in the order the accounts are tried, and nothing else
+    /// of the accounts: what a checkout reads to list the networks of an asset.
+    /// </summary>
+    internal async Task<IReadOnlyList<IReadOnlyList<AssetNetwork>>> GetReceivingCataloguesAsync(string storeId,
+        CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var ids = await Receiving(db, storeId).Select(a => a.Id).ToListAsync(cancellationToken);
+        var lists = await catalogues.OfAsync(db, ids, cancellationToken);
+        return ids.Select(id => lists[id]).ToArray();
+    }
+
+    /// <summary>
+    /// The exchanges whose gift cards the store takes, in the order its accounts are tried, each once: what
+    /// a checkout reads to offer them. No exchange is asked.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> GiftCardExchangesAsync(string storeId, CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var exchanges = await TakingGiftCards(db, storeId).Select(a => a.Exchange).ToListAsync(cancellationToken);
+        return exchanges.Distinct().Where(exchange => ExchangeRegistry.Find(exchange)?.GiftCards is not null).ToArray();
+    }
+
+    // Enabled, receiving, and not rejected by the exchange.
+    private static IQueryable<AccountData> Receiving(ExchangePayDbContext db, string storeId) =>
+        db.Accounts.AsNoTracking()
+            .Where(a => a.StoreId == storeId && a.Enabled && a.Role == AccountRole.Receive && a.AuthFailedAt == null)
+            .OrderBy(a => a.Priority).ThenBy(a => a.CreatedAt).ThenBy(a => a.Id);
+
+    /// <summary>
+    /// The receiving accounts whose gift cards the merchant switched on, in the order they are tried. The
+    /// checkout's offer and the entry of a card read the same accounts, so nothing is offered that an entry
+    /// would turn down for the account's sake.
+    /// </summary>
+    internal static IQueryable<AccountData> TakingGiftCards(ExchangePayDbContext db, string storeId) =>
+        Receiving(db, storeId).Where(a => a.TakeGiftCards);
 
     /// <summary>
     /// The stored token of an account's webhook address, still protected, and nothing else of the account:
@@ -159,6 +193,9 @@ public sealed class AccountService(
     internal const string MainDoesNotWithdrawText = "A main account only receives transfers. It does not withdraw.";
     internal const string MainDoesNotPayText = "A main account only receives transfers. It pays no payouts.";
     internal const string StoppedPayingText = "This account pays no payouts any more, because it may no longer withdraw.";
+    internal const string MainTakesNoGiftCardsText = "A main account only receives transfers. It takes no gift cards.";
+    /// <summary>{0} is the exchange's name.</summary>
+    internal const string NoGiftCardsText = "{0} redeems no gift cards through its API.";
     internal const string PayingNeedsWithdrawingText = "An account pays payouts by withdrawing. Switch \"This account may withdraw\" on as well.";
 
     internal static string NoWithdrawalText(string exchangeName) =>
@@ -308,6 +345,14 @@ public sealed class AccountService(
         return $"{exchangeId}:k{hash[..16]}";
     }
 
+    /// <summary>The id of the exchange an account key belongs to: every key starts with it.</summary>
+    public static string ExchangeOfKey(string accountKey)
+    {
+        ArgumentNullException.ThrowIfNull(accountKey);
+        var colon = accountKey.IndexOf(':', StringComparison.Ordinal);
+        return colon < 0 ? accountKey : accountKey[..colon];
+    }
+
     /// <summary>
     /// What the features that move money take for one exchange account: the account key when the exchange
     /// reported an account id, otherwise every account of that exchange whose key is only a fingerprint of
@@ -381,27 +426,54 @@ public sealed class AccountService(
 
         // From here on the caller's patience no longer decides: the exchange accepted the key, so the account
         // is saved, and a caller that stops waiting hears "saved" and never "maybe".
+        var maybeConnectedTwice = false;
         await using (var db = await dbFactory.CreateDbContextAsync(CancellationToken.None))
         {
-            if (await RoleConflictAsync(db, descriptor.Id, account.AccountUid, account.AccountKey, account.Role, null,
-                    descriptor.DisplayName, CancellationToken.None) is { } conflict)
-                return AccountResult.Failed(conflict);
-            var existing = await db.Accounts.Where(a => a.StoreId == storeId).Select(a => a.Priority).ToListAsync(CancellationToken.None);
-            if (existing.Count >= MaxAccountsPerStore)
-                return AccountResult.Failed($"A store can have at most {MaxAccountsPerStore} exchange accounts.");
-            account.Priority = existing.Count == 0 ? 0 : existing.Max() + 1;
-            db.Accounts.Add(account);
-            await db.SaveChangesAsync(CancellationToken.None);
+            // The role rule is asked and the account saved in one transaction that holds the exchange's
+            // role lock. The connection retries on its own, so the transaction is one unit it can run again.
+            var refused = await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+            {
+                db.ChangeTracker.Clear();
+                await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, CancellationToken.None);
+                await NamedLocks.TakeAsync(db, RoleLock(descriptor.Id), CancellationToken.None);
+                if (await RoleConflictAsync(db, descriptor.Id, account.AccountUid, account.AccountKey, account.Role, null,
+                        descriptor.DisplayName, CancellationToken.None) is { } conflict)
+                    return conflict;
+                var existing = await db.Accounts.Where(a => a.StoreId == storeId).Select(a => a.Priority).ToListAsync(CancellationToken.None);
+                if (existing.Count >= MaxAccountsPerStore)
+                    return $"A store can have at most {MaxAccountsPerStore} exchange accounts.";
+                account.Priority = existing.Count == 0 ? 0 : existing.Max() + 1;
+                maybeConnectedTwice = string.IsNullOrWhiteSpace(account.AccountUid) && await db.Accounts.AnyAsync(a =>
+                    a.StoreId == storeId && a.Exchange == account.Exchange && (a.AccountUid == null || a.AccountUid == ""), CancellationToken.None);
+                db.Accounts.Add(account);
+                await db.SaveChangesAsync(CancellationToken.None);
+                await transaction.CommitAsync(CancellationToken.None);
+                return (string?)null;
+            });
+            if (refused is not null)
+                return AccountResult.Failed(refused);
         }
         logger.LogInformation("Store {StoreId}: connected {Exchange} account {AccountId}", storeId, descriptor.Id, account.Id);
 
         // The catalogue is what makes the account usable at checkout; a failure here is shown on the account.
         var warnings = test.Warnings.ToList();
+        if (maybeConnectedTwice)
+            warnings.Add(MaybeConnectedTwiceText(descriptor.DisplayName));
         if (await RefreshSavedAccountAsync(account.Id, cancellationToken) is { } catalogueWarning)
             warnings.Add(catalogueWarning);
         Changed?.Invoke(storeId);
         return new AccountResult(await GetAsync(storeId, account.Id, CancellationToken.None), [], warnings);
     }
+
+    /// <summary>
+    /// What a person is told who connects a second account of an exchange that names no account id. The
+    /// plugin tells such accounts apart by their API keys, so one exchange account connected with two keys
+    /// would be two accounts to it, each waiting for the payments of the other.
+    /// </summary>
+    internal static string MaybeConnectedTwiceText(string exchangeName) =>
+        $"{exchangeName} does not name the account behind an API key, and this store already has an account at {exchangeName}. " +
+        $"If both keys belong to the same {exchangeName} account, remove one of the two: the plugin takes them for two accounts, " +
+        "and an invoice that waits on one of them is not paid by a deposit that was credited through the other.";
 
     public async Task<AccountResult> UpdateAsync(string storeId, string accountId, AccountUpdate update, CancellationToken cancellationToken = default)
     {
@@ -438,11 +510,19 @@ public sealed class AccountService(
             return AccountResult.Failed(PayingNeedsWithdrawingText);
         if (turnPayoutsOn && PayoutPlanner.FeeModeOf(account.Exchange) is null)
             return AccountResult.Failed(string.Format(CultureInfo.InvariantCulture, PayoutPlanner.FeeModeUnknownText, descriptor.DisplayName));
+        // Gift cards are redeemed into the account payers pay to, at an exchange whose API redeems them.
+        // Nothing is asked of the exchange here: its documentation names no call that tells whether a key
+        // may redeem, so the first card a payer enters shows it.
+        var turnGiftCardsOn = update.TakeGiftCards == true && !account.TakeGiftCards;
+        if (turnGiftCardsOn && (update.Role ?? account.Role) == AccountRole.Main)
+            return AccountResult.Failed(MainTakesNoGiftCardsText);
+        if (turnGiftCardsOn && descriptor.GiftCards is null)
+            return AccountResult.Failed(string.Format(CultureInfo.InvariantCulture, NoGiftCardsText, descriptor.DisplayName));
         string? networks = null;
         if (update.ForwardNetworks is not null)
         {
             // A network that is chosen already may stay chosen after the exchange stopped listing it.
-            var known = ParseCatalogue(account.Catalogue).Select(n => n.NetworkId)
+            var known = (await catalogues.OfAsync(account.Id, cancellationToken)).Select(n => n.NetworkId)
                 .Concat(ParseNetworks(account.ForwardNetworks))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             var chosen = new List<string>();
@@ -547,6 +627,7 @@ public sealed class AccountService(
                     row.Enabled = enabled;
                 if (update.Role is { } newRole && newRole != row.Role)
                 {
+                    await NamedLocks.TakeAsync(db, RoleLock(row.Exchange), CancellationToken.None);
                     if (await WhyNotThisRoleAsync(db, row, newRole, descriptor.DisplayName, CancellationToken.None) is { } notThisRole)
                         return notThisRole;
                     row.Role = newRole;
@@ -556,6 +637,7 @@ public sealed class AccountService(
                         row.MayTrade = false;
                         row.MayWithdraw = false;
                         row.PayPayouts = false;
+                        row.TakeGiftCards = false;
                     }
                 }
                 row.Region = region;
@@ -575,6 +657,8 @@ public sealed class AccountService(
                 stoppedPaying = row.PayPayouts && (row.Role == AccountRole.Main || !row.MayWithdraw);
                 if (stoppedPaying)
                     row.PayPayouts = false;
+                if (update.TakeGiftCards is { } takeGiftCards)
+                    row.TakeGiftCards = takeGiftCards && row.Role != AccountRole.Main;
                 if (networks is not null)
                     row.ForwardNetworks = networks.Length == 0 ? null : networks;
                 if (update.ClearWebhookSecret)
@@ -627,6 +711,7 @@ public sealed class AccountService(
     internal const string MainAlsoReceivesText = "This exchange account receives payments on this server. A main account must never receive payments, so it can't be a main account as well.";
     internal const string ReceiveAlsoMainText = "This exchange account is a main account on this server. A main account must never receive payments, so it can't receive payments as well.";
     internal const string InvoiceHoldsReceivingAccountText = "An invoice still holds this account. Make it a main account once no invoice holds it.";
+    internal const string GiftCardHoldsReceivingAccountText = "A gift card's code was sent for this account and its outcome is still looked up. Make it a main account once that has ended.";
     internal const string TransferToMainOpenText = "A transfer to this account is planned or has not arrived yet. Change its role once it has arrived.";
 
     // The two texts below are shown where a role is refused for a reason the person cannot see on the page:
@@ -642,6 +727,14 @@ public sealed class AccountService(
         $"{exchangeName} did not name the account behind the key of at least one of the two. A main account must never receive payments, " +
         $"so while the two can't be told apart this one can't receive payments. " +
         $"Receive payments with an account at another exchange, or use an account at another exchange as the main account.";
+
+    /// <summary>
+    /// The lock the role rule is asked under, one for an exchange. The rule is a question about the accounts
+    /// of other stores, so no row of the asking store stands for it: without the lock two requests at the
+    /// same moment, one for a main account and one for a receiving account of the same exchange account,
+    /// each find nothing against them. Whoever holds it asks and saves, and the next one asks after that.
+    /// </summary>
+    internal static string RoleLock(string exchange) => "roles|" + exchange;
 
     /// <summary>
     /// Why an exchange account cannot have this role, or null. A main account must never receive customer
@@ -676,10 +769,13 @@ public sealed class AccountService(
         if (role != AccountRole.Main && await NamedInSettingsAsync(db, accountId, cancellationToken))
             return NamedInSettingsText;
         if (role == AccountRole.Main)
+        {
             // Nothing a main account receives is stored, so the payment an invoice still waits for here would be lost.
-            return await db.Reservations.AnyAsync(r => r.AccountId == accountId && r.Active, cancellationToken)
-                ? InvoiceHoldsReceivingAccountText
-                : null;
+            if (await db.Reservations.AnyAsync(r => r.AccountId == accountId && r.Active, cancellationToken))
+                return InvoiceHoldsReceivingAccountText;
+            // So would the money of a gift card whose code was sent and may still turn out to be redeemed.
+            return await GiftCardLookedUpAsync(db, accountId, cancellationToken) ? GiftCardHoldsReceivingAccountText : null;
+        }
         // The arrival of a transfer is looked for in a main account's deposits, and never in a receiving one's.
         return await TransferOnItsWayAsync(db, accountId, cancellationToken) ? TransferToMainOpenText : null;
     }
@@ -724,7 +820,7 @@ public sealed class AccountService(
     {
         try
         {
-            return await JoinCatalogueReadAsync(accountId, null, background: false).WaitAsync(cancellationToken) is { } error
+            return await catalogueReader.ReadAsync(accountId, cancellationToken) is { } error
                 ? $"The account was saved, but its assets and networks could not be read: {error}"
                 : null;
         }
@@ -736,7 +832,16 @@ public sealed class AccountService(
 
     internal const string RequestNotEndedText = "A sale, a transfer or a payout of this account has not ended. Delete the account once it has ended.";
     internal const string TransferNotArrivedText = "A transfer to this account is planned or has not arrived yet. Delete the account once it has arrived.";
+    internal const string GiftCardLookedUpText = "A gift card's code was sent for this account and its outcome is still looked up with the account's key. Delete the account once that has ended.";
     internal const string RequestStillLookedForText = "A request of this account was not found at the exchange and is still looked for with the account's key. Delete the account once that has ended.";
+
+    /// <summary>
+    /// True while a gift card's code was sent for the account and nobody knows whether it was redeemed:
+    /// the exchange is asked again with the account's key, and a card that was redeemed is the account's money.
+    /// </summary>
+    private static Task<bool> GiftCardLookedUpAsync(ExchangePayDbContext db, string accountId, CancellationToken cancellationToken) =>
+        db.GiftCardRedemptions.AnyAsync(g => g.AccountId == accountId &&
+            (g.State == GiftCardRedemptionState.Sending || g.State == GiftCardRedemptionState.Unknown), cancellationToken);
 
     private const string LockAccountRow =
         $"SELECT 1 FROM \"{ExchangePayConstants.DatabaseSchema}\".\"Accounts\" WHERE \"Id\" = {{0}} FOR UPDATE";
@@ -771,7 +876,7 @@ public sealed class AccountService(
             var accountKey = row.AccountKey;
             if (!await db.Accounts.AnyAsync(a => a.StoreId == storeId && a.AccountKey == accountKey && a.Id != accountId, cancellationToken))
                 await SettlementLedger.ClosePoolsAsync(db, storeId, accountKey, cancellationToken);
-            var view = ToView(row);
+            var view = ToView(row, await catalogues.OfAsync(db, row.Id, cancellationToken));
             db.AddressCache.RemoveRange(await db.AddressCache.Where(a => a.AccountId == accountId).ToListAsync(cancellationToken));
             db.Accounts.Remove(row);
             await db.SaveChangesAsync(cancellationToken);
@@ -799,6 +904,8 @@ public sealed class AccountService(
             return RequestNotEndedText;
         if (await TransferOnItsWayAsync(db, accountId, cancellationToken))
             return TransferNotArrivedText;
+        if (await GiftCardLookedUpAsync(db, accountId, cancellationToken))
+            return GiftCardLookedUpText;
         // A request that was settled as not sent can still turn up, and is looked for until its own date.
         var now = await db.NowAsync(cancellationToken);
         if (await db.SettlementSteps.AnyAsync(s => s.State == SettlementStepState.NotSent && s.LookupUntil > now &&
@@ -870,36 +977,18 @@ public sealed class AccountService(
     // ---- Catalogue -----------------------------------------------------------------------------
 
     /// <summary>
-    /// The longest a catalogue read may take. An exchange that describes assets one by one is read slowly
-    /// on purpose when a store uses many assets.
-    /// </summary>
-    public static readonly TimeSpan CatalogueReadLimit = TimeSpan.FromMinutes(15);
-
-    /// <summary>
-    /// How an account's last error starts when a catalogue read wrote it. It tells the reader what failed, and
-    /// lets a later read that works take exactly its own note away.
-    /// </summary>
-    public const string CatalogueErrorPrefix = "Its assets and networks could not be read: ";
-
-    // A read belongs to the account, not to whoever asked for it: a page that stops waiting does not stop
-    // it, and whoever asks while it runs waits for the same read instead of sending the exchange a second one.
-    private readonly ConcurrentDictionary<string, Lazy<Task<string?>>> _catalogueReads = new(StringComparer.Ordinal);
-    private readonly KeyedLock _catalogueWrites = new();
-    private readonly CancellationTokenSource _stopping = new();
-
-    /// <summary>
-    /// Reads from the exchange which assets and networks the account can be paid on, and stores them.
-    /// A caller that stops waiting gets an <see cref="OperationCanceledException"/>; the read goes on and
-    /// stores what it finds.
+    /// Reads from the exchange which assets and networks an account of the store can be paid on, and
+    /// stores them (<see cref="CatalogueReader"/>). A caller that stops waiting gets an
+    /// <see cref="OperationCanceledException"/>; the read goes on and stores what it finds.
     /// </summary>
     /// <returns>Null on success, otherwise what went wrong.</returns>
     public async Task<string?> RefreshCatalogueAsync(string storeId, string accountId, CancellationToken cancellationToken = default)
     {
-        if (await GetAsync(storeId, accountId, cancellationToken) is null)
-            return "The account was not found.";
+        if (await ExchangeOfAsync(storeId, accountId, cancellationToken) is null)
+            return CatalogueReader.AccountGoneText;
         try
         {
-            return await JoinCatalogueReadAsync(accountId, null, background: false).WaitAsync(cancellationToken);
+            return await catalogueReader.ReadAsync(accountId, cancellationToken);
         }
         finally
         {
@@ -909,220 +998,36 @@ public sealed class AccountService(
     }
 
     /// <summary>
-    /// The same read, started by the server itself and not by a person: a passing failure is logged and
-    /// returned but not written on the account, where it would stay until somebody looks.
-    /// </summary>
-    internal Task<string?> RefreshCatalogueInBackgroundAsync(string accountId, CancellationToken cancellationToken = default) =>
-        JoinCatalogueReadAsync(accountId, null, background: true).WaitAsync(cancellationToken);
-
-    /// <summary>True when the account's exchange describes assets one by one, so that its catalogue only covers the assets it was asked about.</summary>
-    public static bool DescribesAssetsOneByOne(string exchange) => ExchangeRegistry.Find(exchange)?.CatalogueAssets is not null;
-
-    /// <summary>
-    /// Asks the exchange about one more asset and adds the answer to the stored catalogue. Only of use for
-    /// an account whose exchange describes assets one by one (<see cref="DescribesAssetsOneByOne"/>); the
-    /// catalogue of any other account already covers every asset. Like <see cref="RefreshCatalogueAsync"/>,
+    /// Asks the exchange about one more asset and adds the answer to the stored list. Only of use for an
+    /// account whose exchange describes assets one by one (<see cref="CatalogueReader.DescribesAssetsOneByOne"/>);
+    /// the list of any other account already covers every asset. Like <see cref="RefreshCatalogueAsync"/>,
     /// the read goes on when the caller stops waiting.
     /// </summary>
     /// <returns>Null on success (the account may still not offer the asset), otherwise what went wrong.</returns>
     public async Task<string?> AskAboutAssetAsync(string storeId, string accountId, string asset, CancellationToken cancellationToken = default)
     {
-        if (await GetAsync(storeId, accountId, cancellationToken) is not { } account)
-            return "The account was not found.";
+        if (await ExchangeOfAsync(storeId, accountId, cancellationToken) is not { } exchange)
+            return CatalogueReader.AccountGoneText;
         if (assets.Catalog.Find(asset) is not { } definition)
             return "The asset is not known to this server.";
-        if (!DescribesAssetsOneByOne(account.Exchange))
+        if (!CatalogueReader.DescribesAssetsOneByOne(exchange))
             return null;
-        return await JoinCatalogueReadAsync(accountId, definition.Code, background: false).WaitAsync(cancellationToken);
+        return await catalogueReader.ReadAssetAsync(accountId, definition.Code, cancellationToken);
     }
 
-    private Task<string?> JoinCatalogueReadAsync(string accountId, string? onlyAsset, bool background) =>
-        _catalogueReads.GetOrAdd(onlyAsset is null ? accountId : accountId + "\n" + onlyAsset,
-            key => new Lazy<Task<string?>>(() => RunCatalogueReadAsync(key, accountId, onlyAsset, background))).Value;
-
-    private async Task<string?> RunCatalogueReadAsync(string key, string accountId, string? onlyAsset, bool background)
-    {
-        // Leave the caller's path first: the entry is in the table before this read can finish and remove it.
-        await Task.Yield();
-        try
-        {
-            using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
-            limit.CancelAfter(CatalogueReadLimit);
-            try
-            {
-                // One read and one write of an account's catalogue at a time: a single asset that is added
-                // must not be lost to a full read that started earlier and stores later.
-                using var turn = await _catalogueWrites.AcquireAsync(accountId, limit.Token);
-                return await RefreshCatalogueCoreAsync(accountId, onlyAsset, background, limit.Token);
-            }
-            catch (OperationCanceledException ex) when (!_stopping.IsCancellationRequested)
-            {
-                // The read ran into its own limit. Nobody may be waiting any more, so the account says it.
-                var text = ErrorText.Describe(ex);
-                if (!background)
-                    await MarkErrorAsync(accountId, CatalogueErrorPrefix + text, false, CancellationToken.None);
-                logger.LogWarning("Account {AccountId}: reading the catalogue was given up after {Limit}", accountId, CatalogueReadLimit);
-                return text;
-            }
-        }
-        catch (OperationCanceledException ex)
-        {
-            return ErrorText.Describe(ex);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError("Account {AccountId}: reading the catalogue failed unexpectedly ({Error})", accountId, ex.GetType().Name);
-            return ErrorText.Describe(ex);
-        }
-        finally
-        {
-            _catalogueReads.TryRemove(key, out _);
-        }
-    }
-
-    /// <summary>
-    /// The assets a full read names to the exchange. An exchange that describes assets one by one is asked
-    /// about its usual ones and every asset the store has settings for. An exchange that tells the decimals
-    /// of a withdrawal one asset per call is asked about the assets the account sends on: the one its sales
-    /// end in, which need not be an asset a payer pays in, and every asset it holds a pool of. Both are read
-    /// from the plugin's own tables, so a store that cannot be asked about does not hold this read up. An
-    /// asset whose first payment was counted after the last read is named from the next read on.
-    /// Null for the other exchanges, whose catalogue covers every asset and all there is to know about it.
-    /// </summary>
-    private async Task<IReadOnlyCollection<string>?> WantedCatalogueAssetsAsync(AccountData account, CancellationToken cancellationToken)
-    {
-        var descriptor = ExchangeRegistry.Find(account.Exchange);
-        if (descriptor is null || (descriptor.CatalogueAssets is null && !descriptor.WithdrawPrecisionByAsset))
-            return null;
-        var wanted = new List<string>();
-        if (descriptor.CatalogueAssets is { } usual)
-        {
-            wanted.AddRange(usual);
-            if (await stores.FindAsync(account.StoreId, cancellationToken) is { } store)
-                wanted.AddRange(StoreAssets.Configured(store, assets.All));
-        }
-        if (descriptor.WithdrawPrecisionByAsset)
-        {
-            await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-            wanted.Add(SettlementSql.TargetOf(account, await SettlementSql.SettingsAsync(db, account.StoreId, share: false, cancellationToken)));
-            wanted.AddRange(await db.SettlementPools.AsNoTracking()
-                .Where(p => p.AccountKey == account.AccountKey).Select(p => p.Asset).Distinct().ToListAsync(cancellationToken));
-        }
-        return wanted.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-    }
-
-    private async Task<string?> RefreshCatalogueCoreAsync(string accountId, string? onlyAsset, bool background, CancellationToken cancellationToken)
-    {
-        var account = await FindAsync(accountId, cancellationToken);
-        if (account is null)
-            return "The account was not found.";
-        ExchangeCredentials? credentials = null;
-        try
-        {
-            secrets.TryUnprotectCredentials(account.Credentials, out credentials);
-            var wanted = onlyAsset is null ? await WantedCatalogueAssetsAsync(account, cancellationToken) : [onlyAsset];
-            var client = clients.GetClient(account, wanted, unhurried: background);
-            var networks = await client.GetAssetNetworksAsync(cancellationToken);
-            // Only assets that have a payment method are of any use, and exchange catalogues are large.
-            var kept = networks.Where(n => assets.Catalog.Contains(n.Asset)).ToList();
-            if (onlyAsset is not null)
-            {
-                // One asset was asked about: what is stored about the others stays as it is.
-                kept = ParseCatalogue(account.Catalogue)
-                    .Where(n => !string.Equals(n.Asset, onlyAsset, StringComparison.OrdinalIgnoreCase))
-                    .Concat(kept.Where(n => string.Equals(n.Asset, onlyAsset, StringComparison.OrdinalIgnoreCase)))
-                    .ToList();
-            }
-            var now = time.GetUtcNow();
-            await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-            if (onlyAsset is null)
-            {
-                await db.Accounts.Where(a => a.Id == accountId).ExecuteUpdateAsync(s => s
-                    .SetProperty(a => a.Catalogue, SerializeCatalogue(kept))
-                    .SetProperty(a => a.CatalogueAt, now), cancellationToken);
-                // The read worked, so an older note that it failed is no longer true. Errors of other reads stay.
-                await db.Accounts
-                    .Where(a => a.Id == accountId && a.AuthFailedAt == null && a.LastError != null && a.LastError.StartsWith(CatalogueErrorPrefix))
-                    .ExecuteUpdateAsync(s => s
-                        .SetProperty(a => a.LastError, (string?)null)
-                        .SetProperty(a => a.LastErrorAt, (DateTimeOffset?)null), cancellationToken);
-            }
-            else
-                // The age of the catalogue is the age of its last full read.
-                await db.Accounts.Where(a => a.Id == accountId).ExecuteUpdateAsync(s => s
-                    .SetProperty(a => a.Catalogue, SerializeCatalogue(kept)), cancellationToken);
-            return null;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            var text = ErrorText.Describe(ex, credentials);
-            // A stored key that cannot be read is as final as one the exchange refuses: the account is not
-            // read until its key is entered again.
-            var refused = ex is ExchangeApiException { IsAuthenticationError: true } or AccountUnavailableException;
-            // A refused key is a state of the account whoever found it. Anything else that the server ran
-            // into by itself is tried again later and would only be stale news on the account's page.
-            if (refused || !background)
-                await MarkErrorAsync(accountId, CatalogueErrorPrefix + text, refused, CancellationToken.None);
-            logger.LogWarning("Account {AccountId}: reading the catalogue failed: {Error}", accountId, text);
-            return text;
-        }
-    }
-
-    /// <summary>Stops the reads that are still running when the server shuts down.</summary>
-    public void Dispose() => _stopping.Cancel();
-
-    public static string SerializeCatalogue(IEnumerable<AssetNetwork> networks) =>
-        JsonSerializer.Serialize(networks, CatalogueJson);
-
-    public static IReadOnlyList<AssetNetwork> ParseCatalogue(string? json)
-    {
-        if (string.IsNullOrWhiteSpace(json))
-            return [];
-        try
-        {
-            return JsonSerializer.Deserialize<List<AssetNetwork>>(json, CatalogueJson) ?? [];
-        }
-        catch (JsonException)
-        {
-            return [];
-        }
-    }
-
-    // ---- Status written by the readers -----------------------------------------------------------
-
-    internal async Task MarkErrorAsync(string accountId, string error, bool authenticationFailed, CancellationToken cancellationToken = default)
-    {
-        var now = time.GetUtcNow();
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        if (authenticationFailed)
-            await db.Accounts.Where(a => a.Id == accountId).ExecuteUpdateAsync(s => s
-                .SetProperty(a => a.LastError, error)
-                .SetProperty(a => a.LastErrorAt, now)
-                .SetProperty(a => a.AuthFailedAt, now), cancellationToken);
-        else
-            await db.Accounts.Where(a => a.Id == accountId).ExecuteUpdateAsync(s => s
-                .SetProperty(a => a.LastError, error)
-                .SetProperty(a => a.LastErrorAt, now), cancellationToken);
-    }
-
-    internal async Task MarkReadAsync(string accountKey, DateTimeOffset at, CancellationToken cancellationToken = default)
+    /// <summary>The exchange of an account of this store, and nothing else of the account. Null when the store has no such account.</summary>
+    private async Task<string?> ExchangeOfAsync(string storeId, string accountId, CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        await db.Accounts.Where(a => a.AccountKey == accountKey && a.AuthFailedAt == null).ExecuteUpdateAsync(s => s
-            .SetProperty(a => a.LastReadAt, at)
-            .SetProperty(a => a.LastError, (string?)null)
-            .SetProperty(a => a.LastErrorAt, (DateTimeOffset?)null), cancellationToken);
-    }
-
-    internal async Task MarkUsedAsync(string accountId, DateTimeOffset at, CancellationToken cancellationToken = default)
-    {
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        await db.Accounts.Where(a => a.Id == accountId).ExecuteUpdateAsync(s => s.SetProperty(a => a.LastUsedAt, at), cancellationToken);
+        return await db.Accounts.AsNoTracking()
+            .Where(a => a.StoreId == storeId && a.Id == accountId)
+            .Select(a => a.Exchange)
+            .FirstOrDefaultAsync(cancellationToken);
     }
 
     // ---- Helpers -------------------------------------------------------------------------------
 
-    internal AccountView ToView(AccountData row)
+    private AccountView ToView(AccountData row, IReadOnlyList<AssetNetwork> catalogue)
     {
         string? hint = null;
         var hasPassphrase = false;
@@ -1149,7 +1054,7 @@ public sealed class AccountService(
             HasPassphrase = hasPassphrase,
             HasWebhook = row.WebhookToken is not null,
             HasWebhookSecret = row.WebhookSecret is not null,
-            Catalogue = ParseCatalogue(row.Catalogue),
+            Catalogue = catalogue,
             CatalogueAt = row.CatalogueAt,
             LastReadAt = row.LastReadAt,
             LastUsedAt = row.LastUsedAt,
@@ -1161,6 +1066,7 @@ public sealed class AccountService(
             SettlementTarget = row.SettlementTarget,
             MayWithdraw = row.MayWithdraw,
             PayPayouts = row.PayPayouts,
+            TakeGiftCards = row.TakeGiftCards,
             ForwardNetworks = ParseNetworks(row.ForwardNetworks),
             Capabilities = AccountCapabilities.Parse(row.Capabilities),
             CapabilitiesAt = row.CapabilitiesAt,

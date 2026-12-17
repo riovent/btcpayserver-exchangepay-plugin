@@ -156,6 +156,7 @@ else
                         </td>
                         <td class="actions-col text-md-nowrap">
                             <a asp-action="EditAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id" text-translate="true">Edit</a> -
+                            <a asp-action="AccountAssets" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id" title="@StringLocalizer["What the account lists at the exchange: its assets and networks"]" text-translate="true">Assets</a> -
                             <form method="post" asp-action="RefreshAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@account.Id" class="d-inline">
                                 <button type="submit" class="btn btn-link p-0 align-baseline" title="@StringLocalizer["Read the account's assets and networks again"]" text-translate="true">Refresh</button>
                             </form> -
@@ -167,8 +168,17 @@ else
             </table>
         </div>
         <div id="AccountPages"><vc:pager view-model="Model" /></div>
-        <p class="text-secondary mt-3 mb-0" text-translate="true">"Refresh" reads the assets and networks an account offers again at once, for instance after you switched a coin or a network on or off at the exchange. The server also reads them again by itself about every half hour.</p>
+        <p class="text-secondary mt-3 mb-0" text-translate="true">"Refresh" reads the assets and networks an account offers again at once, for instance after you switched a coin or a network on or off at the exchange. The server also reads them again by itself, every half hour unless the settings say another time.</p>
         <partial name="_Confirm" model="@(new ConfirmModel(StringLocalizer["Delete account"], StringLocalizer["This account will be removed from this store. Payments already recorded stay as they are."], StringLocalizer["Delete"]))" />
+        @* BTCPay Server's dialog takes the address of the link it was opened from only while its form has
+           none. This list has one link per account for the one dialog, so a dialog that was closed gives
+           its address back: the next account's "Delete" must not be sent to the address of the one before. *@
+        <script id="ConfirmForEachAccount">
+            document.getElementById('ConfirmModal').addEventListener('hidden.bs.modal', function () {
+                const form = document.getElementById('ConfirmForm');
+                if (form) form.removeAttribute('action');
+            });
+        </script>
     }
 }
 

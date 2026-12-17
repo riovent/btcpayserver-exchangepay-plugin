@@ -2,6 +2,7 @@ using System.Xml.Linq;
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Payments;
+using BTCPayServer.Plugins.ExchangePay.Tests.Support;
 using Microsoft.AspNetCore.Http;
 
 namespace BTCPayServer.Plugins.ExchangePay.Tests;
@@ -15,17 +16,6 @@ public sealed class PaymentMethodImageTests
 {
     private const string Start = "data:image/svg+xml,";
 
-    /// <summary>The repository's folder: the first one above the tests' output that holds the solution.</summary>
-    private static string Repository()
-    {
-        for (var folder = new DirectoryInfo(AppContext.BaseDirectory); folder is not null; folder = folder.Parent)
-        {
-            if (File.Exists(Path.Combine(folder.FullName, "ExchangePay.slnx")))
-                return folder.FullName;
-        }
-        throw new Xunit.Sdk.XunitException($"No folder above {AppContext.BaseDirectory} holds ExchangePay.slnx.");
-    }
-
     private static XDocument Drawing() =>
         XDocument.Parse(Uri.UnescapeDataString(ExchangePayCheckoutModelExtension.Icon[Start.Length..]));
 
@@ -34,7 +24,7 @@ public sealed class PaymentMethodImageTests
     {
         Assert.StartsWith(Start, ExchangePayCheckoutModelExtension.Icon, StringComparison.Ordinal);
 
-        var logo = XDocument.Load(Path.Combine(Repository(), "docs", "images", "exchangepay-logo.svg"));
+        var logo = XDocument.Load(RepositoryFiles.PathOf("docs", "images", "exchangepay-logo.svg"));
 
         // Element for element and attribute for attribute: a change to the logo's file has to be made here too.
         Assert.True(XNode.DeepEquals(logo.Root, Drawing().Root),

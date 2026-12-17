@@ -9,15 +9,19 @@ using BTCPayServer.HostedServices;
 using BTCPayServer.Logging;
 using BTCPayServer.Payments;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
+using BTCPayServer.Plugins.ExchangePay.Controllers;
 using BTCPayServer.Plugins.ExchangePay.Hosting;
 using BTCPayServer.Plugins.ExchangePay.Payouts;
 using BTCPayServer.Plugins.ExchangePay.Payments;
+using BTCPayServer.Plugins.ExchangePay.Presenters;
 using BTCPayServer.Plugins.ExchangePay.Rates;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using BTCPayServer.Plugins.ExchangePay.Tests.Support;
+using BTCPayServer.Plugins.GlobalSearch;
 using BTCPayServer.Services;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Rates;
+using BTCPayServer.Services.Reporting;
 using BTCPayServer.Services.Stores;
 using ExchangePay.Core;
 using ExchangePay.Core.Matching;
@@ -775,17 +779,18 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
     {
         var (host, scripted, claims) = await PaidWhileDownAsync(invoices: 1);
         await using var _ = host;
-        // The claims are read and the invoice is dealt with. Then the database fails once, for the
+        // The claims are read and the invoice is dealt with, which takes a look at the store's settings:
+        // what is kept of them in memory is a minute old. Then the database fails once, for the
         // releaser's read of what is due, which ends the check.
         scripted.Script(attempt =>
         {
-            if (attempt == 3)
+            if (attempt == 4)
                 throw new InvalidOperationException(DatabaseDown);
         });
 
         await ReconcileTask(host).ExecuteAsync(Cancel);
 
-        Assert.Equal(3, scripted.Attempts);
+        Assert.Equal(4, scripted.Attempts);
         scripted.Clear();
         // The check did its work and says so.
         Assert.Equal(host.Now.AddMinutes(2), await ReleaseAtAsync(host, claims[0]));
@@ -1049,10 +1054,11 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
         Assert.Equal((typeof(ReconcileStartupTask).FullName, ReconcileFailed), (error.Category, error.Message));
         Assert.Contains(GaveUpByItself, error.Exception);
 
-        // The same while the second invoice is dealt with: it is named, and the check goes on.
+        // The same while the second invoice is dealt with: it is named, and the check goes on. The first
+        // one took two calls, its own and a look at the store's settings, which were a minute old.
         scripted.Script(attempt =>
         {
-            if (attempt == 3)
+            if (attempt == 4)
                 throw GaveUp();
         });
         await task.ExecuteAsync(Cancel);
@@ -1067,23 +1073,54 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
     }
 
     [Fact]
+    public async Task A_look_at_the_settings_that_fails_at_start_up_leaves_that_invoice_as_it_is_and_the_check_goes_on()
+    {
+        var (host, scripted, claims) = await PaidWhileDownAsync(invoices: 2);
+        await using var _ = host;
+        // The claims are read. Dealing with the first invoice needs the store's settings, and what is kept
+        // of them in memory is a minute old: the look at the database for them fails.
+        scripted.Script(attempt =>
+        {
+            if (attempt == 3)
+                throw new InvalidOperationException(DatabaseDown);
+        });
+
+        await ReconcileTask(host).ExecuteAsync(Cancel);
+
+        // The second invoice asked for the settings anew and got them: its own call and the look. The
+        // releaser's read of what is due ends the check.
+        Assert.Equal(6, scripted.Attempts);
+        scripted.Clear();
+        var named = Assert.Single(host.Logs.Of<ReservationReconciler>());
+        Assert.Equal(LogLevel.Error, named.Level);
+        Assert.Matches("^Invoice inv-[12]: its claims could not be brought in line with it at start-up, so they stay as they are$", named.Message);
+        Assert.Contains(DatabaseDown, named.Exception);
+        var planned = new List<DateTimeOffset>();
+        foreach (var claim in claims)
+            planned.Add(await ReleaseAtAsync(host, claim));
+        Assert.Equal(1, planned.Count(p => p == host.Now.AddMinutes(2)));
+        Assert.Equal(1, planned.Count(p => p == claims[0].ReleaseAt));
+    }
+
+    [Fact]
     public async Task A_server_that_is_stopped_in_the_middle_of_the_start_up_check_ends_it_without_a_word()
     {
         var (host, scripted, claims) = await PaidWhileDownAsync(invoices: 3);
         await using var _ = host;
         using var stopping = new CancellationTokenSource();
-        // The claims are read and the first invoice is dealt with. The server is told to stop while the
+        // The claims are read and the first invoice is dealt with, which takes a look at the store's
+        // settings: what is kept of them in memory is a minute old. The server is told to stop while the
         // second one is.
         scripted.Script(attempt =>
         {
-            if (attempt == 3)
+            if (attempt == 4)
                 stopping.Cancel();
         });
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ReconcileTask(host).ExecuteAsync(stopping.Token));
 
         // The third invoice was not begun, and a server that stops has nothing to report.
-        Assert.Equal(3, scripted.Attempts);
+        Assert.Equal(4, scripted.Attempts);
         scripted.Clear();
         Assert.DoesNotContain(host.Logs.Lines, l => l.Level >= LogLevel.Warning);
         var planned = new List<DateTimeOffset>();
@@ -1595,6 +1632,8 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
             await host.AddAccountAsync(Store);
             claims.Add(await host.ReserveAsync(Store, "inv-" + i));
             host.SetStage("inv-" + i, InvoiceStage.Expired);
+            // Due one after the other: what is due for longest is dealt with first.
+            host.Advance(TimeSpan.FromSeconds(1));
         }
         host.Time.Now = claims[^1].ReleaseAt;
         lookup.AtOnceDown = true;
@@ -2165,17 +2204,6 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
         Assert.True(watcher.ExecuteTask!.IsCompletedSuccessfully);
     }
 
-    /// <summary>The test's clock, with every wait cut to a few milliseconds.</summary>
-    private sealed class ShortWaits(TimeProvider clock) : TimeProvider
-    {
-        private static readonly TimeSpan Wait = TimeSpan.FromMilliseconds(5);
-
-        public override DateTimeOffset GetUtcNow() => clock.GetUtcNow();
-
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
-            base.CreateTimer(callback, state, dueTime > Wait ? Wait : dueTime, period);
-    }
-
     [Fact]
     public async Task A_pass_of_the_catalogue_refresher_that_fails_does_not_end_it()
     {
@@ -2200,6 +2228,250 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
         Assert.Equal(2, host.Logs.Of<CatalogueRefresher>().Count(l =>
             l.Level == LogLevel.Error && l.Message == "Looking for assets and networks that have to be read again failed"));
         Assert.True(host.Refresher.ExecuteTask!.IsCompletedSuccessfully);
+    }
+
+    // ---- The hourly check of settlement ---------------------------------------------------------------
+
+    private static async Task<string?> HourlyStampAsync(TestHost host)
+    {
+        await using var db = await host.Get<IDbContextFactory<ExchangePayDbContext>>().CreateDbContextAsync(Cancel);
+        return await db.PluginState.AsNoTracking().Where(s => s.Key == SettlementChecks.HourlyKey).Select(s => s.Value).FirstOrDefaultAsync(Cancel);
+    }
+
+    [Fact]
+    public async Task The_hourly_check_is_made_when_the_server_starts_and_then_an_hour_after_each_run()
+    {
+        ShortWaits? waits = null;
+        await using var host = await TestHost.CreateAsync(database, configure: services =>
+        {
+            var clock = (TimeProvider)services.Last(d => d.ServiceType == typeof(TimeProvider)).ImplementationInstance!;
+            services.AddSingleton<TimeProvider>(waits = new ShortWaits(clock));
+        });
+        var check = host.Get<SettlementHourlyCheck>();
+        Assert.Null(await HourlyStampAsync(host));
+
+        await using (await Running.StartAsync(check))
+        {
+            // The first run needs no wait: it writes down when it began.
+            await UntilAsync(async () => await HourlyStampAsync(host) is not null, "the first check is made");
+            // Then it waits an hour, run after run. (The runs after the first find that one was made
+            // less than fifty minutes ago and leave it at that.)
+            await UntilAsync(() => waits!.Asked(SettlementHourlyCheck.Interval) >= 3, "the check comes round again");
+            Assert.False(check.ExecuteTask!.IsCompleted);
+        }
+
+        Assert.Equal(TimeSpan.FromHours(1), SettlementHourlyCheck.Interval);
+        Assert.True(check.ExecuteTask!.IsCompletedSuccessfully);
+        Assert.DoesNotContain(host.Logs.Lines, l => l.Level >= LogLevel.Warning);
+    }
+
+    [Fact]
+    public async Task A_run_of_the_hourly_check_that_fails_does_not_end_it_and_is_said_once()
+    {
+        var flaky = new FlakyDatabase(database.Factory);
+        await using var host = await TestHost.CreateAsync(database, configure: services =>
+        {
+            services.AddSingleton<IDbContextFactory<ExchangePayDbContext>>(flaky);
+            var clock = (TimeProvider)services.Last(d => d.ServiceType == typeof(TimeProvider)).ImplementationInstance!;
+            services.AddSingleton<TimeProvider>(new ShortWaits(clock));
+        });
+        var check = host.Get<SettlementHourlyCheck>();
+        // Three runs in a row cannot reach the database.
+        flaky.FailNext = 3;
+
+        await using (await Running.StartAsync(check))
+        {
+            await UntilAsync(() => host.Logs.Of<SettlementHourlyCheck>().Any(l => l.Level == LogLevel.Information), "the check works again");
+            Assert.False(check.ExecuteTask!.IsCompleted);
+        }
+
+        Assert.Equal(0, flaky.FailNext);
+        // A fault that lasts is written when it starts, not with every run, and its end is worth a line.
+        var error = Assert.Single(host.Logs.Of<SettlementHourlyCheck>(), l => l.Level == LogLevel.Error);
+        Assert.Equal("The hourly settlement check failed; it is tried again in an hour", error.Message);
+        Assert.Contains(DatabaseDown, error.Exception);
+        Assert.Equal("The hourly settlement check works again", Assert.Single(host.Logs.Of<SettlementHourlyCheck>(), l => l.Level == LogLevel.Information).Message);
+        Assert.NotNull(await HourlyStampAsync(host));
+        Assert.True(check.ExecuteTask!.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task A_server_that_stops_in_the_middle_of_the_hourly_check_ends_it_without_a_word()
+    {
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scripted = new ScriptedDatabase(database.Factory);
+        await using var host = await TestHost.CreateAsync(database, configure: services =>
+            services.AddSingleton<IDbContextFactory<ExchangePayDbContext>>(scripted));
+        var check = host.Get<SettlementHourlyCheck>();
+        scripted.Clear();
+        using var stopping = new CancellationTokenSource();
+        // The run is in the middle of its work when the server is told to stop: the database fails under it.
+        scripted.Script(_ =>
+        {
+            paused.TrySetResult();
+            stopping.Token.WaitHandle.WaitOne(Patience);
+            throw new InvalidOperationException(DatabaseDown);
+        });
+
+        await check.StartAsync(CancellationToken.None);
+        await paused.Task.WaitAsync(Patience, Cancel);
+        var stop = check.StopAsync(CancellationToken.None);
+        stopping.Cancel();
+        await stop;
+
+        Assert.True(check.ExecuteTask!.IsCompletedSuccessfully);
+        Assert.Empty(host.Logs.Of<SettlementHourlyCheck>());
+    }
+
+    [Fact]
+    public async Task One_run_of_the_hourly_check_by_itself_never_throws()
+    {
+        var flaky = new FlakyDatabase(database.Factory);
+        await using var host = await TestHost.CreateAsync(database, configure: services =>
+            services.AddSingleton<IDbContextFactory<ExchangePayDbContext>>(flaky));
+        var check = host.Get<SettlementHourlyCheck>();
+        flaky.FailNext = 1;
+
+        await check.RunAsync(Cancel);
+        Assert.Null(await HourlyStampAsync(host));
+        await check.RunAsync(Cancel);
+
+        Assert.NotNull(await HourlyStampAsync(host));
+        Assert.Equal(["The hourly settlement check failed; it is tried again in an hour", "The hourly settlement check works again"],
+            host.Logs.Of<SettlementHourlyCheck>().Select(l => l.Message));
+    }
+
+    // ---- The lookups of gift cards --------------------------------------------------------------------
+
+    private const string LookupsFailed = "Looking up gift cards failed; it is tried again in 30 seconds";
+    private const string LookupsWorkAgain = "Looking up gift cards works again";
+
+    /// <summary>
+    /// A gift card the exchange redeemed without its answer arriving, a minute ago: nobody knows the
+    /// outcome, and the first lookup is due.
+    /// </summary>
+    private static async Task<TestAccount> GiftCardToLookUpAsync(TestHost host)
+    {
+        var account = await GiftCardScene.AccountAsync(host, Store, GiftCardScene.Listed);
+        host.OpenInvoice(Store, "inv-card");
+        account.Exchange.GiftCards.Add("CODE-0001-ABCD", "USDT", 25m);
+        account.Exchange.GiftCards.AnswerLost = new HttpRequestException("The connection was reset.");
+        Assert.Equal(GiftCardOutcome.Unknown, (await host.Get<GiftCardPayments>().EnterAsync(GiftCardScene.Entry("inv-card", GiftCardScene.Listed, "CODE-0001-ABCD"))).Outcome);
+        account.Exchange.GiftCards.AnswerLost = null;
+        host.Advance(GiftCardPayments.FirstLookup);
+        return account;
+    }
+
+    private static async Task<bool> GiftCardIsPaidAsync(TestHost host) =>
+        (await GiftCardScene.RowAsync(host)).State == BTCPayServer.Plugins.ExchangePay.Data.GiftCardRedemptionState.Redeemed && host.Payments.Added.Count == 1;
+
+    [Fact]
+    public async Task Gift_cards_are_looked_up_when_the_server_starts_and_then_thirty_seconds_after_each_run()
+    {
+        ShortWaits? waits = null;
+        await using var host = await TestHost.CreateAsync(database, configure: services =>
+        {
+            var clock = (TimeProvider)services.Last(d => d.ServiceType == typeof(TimeProvider)).ImplementationInstance!;
+            services.AddSingleton<TimeProvider>(waits = new ShortWaits(clock));
+        });
+        await GiftCardToLookUpAsync(host);
+        var lookups = host.Get<GiftCardLookups>();
+        Assert.False(await GiftCardIsPaidAsync(host));
+
+        await using (await Running.StartAsync(lookups))
+        {
+            // The first run needs no wait: it finds the card redeemed and pays the invoice.
+            await UntilAsync(() => GiftCardIsPaidAsync(host), "the first run looks the card up");
+            // Then thirty seconds pass from the end of one run to the start of the next.
+            await UntilAsync(() => waits!.Asked(GiftCardLookups.Interval) >= 3, "the lookups come round again");
+            Assert.False(lookups.ExecuteTask!.IsCompleted);
+        }
+
+        Assert.Equal(TimeSpan.FromSeconds(30), GiftCardLookups.Interval);
+        Assert.True(lookups.ExecuteTask!.IsCompletedSuccessfully);
+        Assert.Empty(host.Logs.Of<GiftCardLookups>());
+        Assert.Equal(25m, Assert.Single(host.Payments.Added).Amount);
+    }
+
+    [Fact]
+    public async Task A_run_of_the_gift_card_lookups_that_fails_does_not_end_them_and_is_said_once()
+    {
+        var flaky = new FlakyDatabase(database.Factory);
+        await using var host = await TestHost.CreateAsync(database, configure: services =>
+        {
+            services.AddSingleton<IDbContextFactory<ExchangePayDbContext>>(flaky);
+            var clock = (TimeProvider)services.Last(d => d.ServiceType == typeof(TimeProvider)).ImplementationInstance!;
+            services.AddSingleton<TimeProvider>(new ShortWaits(clock));
+        });
+        await GiftCardToLookUpAsync(host);
+        var lookups = host.Get<GiftCardLookups>();
+        // Three runs in a row cannot reach the database.
+        flaky.FailNext = 3;
+
+        await using (await Running.StartAsync(lookups))
+        {
+            await UntilAsync(() => host.Logs.Of<GiftCardLookups>().Any(l => l.Level == LogLevel.Information), "the lookups work again");
+            Assert.False(lookups.ExecuteTask!.IsCompleted);
+        }
+
+        Assert.Equal(0, flaky.FailNext);
+        // A fault that lasts is written when it starts, not with every run, and its end is worth a line.
+        var error = Assert.Single(host.Logs.Of<GiftCardLookups>(), l => l.Level == LogLevel.Error);
+        Assert.Equal(LookupsFailed, error.Message);
+        Assert.Contains(DatabaseDown, error.Exception);
+        Assert.Equal(LookupsWorkAgain, Assert.Single(host.Logs.Of<GiftCardLookups>(), l => l.Level == LogLevel.Information).Message);
+        // The run that worked again did what the failed ones could not.
+        Assert.True(await GiftCardIsPaidAsync(host));
+        Assert.True(lookups.ExecuteTask!.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task A_server_that_stops_in_the_middle_of_the_gift_card_lookups_ends_them_without_a_word()
+    {
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scripted = new ScriptedDatabase(database.Factory);
+        await using var host = await TestHost.CreateAsync(database, configure: services =>
+            services.AddSingleton<IDbContextFactory<ExchangePayDbContext>>(scripted));
+        var lookups = host.Get<GiftCardLookups>();
+        scripted.Clear();
+        using var stopping = new CancellationTokenSource();
+        // The run is in the middle of its work when the server is told to stop: the database fails under it.
+        scripted.Script(_ =>
+        {
+            paused.TrySetResult();
+            stopping.Token.WaitHandle.WaitOne(Patience);
+            throw new InvalidOperationException(DatabaseDown);
+        });
+
+        await lookups.StartAsync(CancellationToken.None);
+        await paused.Task.WaitAsync(Patience, Cancel);
+        var stop = lookups.StopAsync(CancellationToken.None);
+        stopping.Cancel();
+        await stop;
+
+        Assert.True(lookups.ExecuteTask!.IsCompletedSuccessfully);
+        Assert.Empty(host.Logs.Of<GiftCardLookups>());
+    }
+
+    [Fact]
+    public async Task One_run_of_the_gift_card_lookups_by_itself_never_throws()
+    {
+        var flaky = new FlakyDatabase(database.Factory);
+        await using var host = await TestHost.CreateAsync(database, configure: services =>
+            services.AddSingleton<IDbContextFactory<ExchangePayDbContext>>(flaky));
+        await GiftCardToLookUpAsync(host);
+        var lookups = host.Get<GiftCardLookups>();
+        flaky.FailNext = 1;
+
+        await lookups.RunAsync(Cancel);
+        Assert.False(await GiftCardIsPaidAsync(host));
+        await lookups.RunAsync(Cancel);
+
+        Assert.True(await GiftCardIsPaidAsync(host));
+        Assert.Equal([LookupsFailed, LookupsWorkAgain], host.Logs.Of<GiftCardLookups>().Select(l => l.Message));
+        // A run with nothing to look up says nothing.
+        await lookups.RunAsync(Cancel);
+        Assert.Equal(2, host.Logs.Of<GiftCardLookups>().Count);
     }
 
     // ---- The registration -----------------------------------------------------------------------------
@@ -2249,6 +2521,8 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
         services.AddSingleton<RateProviderFactory>();
         services.AddSingleton<RateFetcher>();
         services.AddSingleton<DefaultRulesCollection>();
+        // The server's sign-in services register this before any plugin is loaded.
+        services.AddHttpContextAccessor();
         if (time is not null)
             services.AddSingleton(time);
         if (pretendExchanges)
@@ -2273,34 +2547,118 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
         await using var server = Register();
         var provider = server.Provider;
 
-        // Six services that run for as long as the server does, each the one instance everything else talks to.
+        // Eight services that run for as long as the server does, each the one instance everything else talks to.
         var hosted = provider.GetServices<IHostedService>().ToList();
         Assert.Equal([typeof(DepositWatcher), typeof(PushHub), typeof(CatalogueRefresher), typeof(InvoiceEventListener), typeof(SettlementWorker),
-                typeof(PayoutOffers)],
+                typeof(SettlementHourlyCheck), typeof(PayoutOffers), typeof(GiftCardLookups)],
             hosted.Select(s => s.GetType()));
         Assert.Same(server.Get<DepositWatcher>(), hosted[0]);
         Assert.Same(server.Get<PushHub>(), hosted[1]);
         Assert.Same(server.Get<CatalogueRefresher>(), hosted[2]);
         Assert.Same(server.Get<InvoiceEventListener>(), hosted[3]);
         Assert.Same(server.Get<SettlementWorker>(), hosted[4]);
-        Assert.Same(server.Get<PayoutOffers>(), hosted[5]);
-        Assert.Equal(6, server.Own.Count(d => d.ServiceType == typeof(IHostedService)));
+        Assert.Same(server.Get<SettlementHourlyCheck>(), hosted[5]);
+        Assert.Same(server.Get<PayoutOffers>(), hosted[6]);
+        Assert.Same(server.Get<GiftCardLookups>(), hosted[7]);
+        Assert.Equal(8, server.Own.Count(d => d.ServiceType == typeof(IHostedService)));
 
-        // The releaser, the settlement ledger's sweep and the hourly check, run by BTCPay Server's own launcher of periodic tasks.
+        // The releaser and the settlement ledger's sweep, run by BTCPay Server's own launcher of periodic tasks.
+        // Both only talk to the database.
         var scheduled = provider.GetServices<ScheduledTask>().ToList();
         Assert.Equal(
-            [(typeof(ReservationReleaser), TimeSpan.FromSeconds(15)), (typeof(SettlementSweep), TimeSpan.FromMinutes(5)),
-             (typeof(SettlementHourlyCheck), TimeSpan.FromHours(1))],
+            [(typeof(ReservationReleaser), TimeSpan.FromSeconds(15)), (typeof(SettlementSweep), TimeSpan.FromMinutes(5))],
             scheduled.Select(s => (s.PeriodicTaskType, s.Every)));
         Assert.Same(server.Get<ReservationReleaser>(), provider.GetService(scheduled[0].PeriodicTaskType));
         Assert.Same(server.Get<SettlementSweep>(), provider.GetService(scheduled[1].PeriodicTaskType));
         Assert.IsAssignableFrom<IPeriodicTask>(server.Get<ReservationReleaser>());
-        Assert.Same(server.Get<SettlementHourlyCheck>(), provider.GetService(scheduled[2].PeriodicTaskType));
         Assert.IsAssignableFrom<IPeriodicTask>(server.Get<SettlementSweep>());
-        Assert.IsAssignableFrom<IPeriodicTask>(server.Get<SettlementHourlyCheck>());
+        // The hourly check waits for exchanges. The server has three loops for all periodic tasks, its own
+        // and every plugin's, so the check is not one of them: it has a loop of its own.
+        Assert.IsNotAssignableFrom<IPeriodicTask>(server.Get<SettlementHourlyCheck>());
+        Assert.IsAssignableFrom<BackgroundService>(server.Get<SettlementHourlyCheck>());
+        // So have the lookups of gift cards, which ask the exchange that redeemed a code, or did not.
+        Assert.IsNotAssignableFrom<IPeriodicTask>(server.Get<GiftCardLookups>());
+        Assert.IsAssignableFrom<BackgroundService>(server.Get<GiftCardLookups>());
+        Assert.Equal(2, server.Own.Count(d => d.ServiceType == typeof(ScheduledTask)));
 
         // Before the server takes requests: first the claims are checked, then the report is written.
         Assert.Equal([typeof(ReconcileStartupTask), typeof(StartupReport)], provider.GetServices<IStartupTask>().Select(t => t.GetType()));
+    }
+
+    [Fact]
+    public async Task The_plugin_registers_what_removes_its_data_and_a_way_to_stop_each_of_its_workers()
+    {
+        await using var server = Register();
+        var provider = server.Provider;
+        var hosted = provider.GetServices<IHostedService>().ToList();
+
+        // One way to stop for every service the server runs, under the service's name, and it stops that
+        // very service: a worker the removal does not know goes on reading tables that are gone.
+        var workers = provider.GetServices<PluginWorker>().ToList();
+        Assert.Equal(hosted.Select(service => service.GetType().Name), workers.Select(worker => worker.Name));
+        Assert.Equal(hosted, workers.Select(worker => worker.StopAsync.Target));
+        Assert.Equal(8, server.Own.Count(d => d.ServiceType == typeof(PluginWorker)));
+
+        // One state for the removal, the pages, the checkout and the periodic work.
+        Assert.Equal(1, server.Own.Count(d => d.ServiceType == typeof(RemovalState)));
+        Assert.False(server.Get<RemovalState>().Begun);
+        // The removal itself, with its side in BTCPay Server, waits to be started.
+        Assert.IsType<BTCPayRemoval>(server.Get<IBTCPayRemoval>());
+        Assert.IsType<BTCPayPluginUninstall>(server.Get<IPluginUninstall>());
+        Assert.Equal(RemovalStage.NotStarted, server.Get<PluginRemoval>().Progress.Stage);
+        Assert.Same(server.Get<PluginRemoval>(), server.Get<PluginRemoval>());
+        Assert.False(server.Get<RemovalState>().Begun);
+    }
+
+    [Fact]
+    public void The_order_to_uninstall_is_written_once_to_BTCPay_Server_s_own_list_of_orders()
+    {
+        var directory = Directory.CreateTempSubdirectory("exchangepay-plugins-");
+        try
+        {
+            var plugins = new BTCPayServer.Plugins.PluginService([], null!,
+                Options.Create(new BTCPayServer.Configuration.DataDirectories { PluginDir = directory.FullName }), null!, null!);
+            var uninstall = new BTCPayPluginUninstall(new ServiceCollection().AddSingleton(plugins).BuildServiceProvider());
+            // Another plugin's order is not this plugin's.
+            plugins.UninstallPlugin("BTCPayServer.Plugins.Other");
+
+            Assert.False(uninstall.Queued);
+            uninstall.Queue();
+            Assert.True(uninstall.Queued);
+            // Asked again, as a removal that is started a second time asks: the order stands there once.
+            uninstall.Queue();
+
+            Assert.Equal(["delete:BTCPayServer.Plugins.Other", "delete:" + ExchangePayConstants.PluginIdentifier],
+                File.ReadAllLines(Path.Join(directory.FullName, "commands")));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+
+        // A server without that list has no order waiting and can take none: the removal's page then says
+        // how to uninstall by hand.
+        var without = new BTCPayPluginUninstall(new ServiceCollection().BuildServiceProvider());
+        Assert.False(without.Queued);
+        Assert.Throws<InvalidOperationException>(without.Queue);
+    }
+
+    [Fact]
+    public async Task What_a_service_asks_of_a_worker_reaches_the_one_worker_the_server_runs()
+    {
+        await using var server = Register();
+        var provider = server.Provider;
+
+        // A hint handed in goes to the watcher that reads, and what a page is told comes from the hub that
+        // connects: a second watcher or hub behind the interface would take the hint and tell of nothing.
+        Assert.Same(server.Get<DepositWatcher>(), server.Get<IDepositReadRequests>());
+        Assert.Same(server.Get<PushHub>(), server.Get<IPushConnections>());
+        Assert.Same(server.Get<DepositWatcher>(), Assert.Single(provider.GetServices<IDepositReadRequests>()));
+        Assert.Same(server.Get<PushHub>(), Assert.Single(provider.GetServices<IPushConnections>()));
+        Assert.Equal(1, server.Own.Count(d => d.ServiceType == typeof(IDepositReadRequests)));
+        Assert.Equal(1, server.Own.Count(d => d.ServiceType == typeof(IPushConnections)));
+        Assert.Equal(1, server.Own.Count(d => d.ServiceType == typeof(DepositWatcher)));
+        Assert.Equal(1, server.Own.Count(d => d.ServiceType == typeof(PushHub)));
     }
 
     [Fact]
@@ -2364,11 +2722,58 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
         [
             ("checkout-end", "ExchangePay/ExchangePayCheckout"),
             ("store-invoices-payments", "ExchangePay/ViewExchangePayPaymentData"),
-            ("store-integrations-nav", "ExchangePay/StoreNav")
+            ("store-integrations-nav", "ExchangePay/StoreNav"),
+            ("dashboard", "ExchangePay/DashboardBox"),
+            ("dashboard-setup-guide-payment", "ExchangePay/DashboardSetupLine")
         ], extensions);
         // A place that names a view the plugin does not ship breaks the page it is added to.
         var views = typeof(ExchangePayPlugin).Assembly.GetCustomAttributes<RazorCompiledItemAttribute>().Select(a => a.Identifier).ToList();
         Assert.All(extensions, e => Assert.Contains($"/Views/Shared/{e.Partial}.cshtml", views));
+    }
+
+    [Fact]
+    public async Task Every_service_of_the_plugin_that_one_of_its_views_asks_for_is_registered()
+    {
+        await using var server = Register();
+        var plugin = typeof(ExchangePayPlugin).Assembly;
+
+        // What a view asks for by name is a property of its compiled class, which the page fills from the services.
+        var asked = plugin.GetCustomAttributes<RazorCompiledItemAttribute>()
+            .SelectMany(view => view.Type.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+            .Where(p => p.IsDefined(typeof(Microsoft.AspNetCore.Mvc.Razor.Internal.RazorInjectAttribute)) && p.PropertyType.Assembly == plugin)
+            .Select(p => p.PropertyType).Distinct().ToList();
+
+        // Some of these views are drawn inside BTCPay Server's own pages: a service that is missing there breaks the
+        // page, and BTCPay Server takes that as the plugin's crash.
+        Assert.Contains(typeof(StoreDashboard), asked);
+        Assert.Contains(typeof(RemovalState), asked);
+        Assert.All(asked, type => Assert.NotNull(server.Provider.GetService(type)));
+    }
+
+    [Fact]
+    public async Task The_plugin_s_pages_are_handed_to_BTCPay_Server_s_search_once()
+    {
+        await using var server = Register();
+
+        var own = server.Provider.GetServices<ISearchResultItemProvider>().Where(p => p.GetType().Assembly == typeof(ExchangePayPlugin).Assembly).ToList();
+
+        Assert.IsType<PageSearch>(Assert.Single(own));
+    }
+
+    [Fact]
+    public async Task The_plugin_s_reports_are_on_BTCPay_Server_s_page_of_reports_each_under_a_name_of_its_own()
+    {
+        await using var server = Register();
+
+        var reports = server.Provider.GetServices<ReportProvider>().ToList();
+
+        Assert.Equal([typeof(DepositsReport), typeof(SettlementRunsReport), typeof(PayoutWithdrawalsReport)], reports.Select(r => r.GetType()));
+        // The page finds a report by its name, among BTCPay Server's own and other plugins'.
+        Assert.Equal(["ExchangePay deposits", "ExchangePay settlement runs", "ExchangePay payout withdrawals"], reports.Select(r => r.Name));
+        // It offers a report while the report says it is available: until the plugin's data is being removed.
+        Assert.All(reports, report => Assert.True(report.IsAvailable()));
+        server.Get<RemovalState>().Begin();
+        Assert.All(reports, report => Assert.False(report.IsAvailable()));
     }
 
     [Theory]
@@ -2544,7 +2949,7 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
         foreach (var service in Enumerable.Reverse(services))
             await service.StopAsync(Cancel);
 
-        Assert.Equal(5, services.OfType<BackgroundService>().Count());
+        Assert.Equal(7, services.OfType<BackgroundService>().Count());
         // Each has ended, and none with an error. One that is stopped before its work began ends
         // cancelled: the host starts the work on another thread, which on a busy machine can come
         // after the stop.

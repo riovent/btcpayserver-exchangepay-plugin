@@ -81,6 +81,25 @@ public class BinanceClientTests
     }
 
     [Fact]
+    public async Task A_deposit_list_that_does_not_end_is_given_up()
+    {
+        // A full page whatever offset is asked for.
+        var full = "[" + string.Join(",", Enumerable.Range(0, BinanceClient.PageSize).Select(i =>
+            $$"""{"id":"{{i}}","amount":"1","coin":"USDT","network":"TRX","status":1,"insertTime":1765540800000}""")) + "]";
+        var http = new FakeHttp().On(_ => full);
+        var (client, _) = Create(http);
+
+        var ex = await Assert.ThrowsAsync<ExchangeApiException>(() => client.GetDepositsAsync(new DepositQuery { From = Now.AddHours(-1), To = Now }));
+
+        var most = Exchanges.ExchangeClientBase.MaxPagesOf(BinanceClient.PageSize);
+        Assert.Equal(ExchangeKind.Binance, ex.Exchange);
+        Assert.EndsWith($": The list did not end within {most} pages, so it could not be read to its end.", ex.Message);
+        // What was read so far is not handed out as the history, and a list cut short proves nothing.
+        Assert.True(ex.OutcomeUnknown);
+        Assert.Equal(most, http.Requests.Count);
+    }
+
+    [Fact]
     public async Task Pages_with_offset_until_a_short_page()
     {
         var full = "[" + string.Join(",", Enumerable.Range(0, BinanceClient.PageSize).Select(i =>
@@ -133,7 +152,7 @@ public class BinanceClientTests
 
     private const string Config = """
         [
-          {"coin":"USDT","depositAllEnable":true,"withdrawAllEnable":true,"isLegalMoney":false,"networkList":[
+          {"coin":"USDT","name":"TetherUS","depositAllEnable":true,"withdrawAllEnable":true,"isLegalMoney":false,"networkList":[
             {"network":"BSC","coin":"USDT","name":"BNB Smart Chain (BEP20)","depositEnable":true,"withdrawEnable":true,"isDefault":false,
              "withdrawIntegerMultiple":"0.00000001","withdrawFee":"0.3","withdrawMin":"10","depositDust":"0.01","minConfirm":15,"unLockConfirm":0,"withdrawTag":false,"contractAddress":"0x55d3"},
             {"network":"TRX","coin":"USDT","name":"Tron (TRC20)","depositEnable":true,"withdrawEnable":true,"isDefault":true,
@@ -142,7 +161,7 @@ public class BinanceClientTests
              "withdrawIntegerMultiple":"0.000001","withdrawFee":"4","withdrawMin":"10","minConfirm":6},
             {"network":"NEWCHAIN1","coin":"USDT","name":"Brand New Chain","depositEnable":true,"withdrawEnable":true,"isDefault":false,"withdrawFee":"0.1"}
           ]},
-          {"coin":"BTC","networkList":[
+          {"coin":"BTC","name":" Bitcoin\n","networkList":[
             {"network":"SEGWITBTC","name":"BTC(SegWit)","depositEnable":true,"withdrawEnable":true,"isDefault":false,"withdrawFee":"0.00002"},
             {"network":"BTC","name":"Bitcoin","depositEnable":true,"withdrawEnable":true,"isDefault":true,"withdrawFee":"0.00003"},
             {"network":"LIGHTNING","name":"Lightning Network","depositEnable":true,"withdrawEnable":true,"isDefault":false}
@@ -151,6 +170,24 @@ public class BinanceClientTests
           {"coin":"EUR","isLegalMoney":true,"networkList":[{"network":"FIAT_MONEY","name":"Fiat","depositEnable":true}]}
         ]
         """;
+
+    [Fact]
+    public async Task The_most_one_withdrawal_takes_is_read_for_each_network()
+    {
+        var (client, _) = Create(new FakeHttp().On("/sapi/v1/capital/config/getall", """
+            [{"coin":"USDT","name":"TetherUS","networkList":[
+              {"network":"BSC","name":"BNB Smart Chain (BEP20)","depositEnable":true,"withdrawEnable":true,"withdrawFee":"0.3","withdrawMin":"10","withdrawMax":"9999999"},
+              {"network":"TRX","name":"Tron (TRC20)","depositEnable":true,"withdrawEnable":true,"withdrawFee":"1","withdrawMin":"2","withdrawMax":"0"},
+              {"network":"ETH","name":"Ethereum (ERC20)","depositEnable":true,"withdrawEnable":true,"withdrawFee":"4","withdrawMin":"10"}
+            ]}]
+            """));
+        var usdt = (await client.GetAssetNetworksAsync()).ToDictionary(n => n.NetworkId);
+
+        Assert.Equal(9999999m, usdt["bsc"].WithdrawMax);
+        // Zero and no figure at all both say that the exchange names no limit.
+        Assert.Null(usdt["tron"].WithdrawMax);
+        Assert.Null(usdt["ethereum"].WithdrawMax);
+    }
 
     [Fact]
     public async Task Lists_every_asset_and_network_with_limits()
@@ -181,6 +218,24 @@ public class BinanceClientTests
         Assert.True(Assert.Single(networks, n => n.Asset == "XRP").MemoRequired);
         Assert.DoesNotContain(networks, n => n.Asset == "EUR");
         Assert.DoesNotContain(networks, n => n.Chain == "LIGHTNING");
+    }
+
+    [Fact]
+    public async Task Every_network_of_an_asset_carries_the_name_the_exchange_gives_the_asset()
+    {
+        var (client, _) = Create(new FakeHttp().On("/sapi/v1/capital/config/getall", Config));
+        var networks = await client.GetAssetNetworksAsync();
+
+        var usdt = networks.Where(n => n.Asset == "USDT").ToList();
+        Assert.Equal(4, usdt.Count);
+        Assert.All(usdt, n => Assert.Equal("TetherUS", n.AssetName));
+        // Kept as one clean line.
+        Assert.Equal("Bitcoin", Assert.Single(networks, n => n.Asset == "BTC").AssetName);
+        // A coin the list gives no name for has none: nothing is made up.
+        Assert.Null(Assert.Single(networks, n => n.Asset == "XRP").AssetName);
+        // The network's name is the exchange's own wording too.
+        Assert.Equal("BNB Smart Chain (BEP20)", usdt.Single(n => n.NetworkId == "bsc").ChainName);
+        Assert.Equal("Tron (TRC20)", usdt.Single(n => n.NetworkId == "tron").ChainName);
     }
 
     [Fact]

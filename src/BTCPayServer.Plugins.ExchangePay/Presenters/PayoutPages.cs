@@ -3,10 +3,12 @@ using System.Linq.Expressions;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Models;
 using BTCPayServer.Plugins.ExchangePay.Payouts;
+using BTCPayServer.Plugins.ExchangePay.Services;
+using ExchangePay.Core;
 using ExchangePay.Core.Catalog;
 using Microsoft.EntityFrameworkCore;
 
-namespace BTCPayServer.Plugins.ExchangePay.Services;
+namespace BTCPayServer.Plugins.ExchangePay.Presenters;
 
 /// <summary>
 /// Reads what the pages for payouts show: the page "Send from an
@@ -18,10 +20,13 @@ public sealed class PayoutPages(
     IDbContextFactory<ExchangePayDbContext> dbFactory,
     IPayoutGateway gateway,
     PayoutPlanner planner,
-    IStoreGateway stores)
+    IStoreGateway stores,
+    StoreNames names)
 {
-    /// <summary>How many payouts one page sends. Every one of them costs a read of a balance at an exchange.</summary>
+    /// <summary>How many payouts one page sends. Every one of them is planned for every paying account.</summary>
     public const int MaxPayouts = 20;
+    /// <summary>How many paying accounts the Send page asks at the same time.</summary>
+    public const int AccountsAtOnce = 8;
     /// <summary>How many withdrawals that wait for a person the list names before it counts the rest.</summary>
     public const int NeedsYouLength = 50;
     /// <summary>How many withdrawals that have not ended the list shows above the ended ones before it counts the rest.</summary>
@@ -32,18 +37,16 @@ public sealed class PayoutPages(
     public const int MaxAssets = 100;
     /// <summary>What the address says when the withdrawals that have not ended are the list to page through.</summary>
     public const string OpenList = "open";
+    /// <summary>What the address says when the withdrawals that wait for a person are the list to page through.</summary>
+    public const string NeedsList = "needs";
+    /// <summary>The name the address gives the list that is paged through.</summary>
+    public const string ShowName = "show";
+    /// <summary>The part of the page the withdrawals that wait for a person are in.</summary>
+    public const string NeedsFragment = "NeedsYou";
     /// <summary>The part of the page the ended withdrawals are in.</summary>
     public const string EndedFragment = "Ended";
     /// <summary>The part of the page the withdrawals that have not ended are in.</summary>
     public const string OpenFragment = "Open";
-
-    private const string Schema = ExchangePayConstants.DatabaseSchema;
-    /// <summary>
-    /// The withdrawals of a store that show a difference nobody noted. The condition is the one of their
-    /// index, word for word: PostgreSQL uses the index only then.
-    /// </summary>
-    private const string UnnotedRows =
-        $"SELECT * FROM \"{Schema}\".\"PayoutWithdrawals\" WHERE \"StoreId\" = {{0}} AND " + ExchangePayDbContext.UnnotedPayoutCondition;
 
     public const string NoAccountPaysText = "No exchange account of this store may pay payouts.";
     public const string NoAccountCanPayText = "No exchange account can pay this payout now.";
@@ -53,10 +56,11 @@ public sealed class PayoutPages(
         "Sending again pays the recipient twice if that withdrawal happened after all.";
     public const string ChangedText = "The figures changed after the page was opened. Nothing was written for this payout. Look at the new figures.";
     public const string ChooseAccountText = "Choose the exchange account that pays this payout.";
+    /// <summary>For a payout whose destination names a memo on a network where no account that can pay it knows one.</summary>
+    public const string MemoNotExpectedText =
+        "No memo is known on {0}. The memo goes to the exchange with the address as it was given, and the exchange may refuse the withdrawal or leave the memo out. Compare the address and the memo with what the recipient gave you before you send.";
     public const string NothingSentText = "Nothing was sent.";
     public const string GoneAccountText = "an account no longer on this store";
-
-    private static string Plain(decimal value) => SettlementPlanner.Plain(value);
 
     // ---- Sentences ------------------------------------------------------------------------------------
 
@@ -64,7 +68,7 @@ public sealed class PayoutPages(
     public static string Sentence(PayoutWithdrawalData row, string exchangeName, DateTimeOffset now)
     {
         ArgumentNullException.ThrowIfNull(row);
-        var amount = $"{Plain(row.PayoutAmount)} {row.Asset}";
+        var amount = $"{Digits.Plain(row.PayoutAmount)} {row.Asset}";
         var at = row.RequestedAt is { } requested ? SettlementOverview.When(requested) : "an unknown time";
         var needs = PayoutWithdrawals.NeedsDecision(row, now);
         return row.State switch
@@ -197,11 +201,49 @@ public sealed class PayoutPages(
     private static Expression<Func<PayoutWithdrawalData, bool>> Not(Expression<Func<PayoutWithdrawalData, bool>> condition) =>
         Expression.Lambda<Func<PayoutWithdrawalData, bool>>(Expression.Not(condition.Body), condition.Parameters);
 
+    /// <summary>
+    /// The two kinds of withdrawal that wait for a person: the ones that wait for a decision, and the ones
+    /// with a difference nobody noted. A row that is both is the first kind alone.
+    /// </summary>
+    private static (IQueryable<PayoutWithdrawalData> Deciding, IQueryable<PayoutWithdrawalData> Unnoted) Needing(
+        IQueryable<PayoutWithdrawalData> all, DateTimeOffset now)
+    {
+        var waitsForDecision = WaitsForDecision(now);
+        return (all.Where(waitsForDecision), all.Where(w => w.Unnoted).Where(Not(waitsForDecision)));
+    }
+
+    /// <summary>
+    /// How many of a store's withdrawals wait for a person: what the list's part "needs you" comes to,
+    /// counted the same way, on a connection the caller already holds.
+    /// </summary>
+    public static async Task<int> CountNeedsAsync(ExchangePayDbContext db, string storeId, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(db);
+        var (deciding, unnoted) = Needing(db.PayoutWithdrawals.AsNoTracking().Where(w => w.StoreId == storeId), await db.NowAsync(cancellationToken));
+        return await deciding.CountAsync(cancellationToken) + await unnoted.CountAsync(cancellationToken);
+    }
+
     /// <summary>The end state an address names, by its name as the filter's own links write it; null for anything else.</summary>
     private static PayoutWithdrawalState? EndStateOf(string? text) =>
         text?.Trim() is { } name && EndStates.Where(state => state.ToString() == name).Select(state => (PayoutWithdrawalState?)state).FirstOrDefault() is { } found
             ? found
             : null;
+
+    /// <summary>The state of a withdrawal that has not ended, by its name as the filter's own links write it; null for anything else.</summary>
+    private static PayoutWithdrawalState? OpenStateOf(string? text) =>
+        text?.Trim() is { } name && OpenStates.Where(state => state.ToString() == name).Select(state => (PayoutWithdrawalState?)state).FirstOrDefault() is { } found
+            ? found
+            : null;
+
+    /// <summary>
+    /// The states of a withdrawal that has not ended, as the filter offers them, in the order a withdrawal
+    /// goes through them. A withdrawal that was written and one that waits in the queue read the same on
+    /// every page ("Waits to be sent"), so the filter has one choice for both, under the name of the second.
+    /// </summary>
+    public static readonly IReadOnlyList<PayoutWithdrawalState> OpenStates =
+    [
+        PayoutWithdrawalState.Queued, PayoutWithdrawalState.Sending, PayoutWithdrawalState.Accepted, PayoutWithdrawalState.Unknown
+    ];
 
     /// <summary>The states a withdrawal ends in, in the order the filter offers them.</summary>
     public static readonly IReadOnlyList<PayoutWithdrawalState> EndStates =
@@ -251,16 +293,9 @@ public sealed class PayoutPages(
         // What waits for a person: a decision first, then a difference nobody noted, the oldest first. A
         // row that is both is counted once, as a decision.
         var length = part ? ShortLength : NeedsYouLength;
-        var waitsForDecision = WaitsForDecision(now);
-        var deciding = all.Where(waitsForDecision);
-        var unnoted = db.PayoutWithdrawals.FromSqlRaw(UnnotedRows, storeId).AsNoTracking().Where(Not(waitsForDecision));
+        var (deciding, unnoted) = Needing(all, now);
         var decidingCount = await deciding.CountAsync(cancellationToken);
         var unnotedCount = await unnoted.CountAsync(cancellationToken);
-        var needs = decidingCount == 0
-            ? []
-            : await deciding.OrderBy(w => w.CreatedAt).ThenBy(w => w.Id).Take(length).ToListAsync(cancellationToken);
-        if (needs.Count < length && unnotedCount > 0)
-            needs.AddRange(await unnoted.OrderBy(w => w.CreatedAt).ThenBy(w => w.Id).Take(length - needs.Count).ToListAsync(cancellationToken));
 
         var open = all.Where(w => w.State == PayoutWithdrawalState.Created || w.State == PayoutWithdrawalState.Queued ||
                                   w.State == PayoutWithdrawalState.Sending || w.State == PayoutWithdrawalState.Accepted ||
@@ -270,11 +305,73 @@ public sealed class PayoutPages(
 
         var size = part ? ShortLength : ListPagerViewModel.SizeOf(asked.Count);
         var skip = part ? 0 : ListPagerViewModel.StartOf(asked.Skip);
-        var showsOpen = !part && string.Equals(asked.Show?.Trim(), OpenList, StringComparison.Ordinal);
-        if (showsOpen)
+        var show = part ? null : asked.Show?.Trim();
+        if (string.Equals(show, NeedsList, StringComparison.Ordinal))
+        {
+            // Every withdrawal that waits for a person, a page at a time, in the order the short list has:
+            // the decisions first, then what nobody noted, each the oldest first. A page that starts among the
+            // decisions is filled up from the others; a page beyond the decisions starts among the others.
+            var needing = decidingCount + unnotedCount;
+            var page = skip < decidingCount
+                ? await deciding.OrderBy(w => w.CreatedAt).ThenBy(w => w.Id).Skip(skip).Take(size).ToListAsync(cancellationToken)
+                : [];
+            if (page.Count < size && unnotedCount > 0)
+                page.AddRange(await unnoted.OrderBy(w => w.CreatedAt).ThenBy(w => w.Id)
+                    .Skip(Math.Max(0, skip - decidingCount)).Take(size - page.Count).ToListAsync(cancellationToken));
+            return new PayoutWithdrawalsViewModel
+            {
+                StoreId = storeId,
+                Any = true,
+                NeedsYou = Rows(page),
+                ShowsNeeds = true,
+                Refreshes = openCount > decidingCount,
+                Pager = new ListPagerViewModel
+                {
+                    Controller = "UIExchangePayPayouts",
+                    Action = "Withdrawals",
+                    StoreId = storeId,
+                    Fragment = NeedsFragment,
+                    Skip = skip,
+                    Count = size,
+                    Shown = page.Count,
+                    Total = needing,
+                    HasNext = skip + page.Count < needing,
+                    Others = new Dictionary<string, string>(StringComparer.Ordinal) { [ShowName] = NeedsList }
+                }
+            };
+        }
+
+        var needs = decidingCount == 0
+            ? []
+            : await deciding.OrderBy(w => w.CreatedAt).ThenBy(w => w.Id).Take(length).ToListAsync(cancellationToken);
+        if (needs.Count < length && unnotedCount > 0)
+            needs.AddRange(await unnoted.OrderBy(w => w.CreatedAt).ThenBy(w => w.Id).Take(length - needs.Count).ToListAsync(cancellationToken));
+
+        var assets = part ? [] : await AssetsAsync(all, cancellationToken);
+        if (string.Equals(show, OpenList, StringComparison.Ordinal))
         {
             // The withdrawals that have not ended, a page at a time: what a backlog is looked through with.
-            var page = await oldestFirst.Skip(skip).Take(size).ToListAsync(cancellationToken);
+            // A state that is none of theirs and an asset the store never paid out narrow nothing.
+            var openFilter = new PayoutOpenFilterViewModel
+            {
+                Assets = assets,
+                State = OpenStateOf(asked.State),
+                Asset = asked.Asset?.Trim() is { Length: > 0 } openAsset && assets.Contains(openAsset, StringComparer.Ordinal) ? openAsset : null
+            };
+            var narrowed = open;
+            if (openFilter.State is PayoutWithdrawalState.Queued)
+                narrowed = narrowed.Where(w => w.State == PayoutWithdrawalState.Created || w.State == PayoutWithdrawalState.Queued);
+            else if (openFilter.State is { } openState)
+                narrowed = narrowed.Where(w => w.State == openState);
+            if (openFilter.Asset is { } onlyOpenAsset)
+                narrowed = narrowed.Where(w => w.Asset == onlyOpenAsset);
+            var narrowedCount = openFilter.Active ? await narrowed.CountAsync(cancellationToken) : openCount;
+            var page = await narrowed.OrderBy(w => w.CreatedAt).ThenBy(w => w.Id).Skip(skip).Take(size).ToListAsync(cancellationToken);
+            var openCarried = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (openFilter.State is { } carriedOpenState)
+                openCarried["state"] = carriedOpenState.ToString();
+            if (openFilter.Asset is not null)
+                openCarried["asset"] = openFilter.Asset;
             return new PayoutWithdrawalsViewModel
             {
                 StoreId = storeId,
@@ -283,6 +380,7 @@ public sealed class PayoutPages(
                 NeedsYouMore = decidingCount + unnotedCount - needs.Count,
                 Open = Rows(page),
                 ShowsOpen = true,
+                OpenFilter = openFilter,
                 Refreshes = openCount > decidingCount,
                 Pager = new ListPagerViewModel
                 {
@@ -293,9 +391,10 @@ public sealed class PayoutPages(
                     Skip = skip,
                     Count = size,
                     Shown = page.Count,
-                    Total = openCount,
-                    HasNext = skip + page.Count < openCount,
-                    Query = new Dictionary<string, string>(StringComparer.Ordinal) { ["show"] = OpenList }
+                    Total = narrowedCount,
+                    HasNext = skip + page.Count < narrowedCount,
+                    Query = openCarried,
+                    Others = new Dictionary<string, string>(StringComparer.Ordinal) { [ShowName] = OpenList }
                 }
             };
         }
@@ -304,7 +403,6 @@ public sealed class PayoutPages(
 
         // The ended ones, the newest first. The filters come from an address: what names no state, no asset
         // the store paid out and no day narrows nothing.
-        var assets = part ? [] : await AssetsAsync(all, cancellationToken);
         var days = DayRangeViewModel.Read(asked.From, asked.To, asked.TimeZone);
         var filter = new PayoutFilterViewModel
         {
@@ -413,6 +511,9 @@ public sealed class PayoutPages(
 
         var sentence = Sentence(row, exchange, now);
         var difference = PayoutWithdrawals.Difference(row, label);
+        // Without the store's names the page says the ones that come with the plugin: a withdrawal that
+        // waits for a person has to be readable whatever else cannot be read.
+        var book = await names.GetOrBuiltInAsync(storeId, cancellationToken);
         return new PayoutWithdrawalViewModel
         {
             StoreId = storeId,
@@ -425,7 +526,7 @@ public sealed class PayoutPages(
             AccountLabel = label,
             ExchangeName = exchange,
             Asset = row.Asset,
-            Network = NetworkCatalog.DisplayName(row.NetworkId),
+            Network = book.Network(row.NetworkId),
             Address = row.Address,
             Memo = row.Memo,
             PayoutAmount = row.PayoutAmount,
@@ -439,7 +540,9 @@ public sealed class PayoutPages(
             ExternalId = row.ExternalId,
             RawStatus = row.RawStatus,
             TxId = row.TxId,
+            TxLink = book.TxLink(row.NetworkId, row.TxId),
             Fee = row.Fee,
+            ReportedAmount = row.ReportedAmount,
             BalanceBefore = row.BalanceBefore,
             Error = row.Error is { Length: > 0 } error && error != sentence && error != difference ? error : null,
             PayoutStateText = PayoutStateText(row),
@@ -486,11 +589,16 @@ public sealed class PayoutPages(
     /// <param name="chosen">The account a person chose for a payout before, by payout id.</param>
     /// <param name="looked">The payouts whose box "I have looked at the withdrawal history" was ticked before.</param>
     /// <param name="notes">What the last press on "Send" said about a payout, by payout id.</param>
+    /// <param name="patience">
+    /// How long one exchange account is waited for. An account that has not answered by then is shown as not
+    /// read, and the page shows what the others can pay. Null: for as long as the page itself is waited for.
+    /// </param>
     public async Task<PayoutSendViewModel> ReadSendAsync(string storeId, IEnumerable<string?>? payoutIds,
         IReadOnlyDictionary<string, string>? chosen = null, IReadOnlySet<string>? looked = null,
-        IReadOnlyDictionary<string, string>? notes = null, CancellationToken cancellationToken = default)
+        IReadOnlyDictionary<string, string>? notes = null, TimeSpan? patience = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
+        var book = await names.GetOrBuiltInAsync(storeId, cancellationToken);
         var asked = (payoutIds ?? []).Where(id => !string.IsNullOrWhiteSpace(id)).Select(id => id!.Trim())
             .Distinct(StringComparer.Ordinal).ToList();
         var ids = asked.Take(MaxPayouts).ToList();
@@ -522,16 +630,39 @@ public sealed class PayoutPages(
                 .GroupBy(d => d.PayoutWithdrawalId!, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Last().UserId, StringComparer.Ordinal);
         }
 
-        var refreshed = new HashSet<string>(StringComparer.Ordinal);
+        // The withdrawal a payout is in progress for, or the one that stands in the way of another.
+        PayoutWithdrawalData? Standing(string id) => (rows.GetValueOrDefault(id) ?? []).FirstOrDefault(w =>
+            w.State is not (PayoutWithdrawalState.Refused or PayoutWithdrawalState.Failed or
+                PayoutWithdrawalState.NotSent or PayoutWithdrawalState.TakenBack or PayoutWithdrawalState.Duplicate));
+
+        // Every payout that can be paid is planned for every paying account. The accounts are asked side by
+        // side, each one once for the whole page, so the page takes as long as its slowest account and no
+        // longer; the payouts of one account are planned one after the other, from what that account said.
+        var payable = new List<(string Id, string Asset, PayoutDestination Destination, decimal Amount)>();
+        foreach (var id in ids)
+            if (PayoutWithdrawals.WhyNotPayable(views.GetValueOrDefault(id), out var asset, out var destination) is null && Standing(id) is null)
+                payable.Add((id, asset!, destination!, views[id].Amount!.Value));
+        var plans = new System.Collections.Concurrent.ConcurrentDictionary<(string PayoutId, string AccountId), PayoutPlanResult>();
+        if (payable.Count > 0 && paying.Count > 0)
+        {
+            var reads = new PayoutReads(payable.Select(p => p.Asset), patience);
+            await Parallel.ForEachAsync(paying,
+                new ParallelOptions { MaxDegreeOfParallelism = AccountsAtOnce, CancellationToken = cancellationToken },
+                async (account, stop) =>
+                {
+                    foreach (var payout in payable)
+                        plans[(payout.Id, account.Id)] = await planner.PlanAsync(storeId, account.Id, payout.Asset, payout.Destination,
+                            payout.Amount, own: null, refresh: true, reads, stop);
+                });
+        }
+
         foreach (var id in ids)
         {
             var view = views.GetValueOrDefault(id);
             var own = rows.GetValueOrDefault(id) ?? [];
             var note = notes?.GetValueOrDefault(id);
             var notPayable = PayoutWithdrawals.WhyNotPayable(view, out var asset, out var destination);
-            // The withdrawal the payout is in progress for, or the one that stands in the way of another.
-            var standing = own.FirstOrDefault(w => w.State is not (PayoutWithdrawalState.Refused or PayoutWithdrawalState.Failed or
-                PayoutWithdrawalState.NotSent or PayoutWithdrawalState.TakenBack or PayoutWithdrawalState.Duplicate));
+            var standing = Standing(id);
             if (notPayable is not null || standing is not null)
             {
                 var proofRow = view is null ? null : PayoutProof.RowIdOf(view.Proof);
@@ -541,7 +672,7 @@ public sealed class PayoutPages(
                     Asset = view is null ? null : PayoutNetworks.AssetOf(view.PayoutMethodId),
                     Amount = view?.Amount,
                     Destination = view?.Destination,
-                    Network = destination is null ? null : NetworkCatalog.DisplayName(destination.NetworkId),
+                    Network = destination is null ? null : book.Network(destination.NetworkId),
                     Address = destination?.Address,
                     Memo = destination?.Memo,
                     Reason = notPayable ?? PayoutWithdrawals.AlreadyStartedText,
@@ -556,8 +687,7 @@ public sealed class PayoutPages(
             var refusals = new List<PayoutAccountRefusalViewModel>();
             foreach (var account in paying)
             {
-                var planned = await planner.PlanAsync(storeId, account.Id, asset!, destination!, amount, own: null,
-                    refresh: refreshed.Add(account.Id), cancellationToken);
+                var planned = plans[(id, account.Id)];
                 if (planned.Plan is { } plan)
                     offers.Add(new PayoutOfferViewModel
                     {
@@ -566,6 +696,7 @@ public sealed class PayoutPages(
                         ExchangeName = plan.ExchangeName,
                         Fee = plan.Fee,
                         Total = plan.Total,
+                        MemoNotExpected = plan.MemoNotExpected,
                         PoolAmount = plan.PoolId is null ? 0m : plan.PoolAmount
                     });
                 else
@@ -596,7 +727,7 @@ public sealed class PayoutPages(
                 Asset = asset,
                 Amount = amount,
                 Destination = destination!.ToString(),
-                Network = NetworkCatalog.DisplayName(destination.NetworkId),
+                Network = book.Network(destination.NetworkId),
                 Address = destination.Address,
                 Memo = destination.Memo,
                 Reason = offers.Count > 0 ? null : paying.Count == 0 ? NoAccountPaysText : NoAccountCanPayText,

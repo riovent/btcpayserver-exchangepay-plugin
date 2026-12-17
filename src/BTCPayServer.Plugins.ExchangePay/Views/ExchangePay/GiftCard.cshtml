@@ -1,0 +1,181 @@
+@using BTCPayServer.Plugins.ExchangePay.Presenters
+@using BTCPayServer.Plugins.ExchangePay.Services
+@using ExchangePay.Core
+@model GiftCardEntryViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId,
+        StringLocalizer["{0} for invoice {1}", Model.ProductName, Model.InvoiceId]).SetCategory(WellKnownCategories.Store));
+    var stateClass = Model.State switch
+    {
+        GiftCardRedemptionState.Redeemed => "bg-success",
+        GiftCardRedemptionState.Refused => "bg-danger",
+        GiftCardRedemptionState.Undecided => "bg-warning",
+        _ => "bg-secondary"
+    };
+}
+@section PageHeadContent {
+    @if (Model.Refreshes)
+    {
+        <meta http-equiv="refresh" content="10" />
+    }
+}
+
+<div class="sticky-header align-items-start">
+    <div class="d-flex flex-column gap-1 flex-grow-1">
+        <nav aria-label="breadcrumb">
+            <ol class="breadcrumb mb-0">
+                <li class="breadcrumb-item">
+                    <a asp-action="GiftCards" asp-route-storeId="@Model.StoreId" text-translate="true">Gift cards</a>
+                </li>
+                <li class="breadcrumb-item active" aria-current="page">@Model.CreatedAt.ToBrowserDate()</li>
+            </ol>
+        </nav>
+        <h2 class="mb-0"><span data-sensitive>@ViewData["Title"]</span></h2>
+    </div>
+</div>
+<partial name="/Views/ExchangePay/_Nav.cshtml" model="@("GiftCards")" />
+<partial name="_StatusMessage" />
+
+<div class="row">
+    <div class="col-xxl-constrain">
+        <p id="GiftCardSentence"><span class="badge @stateClass me-2" id="GiftCardState">@StringLocalizer[Model.StateText]</span><span>@StringLocalizer[Model.Sentence]</span></p>
+        @if (Model.Detail is { Length: > 0 } detail)
+        {
+            <p class="text-secondary" id="GiftCardDetail"><span data-sensitive>@detail</span></p>
+        }
+        @if (Model.Refreshes)
+        {
+            <p class="text-secondary" id="Refreshing" text-translate="true">This page loads itself again until the outcome is known.</p>
+        }
+
+        <table class="table table-borderless table-sm mb-4" id="GiftCardFacts">
+            <tbody>
+            <tr>
+                <th class="fw-semibold w-25" text-translate="true">Invoice</th>
+                <td class="font-monospace text-break"><a asp-controller="UIInvoice" asp-action="Invoice" asp-route-invoiceId="@Model.InvoiceId" id="GiftCardInvoice">@Model.InvoiceId</a></td>
+            </tr>
+            <tr><th class="fw-semibold" text-translate="true">Entered for</th><td>@Model.AccountLabel (@Model.ExchangeName)</td></tr>
+            <tr>
+                <th class="fw-semibold" text-translate="true">Code</th>
+                <td id="GiftCardCode">
+                    @if (Model.CodeHint.Length > 0)
+                    {
+                        <span data-sensitive>@StringLocalizer["ends in {0}", Model.CodeHint]</span>
+                    }
+                    <span class="text-secondary" text-translate="true">The code itself is not kept.</span>
+                </td>
+            </tr>
+            @if (Model.Number is { Length: > 0 } number)
+            {
+                <tr><th class="fw-semibold" text-translate="true">Number of the card</th><td class="font-monospace text-break" data-sensitive>@number</td></tr>
+            }
+            <tr>
+                <th class="fw-semibold" text-translate="true">Holds</th>
+                <td id="GiftCardHolds">
+                    @if (Model.Amount is { } amount && Model.Asset is { } asset)
+                    {
+                        <span data-sensitive>@Digits.Plain(amount) @asset</span>
+                    }
+                    else
+                    {
+                        <span class="text-secondary" text-translate="true">Not known here</span>
+                    }
+                </td>
+            </tr>
+            @if (Model.Reference is { Length: > 0 } reference)
+            {
+                <tr><th class="fw-semibold" text-translate="true">The exchange's reference</th><td class="font-monospace text-break" data-sensitive>@reference</td></tr>
+            }
+            @if (Model.DepositRowId is { } depositId)
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Among the deposits</th>
+                    <td><a asp-controller="UIExchangePayDeposits" asp-action="Deposit" asp-route-storeId="@Model.StoreId" asp-route-depositId="@depositId" id="GiftCardDeposit" text-translate="true">What the card held</a></td>
+                </tr>
+            }
+            <tr><th class="fw-semibold" text-translate="true">Entered</th><td>@Model.CreatedAt.ToBrowserDate()</td></tr>
+            @if (Model.SentAt is { } sent)
+            {
+                <tr><th class="fw-semibold" text-translate="true">Code sent</th><td>@sent.ToBrowserDate()</td></tr>
+            }
+            @if (Model.RedeemedAt is { } redeemed)
+            {
+                <tr><th class="fw-semibold" text-translate="true">Redeemed</th><td>@redeemed.ToBrowserDate()</td></tr>
+            }
+            @if (Model.Lookups > 0)
+            {
+                <tr><th class="fw-semibold" text-translate="true">Times looked up</th><td id="GiftCardLookups">@Model.Lookups</td></tr>
+            }
+            @if (Model.NextLookupAt is { } next)
+            {
+                <tr><th class="fw-semibold" text-translate="true">Next lookup</th><td>@next.ToBrowserDate()</td></tr>
+            }
+            </tbody>
+        </table>
+
+        @if (Model.Waits)
+        {
+            <div class="card mb-4" id="SayRedeemed">
+                <div class="card-body">
+                    <h5 class="card-title">@StringLocalizer["{0} redeemed the code", Model.ExchangeName]</h5>
+                    @if (Model.KnowsMoney)
+                    {
+                        <p id="RedeemedWrites"><span data-sensitive>@StringLocalizer["The card was read before its code was sent: it holds {0} {1}. That amount is put among the deposits and written on the invoice as a payment.", Digits.Plain(Model.Amount ?? 0m), Model.Asset ?? ""]</span></p>
+                    }
+                    else
+                    {
+                        <p id="RedeemedWritesNothing" text-translate="true">What the card held is not known here, or its account is no longer on this store, and an amount is never taken from what a person types. The entry is closed and no money is written anywhere: settle the invoice in BTCPay Server yourself for what the exchange shows the card held.</p>
+                    }
+                    <form method="post" asp-action="Redeemed" asp-route-storeId="@Model.StoreId" asp-route-entryId="@Model.Id">
+                        <input type="hidden" name="seen" value="@Model.Seen" />
+                        <div class="form-check mb-2">
+                            <input type="checkbox" class="form-check-input" name="looked" value="true" id="RedeemedLooked" required />
+                            <label class="form-check-label" for="RedeemedLooked">@StringLocalizer["I have looked at the account at {0}. It redeemed this code.", Model.ExchangeName]</label>
+                        </div>
+                        <div class="mb-3">
+                            <label for="RedeemedNote" class="form-label" text-translate="true">Note (optional)</label>
+                            <input type="text" id="RedeemedNote" name="note" class="form-control" maxlength="@DecisionText.NoteLength" autocomplete="off" />
+                        </div>
+                        <button type="submit" class="btn btn-primary" id="SubmitRedeemed" text-translate="true">The exchange redeemed it</button>
+                    </form>
+                </div>
+            </div>
+            <div class="card mb-4" id="SayNotRedeemed">
+                <div class="card-body">
+                    <h5 class="card-title">@StringLocalizer["{0} did not redeem the code", Model.ExchangeName]</h5>
+                    <p text-translate="true">The entry is closed and the code is free again: a payer can enter it once more.</p>
+                    <p class="text-danger" text-translate="true">If the exchange did redeem it, the card's money is in the account and nothing here says so.</p>
+                    <form method="post" asp-action="NotRedeemed" asp-route-storeId="@Model.StoreId" asp-route-entryId="@Model.Id">
+                        <input type="hidden" name="seen" value="@Model.Seen" />
+                        <div class="form-check mb-2">
+                            <input type="checkbox" class="form-check-input" name="looked" value="true" id="NotRedeemedLooked" required />
+                            <label class="form-check-label" for="NotRedeemedLooked">@StringLocalizer["I have looked at the account at {0}. It did not redeem this code.", Model.ExchangeName]</label>
+                        </div>
+                        <div class="mb-3">
+                            <label for="NotRedeemedNote" class="form-label" text-translate="true">Note (optional)</label>
+                            <input type="text" id="NotRedeemedNote" name="note" class="form-control" maxlength="@DecisionText.NoteLength" autocomplete="off" />
+                        </div>
+                        <button type="submit" class="btn btn-secondary" id="SubmitNotRedeemed" text-translate="true">The exchange did not redeem it</button>
+                    </form>
+                </div>
+            </div>
+        }
+
+        @if (Model.Decisions.Count > 0)
+        {
+            <h3 class="mt-4 mb-3" text-translate="true">Decisions</h3>
+            <ul class="list-group" id="Decisions">
+                @foreach (var decision in Model.Decisions)
+                {
+                    <li class="list-group-item">
+                        @decision.At.ToBrowserDate(): @StringLocalizer[decision.Action], @decision.Who
+                        @if (decision.Note.Length > 0)
+                        {
+                            <div class="text-secondary">@decision.Note</div>
+                        }
+                    </li>
+                }
+            </ul>
+        }
+    </div>
+</div>

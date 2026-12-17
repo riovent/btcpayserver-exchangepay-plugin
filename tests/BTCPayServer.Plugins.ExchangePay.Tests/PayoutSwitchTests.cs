@@ -2,6 +2,7 @@ using BTCPayServer.Plugins.ExchangePay.Controllers;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Models;
 using BTCPayServer.Plugins.ExchangePay.Payouts;
+using BTCPayServer.Plugins.ExchangePay.Presenters;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using BTCPayServer.Plugins.ExchangePay.Tests.Support;
 using ExchangePay.Core;
@@ -17,7 +18,7 @@ namespace BTCPayServer.Plugins.ExchangePay.Tests;
 public sealed partial class PayoutWithdrawalTests
 {
     private static UIExchangePayAccountsController AccountPage(TestHost host) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, new PlainLocalizer()), Store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), Store);
 
     /// <summary>A store whose one account could pay payouts, with both switches still off.</summary>
     private async Task<Setup> SetupOffAsync(string exchange = "okx", Action<FakeExchange>? configure = null)

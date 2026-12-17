@@ -114,7 +114,7 @@ public sealed class SettlementConversionTests(TestDatabase database) : IClassFix
         setup.Account.Exchange.Put(host.Deposit(id, amount));
         await host.Reader.ReadAsync(new HistoryRead(setup.Account.AccountKey, host.Now.AddHours(-1), host.Now, ["USDT"]));
         var row = await host.DepositAsync(id);
-        var result = await host.Deposits.AssignDepositAsync(Store, row.Id, invoiceId);
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, row.Id, invoiceId);
         Assert.True(result.Ok, result.Error);
         setup.Money.SetBalance("USDT", setup.Money.Balance("USDT") + amount);
         return await host.DepositAsync(id);

@@ -140,7 +140,7 @@ public sealed class OkxPushClient(PushClientContext context)
         var hints = new List<DepositHint>();
         foreach (var item in root.Arr("data"))
         {
-            var asset = NullIfEmpty(item.Str("ccy")?.ToUpperInvariant());
+            var asset = Strings.NullIfEmpty(item.Str("ccy")?.ToUpperInvariant());
             switch (Owner(item, accountId))
             {
                 case Ownership.Other:
@@ -172,15 +172,13 @@ public sealed class OkxPushClient(PushClientContext context)
     /// </summary>
     private static Ownership Owner(JsonElement item, string? accountId)
     {
-        var receiver = NullIfEmpty(item.Str("uid"));
+        var receiver = Strings.NullIfEmpty(item.Str("uid"));
         if (accountId is not null && receiver is not null)
             return accountId == receiver ? Ownership.Own : Ownership.Other;
         // Without the ids: a sub-account never hears about its main account, so a record without a
         // sub-account name is the subscriber's own. A named sub-account can be this account or one below it.
-        return NullIfEmpty(item.Str("subAcct")) is null ? Ownership.Own : Ownership.Unknown;
+        return Strings.NullIfEmpty(item.Str("subAcct")) is null ? Ownership.Own : Ownership.Unknown;
     }
 
     private static bool IsJsonObject(string message) => message.AsSpan().TrimStart().StartsWith("{");
-
-    private static string? NullIfEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s;
 }

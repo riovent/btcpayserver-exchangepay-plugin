@@ -1,0 +1,153 @@
+@using BTCPayServer.Plugins.ExchangePay.Configuration
+@using BTCPayServer.Plugins.ExchangePay.Controllers
+@model OwnSettingsViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Settings per exchange and account"]).SetCategory(WellKnownCategories.Store));
+}
+
+<div class="sticky-header align-items-start">
+    <div class="d-flex flex-column gap-1 flex-grow-1">
+        <h2 class="mb-0">@ViewData["Title"]</h2>
+        <p class="text-secondary mb-0" text-translate="true">Values that hold for the accounts at one exchange, or for one account, in place of the store's.</p>
+    </div>
+    <a asp-controller="UIExchangePaySettings" asp-action="Settings" asp-route-storeId="@Model.StoreId" class="btn btn-secondary" role="button" id="BackToSettings" text-translate="true">Back</a>
+</div>
+<partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Settings")" />
+<partial name="_StatusMessage" />
+
+<p class="text-secondary" id="OwnSettingsMeaning" text-translate="true">The store's settings hold for every account. Open an exchange to give all the store's accounts there another value, or an account to give it one of its own. An account's value comes first, then its exchange's, then the store's. Where nothing is set here, the store's settings hold.</p>
+
+@* A form that only reads: what it sends is the address of the narrowed list, from its first page. *@
+<form method="get" asp-action="OwnSettings" asp-route-storeId="@Model.StoreId" id="OwnSettingsFilter" class="row g-3 align-items-end mb-4">
+    @if (Model.Count != OwnSettingsViewModel.CountDefault)
+    {
+        <input type="hidden" name="count" value="@Model.Count" />
+    }
+    <div class="col-12 col-sm-6 col-lg-4">
+        <label for="FilterSearch" class="form-label" text-translate="true">Search</label>
+        <input type="search" id="FilterSearch" name="searchText" value="@Model.SearchText" maxlength="@UIExchangePayOwnSettingsController.MaxSearchLength" class="form-control" placeholder="@StringLocalizer["A part of a name or of a setting's name"]" />
+    </div>
+    <div class="col-6 col-sm-3 col-lg-3">
+        <label for="FilterKind" class="form-label" text-translate="true">Show</label>
+        <select id="FilterKind" name="kind" class="form-select">
+            <option value="" text-translate="true">Exchanges and accounts</option>
+            <option value="@OwnSettingKinds.Exchanges" selected="@(Model.Kind == OwnSettingKinds.Exchanges)" text-translate="true">Exchanges</option>
+            <option value="@OwnSettingKinds.Accounts" selected="@(Model.Kind == OwnSettingKinds.Accounts)" text-translate="true">Accounts</option>
+        </select>
+    </div>
+    <div class="col-6 col-sm-3 col-lg-3">
+        <label for="FilterState" class="form-label" text-translate="true">Values of its own</label>
+        <select id="FilterState" name="state" class="form-select">
+            <option value="" text-translate="true">With and without</option>
+            <option value="@OwnSettingStates.WithValues" selected="@(Model.State == OwnSettingStates.WithValues)" text-translate="true">With values of its own</option>
+            <option value="@OwnSettingStates.WithoutValues" selected="@(Model.State == OwnSettingStates.WithoutValues)" text-translate="true">Without</option>
+        </select>
+    </div>
+    <div class="col-12 col-lg-auto d-flex flex-wrap align-items-center gap-3">
+        <button type="submit" id="FilterSubmit" class="btn btn-secondary" text-translate="true">Filter</button>
+        @if (Model.Filtered)
+        {
+            <a asp-action="OwnSettings" asp-all-route-data="@Model.Route(filters: false, page: false)" asp-route-storeId="@Model.StoreId" id="ClearFilters" text-translate="true">Clear filters</a>
+        }
+    </div>
+</form>
+
+@if (Model.Rows.Count == 0)
+{
+    <p class="text-secondary" id="NoOwnSettingsMatches">
+        <span text-translate="true">Nothing matches the filters.</span>
+        @if (Model.Filtered)
+        {
+            <a asp-action="OwnSettings" asp-all-route-data="@Model.Route(filters: false, page: false)" asp-route-storeId="@Model.StoreId" id="ClearFiltersEmpty" text-translate="true">Clear filters</a>
+        }
+    </p>
+}
+else
+{
+    @if (Model.Rows.Count < Model.All)
+    {
+        <p class="text-secondary" id="ShownOfAll">@StringLocalizer["Shown here: {0} of {1}.", Model.Rows.Count, Model.All]</p>
+    }
+    <div class="table-responsive">
+        <table class="table table-hover mb-0">
+            <thead>
+            <tr>
+                <th text-translate="true">Exchange or account</th>
+                <th text-translate="true">Values of its own</th>
+                <th class="text-end" text-translate="true">Actions</th>
+            </tr>
+            </thead>
+            <tbody id="OwnSettingsRows">
+            @foreach (var row in Model.Rows)
+            {
+                var forExchange = row.Layer == SettingLayer.Exchange;
+                <tr data-kind="@OwnSettingKinds.Of(row.Layer)" data-id="@row.Id">
+                    <td class="text-break">
+                        <strong data-name>@row.Name</strong>
+                        @if (forExchange)
+                        {
+                            <span class="badge bg-secondary" text-translate="true">Exchange</span>
+                            <div class="small text-secondary" data-accounts>
+                                @if (row.Accounts == 0)
+                                {
+                                    <span text-translate="true">The store has no account there.</span>
+                                }
+                                else
+                                {
+                                    @StringLocalizer["{0} account(s) of the store", row.Accounts]
+                                }
+                            </div>
+                        }
+                        else
+                        {
+                            <span class="badge bg-info" text-translate="true">Account</span>
+                            @if (row.Role == AccountRole.Main)
+                            {
+                                <span class="badge bg-light" text-translate="true">Main account</span>
+                            }
+                            @if (!row.Enabled)
+                            {
+                                <span class="badge bg-warning" text-translate="true">Disabled</span>
+                            }
+                            <div class="small text-secondary" data-exchange>@row.ExchangeName</div>
+                        }
+                    </td>
+                    <td class="text-break">
+                        @if (row.Values.Count == 0)
+                        {
+                            <span class="text-secondary" data-no-values text-translate="true">None</span>
+                        }
+                        else
+                        {
+                            <ul class="list-unstyled mb-0" data-values>
+                                @foreach (var value in row.Values)
+                                {
+                                    <li data-key="@value.Key">@value.Label: <strong>@value.Value</strong></li>
+                                }
+                            </ul>
+                        }
+                    </td>
+                    <td class="text-end">
+                        @if (forExchange)
+                        {
+                            <a asp-action="ExchangeSettings" asp-route-storeId="@Model.StoreId" asp-route-exchange="@row.Id" id="Edit_exchange_@row.Id" text-translate="true">Change</a>
+                        }
+                        else
+                        {
+                            <a asp-action="AccountSettings" asp-route-storeId="@Model.StoreId" asp-route-accountId="@row.Id" id="Edit_account_@row.Id" text-translate="true">Change</a>
+                        }
+                    </td>
+                </tr>
+            }
+            </tbody>
+        </table>
+    </div>
+    <div id="OwnSettingsPages"><vc:pager view-model="Model" /></div>
+}
+@if (Model.Accounts == 0)
+{
+    <p class="text-secondary mt-3 mb-0" id="NoAccountsYet">
+        <span text-translate="true">The store has no exchange account yet, so only exchanges are listed. What you set for an exchange holds for the accounts you connect there later.</span>
+        <a asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@Model.StoreId" text-translate="true">Connect an account</a>
+    </p>
+}

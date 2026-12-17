@@ -1,13 +1,10 @@
 using System;
-using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 
 #nullable disable
 
 namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
 {
-    [DbContext(typeof(ExchangePayDbContext))]
-    [Migration("20261213000000_Init")]
     public partial class Init : Migration
     {
         /// <inheritdoc />
@@ -313,6 +310,47 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
                           ELSE numrange("ClaimAmount", "ClaimAmount", '[]') END) WITH &&
                 ) WHERE ("Active");
                 """);
+        }
+
+        /// <inheritdoc />
+        protected override void Down(MigrationBuilder migrationBuilder)
+        {
+            // What Up adds in plain SQL goes first, in the opposite order: the constraint that uses the range
+            // type, then the type. The tables go after them, as the tool wrote it.
+            migrationBuilder.Sql(
+                """
+                ALTER TABLE "BTCPayServer.Plugins.ExchangePay"."Reservations"
+                DROP CONSTRAINT "EX_Reservations_ActiveClaims";
+                """);
+            migrationBuilder.Sql(
+                """
+                DROP TYPE "BTCPayServer.Plugins.ExchangePay"."ClaimText";
+                """);
+
+            migrationBuilder.DropTable(
+                name: "Accounts",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropTable(
+                name: "AddressCache",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropTable(
+                name: "Deposits",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropTable(
+                name: "Reservations",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            migrationBuilder.DropTable(
+                name: "StoreSettings",
+                schema: "BTCPayServer.Plugins.ExchangePay");
+
+            // Up makes the schema. The tool writes no removal of a schema, so it is added here: with the
+            // tables and the type gone the schema is empty, and the database refuses to drop it if it is not.
+            migrationBuilder.DropSchema(
+                name: "BTCPayServer.Plugins.ExchangePay");
         }
     }
 }

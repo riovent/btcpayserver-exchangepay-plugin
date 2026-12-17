@@ -1,6 +1,8 @@
 using BTCPayServer.Payments;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
+using ExchangePay.Core;
 using ExchangePay.Core.Catalog;
+using ExchangePay.Core.Exchanges;
 using ExchangePay.Core.Reservations;
 using Newtonsoft.Json.Linq;
 
@@ -36,23 +38,33 @@ public sealed class ExchangePayCheckoutModelExtension(AssetDefinition asset) : I
         model.AdditionalData[ExchangePayConstants.CheckoutDataKey] = BuildData(context.InvoiceEntity.Id, details);
     }
 
-    /// <summary>The data of the checkout component. Holds nothing about the merchant's accounts.</summary>
+    /// <summary>
+    /// The data of the checkout component. Holds nothing about the merchant's accounts but, where the store
+    /// takes gift cards, which exchanges' cards: a payer has to know which card to bring.
+    /// </summary>
     internal JObject BuildData(string invoiceId, ExchangePayPromptDetails details)
     {
         var data = new JObject
         {
             ["asset"] = asset.Code,
-            ["assetName"] = asset.Name,
+            // What the store called the asset when the prompt was made: its owner's name, else its exchange's.
+            ["assetName"] = string.IsNullOrWhiteSpace(details.AssetName) ? asset.Name : details.AssetName,
             // Relative to the server's root path, which the page knows.
             ["selectPath"] = $"i/{Uri.EscapeDataString(invoiceId)}/exchangepay/{Uri.EscapeDataString(PaymentMethodId.ToString())}/network",
             ["networks"] = new JArray(details.Networks.Select(n => new JObject
             {
                 ["id"] = n.Id,
                 ["name"] = n.Name,
-                ["minDeposit"] = n.MinDeposit is { } min ? Plain(min) : null,
+                ["minDeposit"] = n.MinDeposit is { } min ? Digits.Plain(min) : null,
                 ["memoRequired"] = n.MemoRequired
             }))
         };
+        if (GiftCardKinds(details) is { Count: > 0 } kinds)
+            data["giftCards"] = new JObject
+            {
+                ["path"] = $"i/{Uri.EscapeDataString(invoiceId)}/exchangepay/gift-card",
+                ["kinds"] = kinds
+            };
         if (!details.HasSelection)
             return data;
         var network = details.Networks.FirstOrDefault(n => n.Id == details.NetworkId);
@@ -64,11 +76,25 @@ public sealed class ExchangePayCheckoutModelExtension(AssetDefinition asset) : I
             ["memo"] = string.IsNullOrEmpty(details.Memo) ? null : details.Memo,
             // The exchange asks for a memo on this network but gave none: say so rather than show nothing.
             ["memoRequired"] = network?.MemoRequired ?? false,
-            ["minDeposit"] = (details.MinDeposit ?? network?.MinDeposit) is { } min ? Plain(min) : null,
+            ["minDeposit"] = (details.MinDeposit ?? network?.MinDeposit) is { } min ? Digits.Plain(min) : null,
             ["exactAmount"] = details.Mode == MatchMode.ExactAmount
         };
         return data;
     }
 
-    private static string Plain(decimal value) => value.ToString("0.##################", System.Globalization.CultureInfo.InvariantCulture);
+    // What the payer's page needs to ask for a card of each exchange the prompt offers: the product's name
+    // and the names of its fields as the exchange prints them on the card, which is what the payer holds
+    // and reads from. An id no exchange of this version answers to, or one without gift cards, is left out.
+    private static JArray GiftCardKinds(ExchangePayPromptDetails details) =>
+        new((details.GiftCards ?? []).Distinct()
+            .Select(id => (Id: id, Support: ExchangeRegistry.Find(id)?.GiftCards))
+            .Where(kind => kind.Support is not null)
+            .Select(kind => new JObject
+            {
+                ["id"] = kind.Id,
+                ["name"] = kind.Support!.ProductName,
+                ["codeLabel"] = kind.Support.CodeLabel,
+                ["numberLabel"] = kind.Support.NumberLabel,
+                ["passphrase"] = kind.Support.TakesPassphrase
+            }));
 }

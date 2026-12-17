@@ -17,7 +17,7 @@ namespace BTCPayServer.Plugins.ExchangePay.Tests;
 /// add up and an account whose balance is lower than the ledger claims. The ledger's two rules hold after
 /// every scenario.
 /// </summary>
-public sealed class SettlementDecisionTests(TestDatabase database) : IClassFixture<TestDatabase>
+public sealed partial class SettlementDecisionTests(TestDatabase database) : IClassFixture<TestDatabase>
 {
     private const string Store = "store-decide";
     private const string User = "user-1";
@@ -75,7 +75,7 @@ public sealed class SettlementDecisionTests(TestDatabase database) : IClassFixtu
         setup.Account.Exchange.Put(host.Deposit(id, amount));
         await host.Reader.ReadAsync(new HistoryRead(setup.Account.AccountKey, host.Now.AddHours(-1), host.Now, ["USDT"]));
         var row = await host.DepositAsync(id);
-        var result = await host.Deposits.AssignDepositAsync(Store, row.Id, invoiceId);
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, row.Id, invoiceId);
         Assert.True(result.Ok, result.Error);
         setup.Money.SetBalance("USDT", setup.Money.Balance("USDT") + amount);
     }
@@ -142,7 +142,10 @@ public sealed class SettlementDecisionTests(TestDatabase database) : IClassFixtu
     private Task AgeStepAsync(string stepId, TimeSpan by) =>
         database.ExecuteAsync(
             $"UPDATE \"{S}\".\"SettlementSteps\" SET \"RequestedAt\" = \"RequestedAt\" - interval '{by.TotalSeconds} seconds', " +
-            $"\"AbsentSeenAt\" = \"AbsentSeenAt\" - interval '{by.TotalSeconds} seconds' WHERE \"Id\" = '{stepId}'");
+            $"\"BalanceBeforeAt\" = \"BalanceBeforeAt\" - interval '{by.TotalSeconds} seconds', " +
+            $"\"AbsentSeenAt\" = \"AbsentSeenAt\" - interval '{by.TotalSeconds} seconds' WHERE \"Id\" = '{stepId}'; " +
+            // What was credited to the account by now was credited that much longer ago as well.
+            $"UPDATE \"{S}\".\"Deposits\" SET \"CreditedSeenAt\" = \"CreditedSeenAt\" - interval '{by.TotalSeconds} seconds'");
 
     /// <summary>The hourly check, as if the last one was long ago.</summary>
     private async Task<bool> HourlyAsync(Setup setup)
@@ -433,6 +436,18 @@ public sealed class SettlementDecisionTests(TestDatabase database) : IClassFixtu
         Assert.Single(made, true);
     }
 
+    [Fact]
+    public async Task A_decision_is_taken_with_a_note_of_any_length_and_keeps_no_more_of_it_than_a_note_may_have()
+    {
+        var setup = await SetupAsync();
+
+        // A form posted by hand: the decision about money is not refused for its remark.
+        var paused = await setup.Decisions.PauseAsync(Store, User, "  " + new string('n', DecisionText.NoteLength + 4000) + "  ");
+        Assert.True(paused.Written, paused.Refusal);
+        Assert.Equal(new string('n', DecisionText.NoteLength), Assert.Single(await DecisionsAsync()).Note);
+        Assert.Single(await PausesAsync());
+    }
+
     // ---- Steps -----------------------------------------------------------------------------------------
 
     [Fact]
@@ -442,7 +457,10 @@ public sealed class SettlementDecisionTests(TestDatabase database) : IClassFixtu
         var step = await UnknownSaleAsync(setup, MoneyScript.Lost);
         var id = Assert.Single(setup.Money.Requests).Id;
 
-        Assert.Equal(SettlementDecisions.NoIdText, (await setup.Decisions.StepHappenedAsync(Store, User, step.Id, step.UpdatedAt, " ")).Refusal);
+        Assert.Equal(DecisionText.NoIdText, (await setup.Decisions.StepHappenedAsync(Store, User, step.Id, step.UpdatedAt, " ")).Refusal);
+        // The id is sent to the exchange and kept on the request: one that is long or not plain is refused.
+        foreach (var odd in new[] { new string('7', DecisionText.IdLength + 1), "order 77", "order\t77", "order-77\u00e9", "order-77\u007f" })
+            Assert.Equal(DecisionText.IdText, (await setup.Decisions.StepHappenedAsync(Store, User, step.Id, step.UpdatedAt, odd)).Refusal);
         Assert.Equal(MoneyRequests.StepChangedText,
             (await setup.Decisions.StepHappenedAsync(Store, User, step.Id, step.UpdatedAt.AddSeconds(-1), id)).Refusal);
         Assert.Equal(SettlementDecisions.NotThisStoreText, (await setup.Decisions.StepHappenedAsync("another-store", User, step.Id, step.UpdatedAt, id)).Refusal);
@@ -451,7 +469,7 @@ public sealed class SettlementDecisionTests(TestDatabase database) : IClassFixtu
             (await setup.Decisions.StepHappenedAsync(Store, User, step.Id, step.UpdatedAt, id)).Refusal);
         setup.Money.LookupError = null;
 
-        var happened = await setup.Decisions.StepHappenedAsync(Store, User, step.Id, step.UpdatedAt, id, "seen in the order history");
+        var happened = await setup.Decisions.StepHappenedAsync(Store, User, step.Id, step.UpdatedAt, id, note: "seen in the order history");
         Assert.True(happened.Written, happened.Refusal);
         var stored = await StepAsync(step.Id);
         Assert.Equal((SettlementStepState.Done, id, 25m, happened.DecisionId), (stored.State, stored.ExternalId, stored.Sold, stored.DecisionId));
@@ -524,9 +542,15 @@ public sealed class SettlementDecisionTests(TestDatabase database) : IClassFixtu
         // booked into the target pool as they stand.
         Assert.Equal(SettlementDecisions.NothingReceivedText,
             (await setup.Decisions.StepHappenedByWordAsync(Store, User, step.Id, step.UpdatedAt, "order-77", new GivenFigures(Sold: 25m))).Refusal);
-        var price = SettlementPlanner.Plain(step.PriceBeforeSend!.Value);
+        var price = Digits.Plain(step.PriceBeforeSend!.Value);
         Assert.Equal($"2500 USDC is more than twice what 25 USDT were worth at the price of {price} read for this sale. Check the figures: what a person gives here is booked into the USDC pool.",
             (await setup.Decisions.StepHappenedByWordAsync(Store, User, step.Id, step.UpdatedAt, "order-77", new GivenFigures(Sold: 25m, Received: 2500m))).Refusal);
+        // The asset of a fee is kept on the request: a code of letters and digits, no longer than a code is.
+        foreach (var odd in new[] { "us dc", "usdc!", "usd\u00e7", "usd\u0131", new string('C', DecisionText.AssetLength + 1) })
+            Assert.Equal(DecisionText.FeeAssetText, (await setup.Decisions.StepHappenedByWordAsync(Store, User, step.Id, step.UpdatedAt, "order-77",
+                new GivenFigures(Sold: 25m, Received: 24.9m, Fee: 0.1m, FeeAsset: odd))).Refusal);
+        Assert.Equal(DecisionText.IdText, (await setup.Decisions.StepHappenedByWordAsync(Store, User, step.Id, step.UpdatedAt, "order 77",
+            new GivenFigures(Sold: 25m, Received: 24.9m))).Refusal);
         Assert.Empty(await DecisionsAsync());
         Assert.Equal(SettlementStepState.Unknown, (await StepAsync(step.Id)).State);
 

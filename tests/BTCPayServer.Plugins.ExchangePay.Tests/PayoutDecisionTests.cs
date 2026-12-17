@@ -325,7 +325,13 @@ public sealed partial class PayoutWithdrawalTests
         setup.Money.Change(row.ClientId, r => r.NeverListed = false);
         var own = setup.Money.Requests.Single(r => r.ClientId == row.ClientId).Id;
 
-        Assert.Equal(SettlementDecisions.NoIdText, (await setup.Payouts.HappenedAsync(Store, User, row.Id, row.UpdatedAt, "  ")).Refusal);
+        Assert.Equal(DecisionText.NoIdText, (await setup.Payouts.HappenedAsync(Store, User, row.Id, row.UpdatedAt, "  ")).Refusal);
+        // The id is sent to the exchange and kept on the row: one that is long or not plain is refused.
+        foreach (var odd in new[] { new string('7', DecisionText.IdLength + 1), "wd 777", "wd-777\u00e9" })
+        {
+            Assert.Equal(DecisionText.IdText, (await setup.Payouts.HappenedAsync(Store, User, row.Id, row.UpdatedAt, odd)).Refusal);
+            Assert.Equal(DecisionText.IdText, (await setup.Payouts.HappenedByWordAsync(Store, User, row.Id, row.UpdatedAt, odd)).Refusal);
+        }
         // Another withdrawal's id: the amount does not fit, or the id is taken.
         var misfit = await setup.Payouts.HappenedAsync(Store, User, row.Id, row.UpdatedAt, idOfBigger);
         Assert.StartsWith("The exchange reports 60 USDT for this withdrawal", misfit.Refusal);

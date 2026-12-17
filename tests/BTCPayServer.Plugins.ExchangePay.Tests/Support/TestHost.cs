@@ -109,8 +109,14 @@ public sealed class TestHost : IAsyncDisposable
 
     public AccountService Accounts => Get<AccountService>();
     public StoreSettingsService Settings => Get<StoreSettingsService>();
+    public StoreNames Names => Get<StoreNames>();
     public ReservationService Reservations => Get<ReservationService>();
     public DepositService Deposits => Get<DepositService>();
+    public DepositQueries DepositQueries => Get<DepositQueries>();
+    public AccountMarks AccountMarks => Get<AccountMarks>();
+    public AccountCatalogues Catalogues => Get<AccountCatalogues>();
+    public CatalogueReader CatalogueReader => Get<CatalogueReader>();
+    public DepositDecisions DepositDecisions => Get<DepositDecisions>();
     public DepositReader Reader => Get<DepositReader>();
     public DepositWatcher Watcher => Get<DepositWatcher>();
     public AddressCacheService Addresses => Get<AddressCacheService>();

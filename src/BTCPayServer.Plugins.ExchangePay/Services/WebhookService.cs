@@ -1,6 +1,5 @@
 using System.Security.Cryptography;
 using System.Text;
-using BTCPayServer.Plugins.ExchangePay.Hosting;
 using ExchangePay.Core;
 using ExchangePay.Core.Exchanges;
 using ExchangePay.Core.Push;
@@ -49,7 +48,7 @@ public sealed class WebhookCall
 public sealed class WebhookService(
     AccountService accounts,
     SecretProtector secrets,
-    DepositWatcher watcher,
+    IDepositReadRequests reads,
     ILogger<WebhookService> logger)
 {
     public const int MaxBodyBytes = 64 * 1024;
@@ -133,8 +132,8 @@ public sealed class WebhookService(
         }
         if (response.Hints.Count > 0)
         {
-            watcher.RequestRead(call.AccountKey, TimeSpan.Zero);
-            watcher.RequestRead(call.AccountKey, PushHub.FollowUpDelay);
+            reads.RequestRead(call.AccountKey, TimeSpan.Zero);
+            reads.RequestRead(call.AccountKey, DepositFollowPolicy.FollowUpDelay);
         }
         return new WebhookAnswer(response.StatusCode, response.Body, response.ContentType);
     }

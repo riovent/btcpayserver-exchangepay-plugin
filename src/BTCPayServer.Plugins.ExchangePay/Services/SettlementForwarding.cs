@@ -28,7 +28,8 @@ public sealed record ForwardPlan(string? RunId, string? Note, PlanWait? Wait);
 public sealed class SettlementForwarding(
     IDbContextFactory<ExchangePayDbContext> dbFactory,
     ExchangeClientProvider clients,
-    AccountService accounts,
+    AccountCatalogues catalogues,
+    CatalogueReader catalogueReader,
     ILogger<SettlementForwarding> logger)
 {
     public const string SwitchedOffText = "Transfers to the main account are switched off for this store.";
@@ -48,9 +49,11 @@ public sealed class SettlementForwarding(
     public const string WaitsForArrivalText = "The next transfer over {0} waits until the last one was seen at the main account.";
     public const string DestinationWaitsText = "The address of this transfer waits for a person to confirm it.";
     public const string SuspendedText = "The address on {0} is suspended: {1}";
+    public const string NotNamedText = "The address on {0} takes no transfer from this account: {1}";
     public const string BusyText = "A transfer over {0} is still on its way.";
     public const string BelowProofText = "The pool holds less than the proof amount ({0} {1}) and its fee on {2}.";
     public const string ProofTooSmallText = "The proof amount {0} {1} is below the exchange's minimum on {2}.";
+    public const string ProofTooLargeText = "The proof amount {0} {1} is above the most the exchange sends in one withdrawal on {2}.";
     public const string AddressReadFailedText = "The main account's address could not be read: {0}";
     public const string AddressChangedText = "The exchange now gives another address.";
     public const string AddressReplacedText = "The exchange now gives another address on {0}. It was read again and is used from now on.";
@@ -67,10 +70,10 @@ public sealed class SettlementForwarding(
     // however many networks the two accounts share. {1} is the asset; the last place holds OfNetworksText
     // when more than one network was refused for the same reason.
     public const string NothingLeftText = "Too little to send: the pool holds {0} {1}, and the network fee is {2} {1} on {3}{4}.";
-    public const string BelowOwnMinimumText = "After the network fee, {0} {1} could be sent, less than the \"Smallest transfer\" set in Settings ({2} {1}).";
+    public const string BelowOwnMinimumText = "After the network fee, {0} {1} could be sent, less than the \"Smallest transfer\" set in {3} ({2} {1}).";
     public const string BelowWithdrawMinimumText = "{0} sends at least {2} {1} on {3}{5}; after the network fee, the pool could send {4} {1}.";
     public const string BelowDepositMinimumText = "The main account is credited with at least {0} {1} on {2}{3}; less would arrive.";
-    public const string FeeShareText = "The network fee of {0} {1} on {2}{3} is more than {4}% of the {5} {1} that would be sent. The share is the \"Largest fee share\" in Settings.";
+    public const string FeeShareText = "The network fee of {0} {1} on {2}{3} is more than {4}% of the {5} {1} that would be sent. The share is the \"Largest fee share\" in {6}.";
     public const string OfNetworksText = ", the lowest of {0} networks";
     // In place of OfNetworksText where the account has no list of networks: a transfer then only goes over
     // the network with the lowest fee, and {0} is how many networks both accounts have.
@@ -83,16 +86,24 @@ public sealed class SettlementForwarding(
     public static readonly TimeSpan CatalogueServes = TimeSpan.FromMinutes(10);
 
     private const string Schema = ExchangePayConstants.DatabaseSchema;
-    private const string PlanLock = "SELECT pg_advisory_xact_lock(hashtext('exchangepay-plan:' || {0}))";
     private const string LockDestination = $"SELECT * FROM \"{Schema}\".\"SettlementDestinations\" WHERE \"Id\" = {{0}} FOR UPDATE";
 
     // ---- Who may forward ---------------------------------------------------------------------------
 
+    /// <summary>Who switched transfers off: the store, or a value an exchange or an account has of its own.</summary>
+    public static string ForwardingOffText(SettingLayer by) => by switch
+    {
+        SettingLayer.Account => "Transfers to the main account are switched off for this account, in its own settings.",
+        SettingLayer.Exchange => "Transfers to the main account are switched off for this exchange, in its own settings.",
+        _ => SwitchedOffText
+    };
+
     /// <summary>Why an account's pools are not sent to the main account, or null when they may be.</summary>
+    /// <param name="settings">The settings as they hold for the account.</param>
     public static string? WhyNotForwarding(AccountData account, SettlementSettings settings)
     {
         if (!settings.Forward)
-            return SwitchedOffText;
+            return ForwardingOffText(settings.SourceOf(SettingCatalog.Forward));
         if (string.IsNullOrEmpty(settings.MainAccountId))
             return NoMainText;
         if (!account.Enabled)
@@ -468,17 +479,12 @@ public sealed class SettlementForwarding(
         // stored ones to plan with: a withdrawal is never sent for more than the fee it was planned with.
         if (account.CatalogueAt is not { } readAt || DateTimeOffset.UtcNow - readAt > CatalogueServes)
         {
-            if (await accounts.RefreshCatalogueInBackgroundAsync(account.Id, cancellationToken) is { } failed)
+            if (await catalogueReader.ReadInBackgroundAsync(account.Id, cancellationToken) is { } failed)
                 logger.LogInformation("Pool {PoolId}: the account's networks could not be read again before planning ({Failure}); the stored ones are used",
                     pool.Id, failed);
-            else
-            {
-                await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-                account = await db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == account.Id, cancellationToken) ?? account;
-            }
         }
-        var shared = SweepPlanner.Routes(pool.Asset, AccountService.ParseCatalogue(account.Catalogue),
-            AccountService.ParseCatalogue(main.Catalogue), account.Exchange == main.Exchange);
+        var lists = await catalogues.OfAsync([account.Id, main.Id], cancellationToken);
+        var shared = SweepPlanner.Routes(pool.Asset, lists[account.Id], lists[main.Id], account.Exchange == main.Exchange);
         var routes = AllowedRoutes(account, shared);
         // With no list on the account only the network with the lowest fee is a route; the notes say so.
         var lowestOnly = routes.Count < shared.Count && routes.SequenceEqual(LowestFee(shared));
@@ -504,7 +510,7 @@ public sealed class SettlementForwarding(
         foreach (var route in routes)
         {
             var network = NetworkName(route.Source);
-            var fee = SettlementPlanner.Plain(route.Fee);
+            var fee = Digits.Plain(route.Fee);
             var destination = current.FirstOrDefault(d => d.NetworkId == route.Destination.NetworkId);
             if (destination is null && confirms)
             {
@@ -562,12 +568,18 @@ public sealed class SettlementForwarding(
                     (route.Destination.MinDeposit ?? 0m) + (mode == WithdrawFeeMode.OnTop ? 0m : route.Fee));
                 if (amount <= 0m || amount < smallest || SweepPlanner.RoundDown(amount, route.Source.WithdrawPrecision ?? 8) != amount)
                 {
-                    notes.Add(string.Format(CultureInfo.InvariantCulture, ProofTooSmallText, SettlementPlanner.Plain(amount), pool.Asset, network));
+                    notes.Add(string.Format(CultureInfo.InvariantCulture, ProofTooSmallText, Digits.Plain(amount), pool.Asset, network));
+                    continue;
+                }
+                // A proof is the amount a person confirmed, to the digit: it is not made smaller to fit.
+                if (route.Source.WithdrawMax is > 0m and var most && amount > most)
+                {
+                    notes.Add(string.Format(CultureInfo.InvariantCulture, ProofTooLargeText, Digits.Plain(amount), pool.Asset, network));
                     continue;
                 }
                 if (pool.Available < amount + route.Fee)
                 {
-                    notes.Add(string.Format(CultureInfo.InvariantCulture, BelowProofText, SettlementPlanner.Plain(amount), pool.Asset, network));
+                    notes.Add(string.Format(CultureInfo.InvariantCulture, BelowProofText, Digits.Plain(amount), pool.Asset, network));
                     if (wait == PlanWait.Stops)
                         wait = PlanWait.NeedsMore;
                     continue;
@@ -638,11 +650,20 @@ public sealed class SettlementForwarding(
                     wait = PlanWait.Passes;
                 continue;
             }
+            // An address and a memo the sending exchange's API cannot name without doubt take no transfer
+            // from this account. It is said on the pool, and no transfer is planned only to be cancelled.
+            if (ExchangeRegistry.Find(account.Exchange)?.WithdrawalDestinationProblem?.Invoke(destination.Address, destination.Memo) is { } divided)
+            {
+                notes.Add(string.Format(CultureInfo.InvariantCulture, NotNamedText, network, divided));
+                if (wait == PlanWait.Stops)
+                    wait = PlanWait.NeedsMore;
+                continue;
+            }
             choice = new Choice(route, destination, amount, isProof);
             break;
         }
         notes.AddRange(RefusalNotes(ExchangeRegistry.Find(account.Exchange)?.DisplayName ?? account.Exchange, pool.Asset, pool.Available, overLimit,
-            lowestOnly ? shared.Count : 0));
+            lowestOnly ? shared.Count : 0, settings.SourceOf(SettingCatalog.ForwardMinAmount), settings.SourceOf(SettingCatalog.ForwardMaxFeePercent)));
         if (choice is null)
             return new ForwardPlan(null, string.Join(" ", notes.Distinct()), wait);
         return await InsertAsync(pool, account, main, choice, mode, notes, cancellationToken);
@@ -658,10 +679,11 @@ public sealed class SettlementForwarding(
     /// not named: they cost more still. <paramref name="lowestFeeOf"/> is how many networks both accounts
     /// have where only the one with the lowest fee was a route, and 0 otherwise: the sentence then says
     /// that the network is the one with the lowest fee, and, where another network might take the amount,
-    /// how to allow it.
+    /// how to allow it. <paramref name="minimumBy"/> and <paramref name="feeShareBy"/> say whose the
+    /// smallest transfer and the largest fee share are, so that the sentence names where to change them.
     /// </summary>
     internal static IReadOnlyList<string> RefusalNotes(string exchangeName, string asset, decimal available, IReadOnlyList<RefusedRoute> refused,
-        int lowestFeeOf = 0)
+        int lowestFeeOf = 0, SettingLayer minimumBy = SettingLayer.Store, SettingLayer feeShareBy = SettingLayer.Store)
     {
         var sentences = new List<string>();
         var others = refused.Any(r => r.Refusal != SweepRefusal.NothingLeft);
@@ -680,20 +702,21 @@ public sealed class SettlementForwarding(
             };
             var route = closest.Route;
             var network = NetworkName(route.Source);
-            var fee = SettlementPlanner.Plain(route.Fee);
-            var amount = SettlementPlanner.Plain(Math.Max(SweepPlanner.RoundDown(available - closest.Policy.KeepAmount - route.Fee, route.Source.WithdrawPrecision ?? 8), 0m));
+            var fee = Digits.Plain(route.Fee);
+            var amount = Digits.Plain(Math.Max(SweepPlanner.RoundDown(available - closest.Policy.KeepAmount - route.Fee, route.Source.WithdrawPrecision ?? 8), 0m));
             sentences.Add(kind.Key switch
             {
                 SweepRefusal.NothingLeft => string.Format(CultureInfo.InvariantCulture, NothingLeftText,
-                    SettlementPlanner.Plain(available), asset, fee, network, among),
+                    Digits.Plain(available), asset, fee, network, among),
                 SweepRefusal.BelowMinimum => string.Format(CultureInfo.InvariantCulture, BelowOwnMinimumText,
-                    amount, asset, SettlementPlanner.Plain(closest.Policy.MinAmount)),
+                    amount, asset, Digits.Plain(closest.Policy.MinAmount), SettingCatalog.WhereSet(minimumBy)),
                 SweepRefusal.BelowWithdrawMinimum => string.Format(CultureInfo.InvariantCulture, BelowWithdrawMinimumText,
-                    exchangeName, asset, SettlementPlanner.Plain(route.Source.WithdrawMin ?? 0m), network, amount, among),
+                    exchangeName, asset, Digits.Plain(route.Source.WithdrawMin ?? 0m), network, amount, among),
                 SweepRefusal.BelowDepositMinimum => string.Format(CultureInfo.InvariantCulture, BelowDepositMinimumText,
-                    SettlementPlanner.Plain(route.Destination.MinDeposit ?? 0m), asset, network, among),
+                    Digits.Plain(route.Destination.MinDeposit ?? 0m), asset, network, among),
                 _ => string.Format(CultureInfo.InvariantCulture, FeeShareText,
-                    fee, asset, network, among.Length > 0 ? among + "," : "", SettlementPlanner.Plain(closest.Policy.MaxFeePercent), amount)
+                    fee, asset, network, among.Length > 0 ? among + "," : "", Digits.Plain(closest.Policy.MaxFeePercent), amount,
+                    SettingCatalog.WhereSet(feeShareBy))
             });
         }
         // A limit of the network itself, not its fee, may not hold on a dearer network.
@@ -720,13 +743,15 @@ public sealed class SettlementForwarding(
         {
             return await SettlementSql.TransactAsync(dbFactory, async db =>
             {
-                await db.Database.ExecuteSqlRawAsync(PlanLock, [pool.StoreId], cancellationToken);
-                var settings = await SettlementSql.SettingsAsync(db, pool.StoreId, share: true, cancellationToken);
+                await NamedLocks.TakeAsync(db, SettlementPlanner.PlanLock(pool.StoreId), cancellationToken);
+                var store = await SettlementSql.StoreSettingsAsync(db, pool.StoreId, share: true, cancellationToken);
                 var held = (await db.Accounts.FromSqlRaw(SettlementSql.ShareAccount, account.Id).AsNoTracking().ToListAsync(cancellationToken)).FirstOrDefault();
-                if (!settings.Enabled)
+                if (!store.Settlement.Enabled)
                     return new ForwardPlan(null, SettlementPlanner.SwitchedOffText, PlanWait.Stops);
                 if (held is null)
                     return new ForwardPlan(null, SettlementPlanner.AccountGoneText, PlanWait.Stops);
+                // The stored settings as they hold for the account as it is stored now.
+                var settings = SettlementSql.For(store, held);
                 if (WhyNotForwarding(held, settings) is { } notForwarding)
                     return new ForwardPlan(null, $"{SettlementPlanner.KeptText} {notForwarding}", PlanWait.Stops);
                 if (settings.MainAccountId != main.Id)
@@ -739,7 +764,7 @@ public sealed class SettlementForwarding(
                 var current = (await db.SettlementPools.FromSqlRaw(SettlementSql.LockPool, pool.Id).AsNoTracking().ToListAsync(cancellationToken)).Single();
                 if (current.Shortfall > 0m)
                     return new ForwardPlan(null, string.Format(CultureInfo.InvariantCulture, SettlementPlanner.ShortfallText,
-                        SettlementPlanner.Plain(current.Shortfall), current.Asset), PlanWait.Stops);
+                        Digits.Plain(current.Shortfall), current.Asset), PlanWait.Stops);
                 if (current.Available < amount + fee)
                     return new ForwardPlan(null, null, null);
                 var destination = (await db.SettlementDestinations.FromSqlRaw(LockDestination, choice.Destination.Id).ToListAsync(cancellationToken)).Single();
@@ -787,7 +812,7 @@ public sealed class SettlementForwarding(
                 await db.SaveChangesAsync(cancellationToken);
                 var network = NetworkName(choice.Route.Source);
                 var note = string.Format(CultureInfo.InvariantCulture, choice.IsProof ? ProofPlannedText : PlannedText,
-                               SettlementPlanner.Plain(amount), pool.Asset, network, SettlementPlanner.Plain(fee)) +
+                               Digits.Plain(amount), pool.Asset, network, Digits.Plain(fee)) +
                            (manual ? AwaitsApprovalText : "") +
                            (passedOver.Count > 0 ? " " + string.Join(" ", passedOver.Distinct()) : "");
                 await db.SettlementPools.Where(p => p.Id == pool.Id).ExecuteUpdateAsync(set => set
@@ -825,14 +850,21 @@ public sealed class SettlementForwarding(
     internal async Task<(SettlementStepData? Draft, string? Why)> WithdrawalAsync(SettlementRunData run, AccountData account, CancellationToken cancellationToken)
     {
         SettlementDestinationData? destination;
+        IReadOnlyList<AssetNetwork> catalogue;
         await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
+        {
             destination = await db.SettlementDestinations.AsNoTracking().FirstOrDefaultAsync(d => d.Id == run.DestinationId, cancellationToken);
-        if (destination is null)
-            return (null, DestinationGoneText);
-        var network = AccountService.ParseCatalogue(account.Catalogue)
+            if (destination is null)
+                return (null, DestinationGoneText);
+            catalogue = await catalogues.OfAsync(db, account.Id, cancellationToken);
+        }
+        var network = catalogue
             .FirstOrDefault(n => string.Equals(n.Asset, run.Asset, StringComparison.OrdinalIgnoreCase) && n.NetworkId == destination.NetworkId);
         if (network is not { WithdrawEnabled: true })
             return (null, string.Format(CultureInfo.InvariantCulture, NoNetworkText, run.Asset, destination.NetworkId));
+        // An address and a memo the exchange's API cannot name without doubt are not sent to.
+        if (ExchangeRegistry.Find(account.Exchange)?.WithdrawalDestinationProblem?.Invoke(destination.Address, destination.Memo) is { } problem)
+            return (null, problem);
         return (new SettlementStepData
         {
             Seq = 1,
@@ -864,7 +896,7 @@ public sealed class SettlementForwarding(
             string? notMain;
             await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
             {
-                settings = await SettlementSql.SettingsAsync(db, run.StoreId, share: false, cancellationToken);
+                settings = await SettlementSql.SettingsAsync(db, run, share: false, cancellationToken);
                 account = await db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == run.AccountId, cancellationToken);
                 if (account is null)
                     return new SendCheckResult(SettlementPlanner.AccountGoneText, null);
@@ -893,18 +925,16 @@ public sealed class SettlementForwarding(
 
             if (account.CatalogueAt is not { } readAt || DateTimeOffset.UtcNow - readAt > CatalogueServes)
             {
-                if (await accounts.RefreshCatalogueInBackgroundAsync(account.Id, cancellationToken) is { } failed)
+                if (await catalogueReader.ReadInBackgroundAsync(account.Id, cancellationToken) is { } failed)
                     throw new InvalidOperationException(string.Format(CultureInfo.InvariantCulture, CatalogueFailedText, failed));
-                await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-                account = await db.Accounts.AsNoTracking().FirstAsync(a => a.Id == run.AccountId, cancellationToken);
             }
-            var network = AccountService.ParseCatalogue(account.Catalogue)
+            var network = (await catalogues.OfAsync(account.Id, cancellationToken))
                 .FirstOrDefault(n => string.Equals(n.Asset, step.Asset, StringComparison.OrdinalIgnoreCase) && n.NetworkId == step.NetworkId);
             if (network is not { WithdrawEnabled: true, WithdrawFee: >= 0m })
                 return new SendCheckResult(string.Format(CultureInfo.InvariantCulture, NoNetworkText, step.Asset, step.NetworkId), null);
             if (network.WithdrawFee > (step.PlannedFee ?? 0m))
                 return new SendCheckResult(string.Format(CultureInfo.InvariantCulture, FeeRoseText, step.NetworkId,
-                    SettlementPlanner.Plain(network.WithdrawFee.Value), SettlementPlanner.Plain(step.PlannedFee ?? 0m)), null);
+                    Digits.Plain(network.WithdrawFee.Value), Digits.Plain(step.PlannedFee ?? 0m)), null);
             return new SendCheckResult(null, null);
         };
 
@@ -922,7 +952,7 @@ public sealed class SettlementForwarding(
         var account = await db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == run.AccountId, cancellationToken);
         if (account is null)
             return SettlementPlanner.AccountGoneText;
-        var settings = await SettlementSql.SettingsAsync(db, run.StoreId, share: false, cancellationToken);
+        var settings = await SettlementSql.SettingsAsync(db, run, share: false, cancellationToken);
         if (WhyNotForwarding(account, settings) is { } why)
             return why;
         var destination = await db.SettlementDestinations.AsNoTracking().FirstOrDefaultAsync(d => d.Id == run.DestinationId, cancellationToken);
@@ -930,14 +960,14 @@ public sealed class SettlementForwarding(
             return MainChangedText;
         if (WhyNotTaking(destination, run, settings) is { } notTaking)
             return notTaking;
-        var network = AccountService.ParseCatalogue(account.Catalogue)
+        var network = (await AccountCatalogues.ReadAsync(db, account.Id, cancellationToken))
             .FirstOrDefault(n => string.Equals(n.Asset, run.Asset, StringComparison.OrdinalIgnoreCase) && n.NetworkId == destination.NetworkId);
         var planned = run.ReservedAmount - run.Amount;
         if (network is not { WithdrawEnabled: true, WithdrawFee: >= 0m })
             return string.Format(CultureInfo.InvariantCulture, NoNetworkText, run.Asset, destination.NetworkId);
         if (network.WithdrawFee > planned)
             return string.Format(CultureInfo.InvariantCulture, FeeRoseText, destination.NetworkId,
-                SettlementPlanner.Plain(network.WithdrawFee.Value), SettlementPlanner.Plain(planned));
+                Digits.Plain(network.WithdrawFee.Value), Digits.Plain(planned));
         return null;
     }
 }

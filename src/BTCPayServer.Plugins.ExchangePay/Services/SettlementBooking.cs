@@ -1,5 +1,6 @@
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
+using ExchangePay.Core;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using ExchangePay.Core.Exchanges;
@@ -59,14 +60,57 @@ internal static class SettlementSql
         $"INSERT INTO \"{Schema}\".\"SettlementPauses\" (\"Id\", \"Scope\", \"Reason\", \"Detail\", \"CreatedAt\") " +
         "VALUES ({0}, {1}, {2}, {3}, now()) ON CONFLICT (\"Scope\", \"Reason\") WHERE \"LiftedAt\" IS NULL DO NOTHING";
 
-    /// <summary>The settlement settings of a store as they are stored; the defaults when nothing is.</summary>
-    public static async Task<SettlementSettings> SettingsAsync(ExchangePayDbContext db, string storeId, bool share, CancellationToken cancellationToken)
+    /// <summary>The settings of a store as they are stored; the defaults when nothing is.</summary>
+    /// <summary>
+    /// Takes up to an amount from what a pool has available, and says how much it took. What the pool does
+    /// not have is not taken, and never becomes a debt of the pool. The caller holds the pool's lock.
+    /// </summary>
+    public static async Task<decimal> TakeAsFarAsAvailableAsync(ExchangePayDbContext db, string poolId, decimal amount, CancellationToken cancellationToken)
     {
-        var json = (await db.Database.SqlQueryRaw<string>(share ? ShareStoreSettings : StoreSettings, storeId).ToListAsync(cancellationToken)).FirstOrDefault();
-        return (json is null ? new SettlementSettings() : ExchangePayStoreSettings.Parse(json).Settlement).Normalize();
+        var available = await db.SettlementPools.Where(p => p.Id == poolId).Select(p => p.Available).SingleAsync(cancellationToken);
+        var take = Math.Min(amount, available);
+        return take > 0m && await db.Database.ExecuteSqlRawAsync(TakeAvailable, [poolId, take], cancellationToken) == 1 ? take : 0m;
     }
 
-    /// <summary>The asset an account sells for: its own, otherwise the store's.</summary>
+    public static async Task<ExchangePayStoreSettings> StoreSettingsAsync(ExchangePayDbContext db, string storeId, bool share, CancellationToken cancellationToken)
+    {
+        var json = (await db.Database.SqlQueryRaw<string>(share ? ShareStoreSettings : StoreSettings, storeId).ToListAsync(cancellationToken)).FirstOrDefault();
+        return ExchangePayStoreSettings.Parse(json);
+    }
+
+    /// <summary>
+    /// The settlement settings of a store as they are stored; the defaults when nothing is. The store's own
+    /// values: what holds for one account is <see cref="SettingsAsync(ExchangePayDbContext, AccountData, bool, CancellationToken)"/>.
+    /// </summary>
+    public static async Task<SettlementSettings> SettingsAsync(ExchangePayDbContext db, string storeId, bool share, CancellationToken cancellationToken) =>
+        (await StoreSettingsAsync(db, storeId, share, cancellationToken)).Settlement;
+
+    /// <summary>
+    /// The settlement settings as they hold for one account: the store's values, over them the ones of the
+    /// account's exchange, over those the account's own.
+    /// </summary>
+    public static async Task<SettlementSettings> SettingsAsync(ExchangePayDbContext db, AccountData account, bool share, CancellationToken cancellationToken) =>
+        For(await StoreSettingsAsync(db, account.StoreId, share, cancellationToken), account);
+
+    /// <summary>The settlement settings as they hold for the account a run was planned for.</summary>
+    public static async Task<SettlementSettings> SettingsAsync(ExchangePayDbContext db, SettlementRunData run, bool share, CancellationToken cancellationToken) =>
+        For(await StoreSettingsAsync(db, run.StoreId, share, cancellationToken), run);
+
+    /// <summary>The settlement part of a store's settings as it holds for one account.</summary>
+    public static SettlementSettings For(ExchangePayStoreSettings store, AccountData account) =>
+        store.EffectiveFor(account.Exchange, account.Id).Settlement;
+
+    /// <summary>
+    /// The settlement part of a store's settings as it holds for the account of a run. The exchange is read
+    /// from the run's account key, so the values of the exchange hold also when the account row is gone.
+    /// </summary>
+    public static SettlementSettings For(ExchangePayStoreSettings store, SettlementRunData run) =>
+        store.EffectiveFor(AccountService.ExchangeOfKey(run.AccountKey), run.AccountId).Settlement;
+
+    /// <summary>
+    /// The asset an account sells for: its own, otherwise the one of <paramref name="settings"/>, which is
+    /// its exchange's where the settings are the ones that hold for the account, and the store's otherwise.
+    /// </summary>
     public static string TargetOf(AccountData account, SettlementSettings settings) =>
         (string.IsNullOrWhiteSpace(account.SettlementTarget) ? settings.TargetAsset : account.SettlementTarget).Trim().ToUpperInvariant();
 
@@ -127,8 +171,9 @@ public sealed class SettlementBooking(ILogger<SettlementBooking> logger) : ISett
         if (await db.SettlementEntries.AnyAsync(e => e.StepId == step.Id, cancellationToken))
             return;
 
-        // Read without a lock: the settings row comes before the run in the order of locks.
-        var settings = await SettlementSql.SettingsAsync(db, run.StoreId, share: false, cancellationToken);
+        // Read without a lock: the settings row comes before the run in the order of locks. The price guard
+        // is the one of the run's account.
+        var settings = await SettlementSql.SettingsAsync(db, run, share: false, cancellationToken);
         var now = await db.NowAsync(cancellationToken);
         var locked = (await db.SettlementRuns.FromSqlRaw(SettlementSql.LockRun, run.Id).ToListAsync(cancellationToken)).Single();
         var target = locked.TargetAsset ?? throw new InvalidOperationException($"Run {run.Id} has no target asset.");
@@ -187,16 +232,11 @@ public sealed class SettlementBooking(ILogger<SettlementBooking> logger) : ISett
                 locked.ReservedAmount -= taken;
             }
             if (feePool is not null && fee > taken)
-            {
-                var available = await db.SettlementPools.Where(p => p.Id == feePool).Select(p => p.Available).SingleAsync(cancellationToken);
-                var more = Math.Min(fee - taken, available);
-                if (more > 0m && await db.Database.ExecuteSqlRawAsync(SettlementSql.TakeAvailable, [feePool, more], cancellationToken) == 1)
-                    taken += more;
-            }
+                taken += await SettlementSql.TakeAsFarAsAvailableAsync(db, feePool, fee - taken, cancellationToken);
             if (feePool is not null && taken > 0m)
                 await db.Database.ExecuteSqlRawAsync(SettlementSql.AddStepEntry,
                     [feePool, nameof(SettlementEntryKind.Fee), -taken, step.Id,
-                        Note(givenBy, taken < fee ? $"fee {SettlementPlanner.Plain(fee)} {feeAsset}, {SettlementPlanner.Plain(taken)} of it booked" : ""), decisionId!], cancellationToken);
+                        Note(givenBy, taken < fee ? $"fee {Digits.Plain(fee)} {feeAsset}, {Digits.Plain(taken)} of it booked" : ""), decisionId!], cancellationToken);
         }
         locked.UpdatedAt = now;
         await db.SaveChangesAsync(cancellationToken);
@@ -282,16 +322,11 @@ public sealed class SettlementBooking(ILogger<SettlementBooking> logger) : ISett
                 if (fee < planned)
                     await db.Database.ExecuteSqlRawAsync(SettlementLedger.Credit, [locked.PoolId, planned - fee], cancellationToken);
                 else if (fee > planned)
-                {
-                    var available = await db.SettlementPools.Where(p => p.Id == locked.PoolId).Select(p => p.Available).SingleAsync(cancellationToken);
-                    var more = Math.Min(fee - planned, available);
-                    if (more > 0m && await db.Database.ExecuteSqlRawAsync(SettlementSql.TakeAvailable, [locked.PoolId, more], cancellationToken) == 1)
-                        booked += more;
-                }
+                    booked += await SettlementSql.TakeAsFarAsAvailableAsync(db, locked.PoolId, fee - planned, cancellationToken);
                 if (booked > 0m)
                     await db.Database.ExecuteSqlRawAsync(SettlementSql.AddStepEntry,
                         [locked.PoolId, nameof(SettlementEntryKind.WithdrawFee), -booked, step.Id,
-                            Note(givenBy, booked < fee ? $"fee {SettlementPlanner.Plain(fee)} {locked.Asset}, {SettlementPlanner.Plain(booked)} of it booked" : ""), decisionId!],
+                            Note(givenBy, booked < fee ? $"fee {Digits.Plain(fee)} {locked.Asset}, {Digits.Plain(booked)} of it booked" : ""), decisionId!],
                         cancellationToken);
             }
         }

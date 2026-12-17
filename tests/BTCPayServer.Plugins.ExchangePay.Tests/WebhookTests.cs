@@ -80,7 +80,7 @@ public sealed class WebhookTests(TestDatabase database) : IClassFixture<TestData
     {
         const string schema = ExchangePayConstants.DatabaseSchema;
         var parts = new List<string>();
-        foreach (var table in new[] { "Accounts", "Reservations", "Deposits", "AddressCache", "StoreSettings" })
+        foreach (var table in new[] { "Accounts", "AccountCatalogues", "Reservations", "Deposits", "AddressCache", "StoreSettings" })
             parts.Add(table + "=" + await database.ScalarAsync<string>(
                 $"SELECT coalesce(string_agg(xmin::text || '/' || ctid::text, ',' ORDER BY ctid), '') FROM \"{schema}\".\"{table}\""));
         return string.Join(";", parts);
@@ -113,7 +113,7 @@ public sealed class WebhookTests(TestDatabase database) : IClassFixture<TestData
         Assert.Equal(reads + 1, hook.Reads);
         Assert.Equal(0, await host.WatchAsync());
         // The history can lag the call, so it is read a second time.
-        host.Advance(PushHub.FollowUpDelay - TimeSpan.FromSeconds(1));
+        host.Advance(DepositFollowPolicy.FollowUpDelay - TimeSpan.FromSeconds(1));
         Assert.Equal(0, await host.WatchAsync());
         host.Advance(TimeSpan.FromSeconds(1));
         Assert.Equal(1, await host.WatchAsync());
@@ -136,7 +136,7 @@ public sealed class WebhookTests(TestDatabase database) : IClassFixture<TestData
         // Handling the call wrote nothing at all.
         Assert.Equal(before, await RowVersionsAsync());
         Assert.Equal(1, await host.WatchAsync());
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         Assert.Equal(1, await host.WatchAsync());
         Assert.Empty(await host.AllDepositsAsync());
         Assert.Empty(host.Payments.Payments);
@@ -179,7 +179,7 @@ public sealed class WebhookTests(TestDatabase database) : IClassFixture<TestData
 
         Assert.Equal(new WebhookAnswer(200, null, null), answer);
         Assert.Equal(0, await host.WatchAsync());
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         Assert.Equal(0, await host.WatchAsync());
         Assert.Equal(reads, hook.Reads);
     }
@@ -197,7 +197,7 @@ public sealed class WebhookTests(TestDatabase database) : IClassFixture<TestData
 
         Assert.Equal(1, await host.WatchAsync());
         Assert.Equal(0, await host.WatchAsync());
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         Assert.Equal(1, await host.WatchAsync());
         Assert.Equal(0, await host.WatchAsync());
         Assert.Equal(reads + 2, hook.Reads);
@@ -225,13 +225,13 @@ public sealed class WebhookTests(TestDatabase database) : IClassFixture<TestData
         await using var host = await TestHost.CreateAsync(database);
         var hook = await HookAsync(host);
         await host.ReserveAsync(Store, "inv-1");
-        await host.Accounts.MarkErrorAsync(hook.Id, "Invalid API-key.", true);
+        await host.AccountMarks.MarkErrorAsync(hook.Id, "Invalid API-key.", true);
         var reads = hook.Reads;
 
         await host.Webhooks.HandleAsync(hook.Id, hook.Token, Signed(hook.Secret, DepositCall));
 
         Assert.Equal(0, await host.WatchAsync());
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         Assert.Equal(0, await host.WatchAsync());
         Assert.Equal(reads, hook.Reads);
     }
@@ -280,7 +280,7 @@ public sealed class WebhookTests(TestDatabase database) : IClassFixture<TestData
         Assert.Equal(unknown, answer);
         Assert.Equal(before, await RowVersionsAsync());
         Assert.Equal(0, await host.WatchAsync());
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         Assert.Equal(0, await host.WatchAsync());
         Assert.Equal(reads, hook.Reads);
         Assert.Empty(host.Logs.Of<WebhookService>());
@@ -365,7 +365,7 @@ public sealed class WebhookTests(TestDatabase database) : IClassFixture<TestData
         Assert.Equal(new WebhookAnswer(401, null, null), unsigned);
         Assert.Equal(new WebhookAnswer(401, null, null), wrongMethod);
         Assert.Equal(0, await host.WatchAsync());
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         Assert.Equal(0, await host.WatchAsync());
         Assert.Equal(reads, mine.Reads);
     }
@@ -646,7 +646,7 @@ public sealed class WebhookTests(TestDatabase database) : IClassFixture<TestData
         Assert.Equal(401, unsigned.StatusCode);
         Assert.Equal(before, await RowVersionsAsync());
         await host.WatchAsync();
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         await host.WatchAsync();
         Assert.Empty(await host.AllDepositsAsync());
         Assert.Empty(host.Payments.Payments);
@@ -698,7 +698,7 @@ public sealed class WebhookTests(TestDatabase database) : IClassFixture<TestData
         await controller.ReceiveAt(hook.Id, renewed!);
         await controller.ReceiveAt(hook.Id, "guessed-token-66bb");
         await host.WatchAsync();
-        host.Advance(PushHub.FollowUpDelay);
+        host.Advance(DepositFollowPolicy.FollowUpDelay);
         await host.WatchAsync();
         Assert.Equal("inv-1", host.Payments.Single().InvoiceId);
 
@@ -971,6 +971,8 @@ public sealed class WebhookTests(TestDatabase database) : IClassFixture<TestData
             builder.WebHost.UseUrls("http://127.0.0.1:0");
             builder.Services.AddSingleton(host.Webhooks);
             builder.Services.AddSingleton(new WebhookRateLimit(limitTime ?? TimeProvider.System));
+            // The endpoint asks it before anything else; the host's own, so that a test can begin a removal.
+            builder.Services.AddSingleton(host.Get<RemovalState>());
             builder.Services.AddControllers().ConfigureApplicationPartManager(parts =>
             {
                 parts.ApplicationParts.Clear();
@@ -1164,6 +1166,26 @@ public sealed class WebhookTests(TestDatabase database) : IClassFixture<TestData
         Assert.Equal(404, inPieces);
         Assert.Equal(404, unsent);
         Assert.Equal(0, served.BodyBytesRead);
+        Assert.Empty(served.Failures);
+    }
+
+    [Fact]
+    public async Task Behind_a_real_server_every_call_is_answered_not_found_once_the_plugin_s_data_is_being_removed()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var hook = await HookAsync(host);
+        await using var served = await Served.StartAsync(host);
+        var before = await served.AnswerAsync(hook.Id, hook.Token, "Content-Length: 0");
+
+        host.Get<RemovalState>().Begin();
+        var after = await served.AnswerAsync(hook.Id, hook.Token, "Content-Length: 0");
+        var unknown = await served.AnswerAsync("no-such-account", hook.Token, "Content-Length: 0");
+
+        // Before, the call got as far as its signature. Now the address answers like one that never was.
+        Assert.StartsWith("HTTP/1.1 401 ", before);
+        Assert.Equal("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\nServer: Kestrel\r\n\r\n", after);
+        Assert.Equal(after, unknown);
+        Assert.Equal(0, host.Get<RemovalState>().AtWork);
         Assert.Empty(served.Failures);
     }
 
@@ -1400,60 +1422,98 @@ public sealed class WebhookTests(TestDatabase database) : IClassFixture<TestData
         var limit = new WebhookRateLimit(time);
         Assert.Equal(256, WebhookRateLimit.MaxCallers);
 
-        // Ten thousand callers at once: there is a place for the first two hundred and fifty-six.
-        Assert.Equal(256, Enumerable.Range(0, 10_000).Count(n => limit.Admits(CallerNo(n))));
-        Assert.Equal(256, limit.Callers);
-        // Who has a place is served on within its own limit while the others are turned away.
-        Assert.True(limit.Admits(CallerNo(0)));
-        Assert.True(limit.Admits(CallerNo(255)));
-        Assert.False(limit.Admits(CallerNo(256)));
-        Assert.False(limit.Admits(CallerNo(20_000)));
+        // Ten thousand callers at once: each is let in, and the table holds two hundred and fifty-six of them.
+        Assert.Equal(10_000, Enumerable.Range(0, 10_000).Count(n => limit.Admits(CallerNo(n))));
         Assert.Equal(256, limit.Callers);
 
         // A place is free when its caller's count is gone, a fifth of a second after a single call.
         time.Pass(199);
-        Assert.False(limit.Admits(CallerNo(20_000)));
-        time.Pass(1);
         Assert.True(limit.Admits(CallerNo(20_000)));
-        // Everybody who called once has left, the two who called twice have not.
-        Assert.Equal(3, limit.Callers);
+        Assert.Equal(256, limit.Callers);
+        time.Pass(1);
+        Assert.True(limit.Admits(CallerNo(20_001)));
+        // Everybody who called once before has left; the two who came since have not.
+        Assert.Equal(2, limit.Callers);
 
         // And so on, however often the table fills up and empties.
         for (var round = 1; round <= 5; round++)
         {
             time.Pass(1000);
-            Assert.Equal(256, Enumerable.Range(0, 10_000).Count(n => limit.Admits(CallerNo(round * 30_000 + n))));
+            Assert.Equal(2_000, Enumerable.Range(0, 2_000).Count(n => limit.Admits(CallerNo(round * 30_000 + n))));
             Assert.Equal(256, limit.Callers);
         }
     }
 
     [Fact]
-    public void A_caller_keeps_its_place_and_its_count_for_as_long_as_the_count_lasts()
+    public void When_every_place_is_taken_a_newcomer_gets_the_place_of_the_caller_whose_count_ends_first()
     {
         var time = new Ticking();
         var limit = new WebhookRateLimit(time);
+        // Strangers from two hundred and fifty-six addresses call fifty times each: every place is taken,
+        // and none of their counts is gone for ten seconds.
         for (var n = 0; n < 256; n++)
-            Assert.True(limit.Admits(CallerNo(n)));
-
-        // Everybody calls once more a little later, so nobody's count is gone when the first call is forgotten.
-        time.Pass(100);
-        for (var n = 0; n < 256; n++)
-            Assert.True(limit.Admits(CallerNo(n)));
-        time.Pass(150);
-        Assert.False(limit.Admits(CallerNo(1000)));
-        Assert.Equal(256, limit.Callers);
-
-        // Half of them call a third time. The places of the other half go to newcomers when their counts
-        // are gone, and no other place does.
+            Assert.Equal(50, Enumerable.Range(0, 50).Count(_ => limit.Admits(CallerNo(n))));
+        // Half of them call ten times more.
         for (var n = 0; n < 128; n++)
-            Assert.True(limit.Admits(CallerNo(n)));
-        time.Pass(149);
-        Assert.False(limit.Admits(CallerNo(1000)));
-        time.Pass(1);
-        Assert.Equal(128, Enumerable.Range(1000, 500).Count(n => limit.Admits(CallerNo(n))));
+            Assert.Equal(10, Enumerable.Range(0, 10).Count(_ => limit.Admits(CallerNo(n))));
         Assert.Equal(256, limit.Callers);
-        // Who stayed was counted on: the last of its three calls is still held against it.
-        Assert.Equal(99, Enumerable.Range(0, 150).Count(_ => limit.Admits(CallerNo(0))));
+
+        // The caller the address is there for is let in at once, and again, within its own limit.
+        time.Pass(50);
+        Assert.Equal(100, Enumerable.Range(0, 150).Count(_ => limit.Admits(CallerNo(1000))));
+        Assert.Equal(256, limit.Callers);
+
+        // It took the place of one who had called the least. Who called more kept place and count: of
+        // their hundred at once, forty are left to each.
+        for (var n = 0; n < 128; n++)
+            Assert.Equal(40, Enumerable.Range(0, 60).Count(_ => limit.Admits(CallerNo(n))));
+        Assert.Equal(256, limit.Callers);
+        // More newcomers, one after the other: each gets the place of whoever's count ends first, and
+        // from the second on that is the newcomer before it.
+        for (var n = 2000; n < 2128; n++)
+            Assert.True(limit.Admits(CallerNo(n)));
+        Assert.Equal(256, limit.Callers);
+        // Nobody who called more lost a place: each is still at its limit.
+        for (var n = 0; n < 128; n++)
+            Assert.False(limit.Admits(CallerNo(n)));
+        // The caller the address is there for kept its place too, and its count.
+        Assert.False(limit.Admits(CallerNo(1000)));
+        time.Pass(200);
+        Assert.True(limit.Admits(CallerNo(1000)));
+        Assert.False(limit.Admits(CallerNo(1000)));
+    }
+
+    [Fact]
+    public void All_callers_together_have_a_limit_of_their_own()
+    {
+        var time = new Ticking();
+        var limit = new WebhookRateLimit(time);
+        Assert.Equal((25_600, 1_280), (WebhookRateLimit.BurstOfAll, WebhookRateLimit.PerSecondOfAll));
+
+        // Forty thousand addresses call once each, at the same moment: what a full table of callers at
+        // their limits could ask for is let in, and no more.
+        Assert.Equal(25_600, Enumerable.Range(0, 40_000).Count(n => limit.Admits(CallerNo(n))));
+        Assert.Equal(256, limit.Callers);
+        // Then nobody is let in, with a place or without one ...
+        Assert.False(limit.Admits(CallerNo(25_599)));
+        Assert.False(limit.Admits(CallerNo(50_000)));
+        Assert.Equal(256, limit.Callers);
+        // ... until time has passed: one thousand two hundred and eighty calls a second for all together.
+        time.Pass(1000);
+        Assert.Equal(1_280, Enumerable.Range(60_000, 5_000).Count(n => limit.Admits(CallerNo(n))));
+        time.Pass(250);
+        Assert.Equal(320, Enumerable.Range(70_000, 5_000).Count(n => limit.Admits(CallerNo(n))));
+
+        // A call that is refused counts for nothing: of two thousand calls a second for a minute, a
+        // minute's calls get in.
+        var let = 0;
+        for (var i = 0; i < 6000; i++)
+        {
+            time.Pass(10);
+            let += Enumerable.Range(0, 20).Count(k => limit.Admits(CallerNo(100_000 + i * 20 + k)));
+        }
+        Assert.Equal(60 * 1_280, let);
+        Assert.Equal(256, limit.Callers);
     }
 
     [Fact]

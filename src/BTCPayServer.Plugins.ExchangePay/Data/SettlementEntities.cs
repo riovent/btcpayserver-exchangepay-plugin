@@ -199,6 +199,12 @@ public class SettlementRunData
     public decimal? ExpectedArrival { get; set; }
     public ArrivalState ArrivalState { get; set; }
     /// <summary>
+    /// True while the run is a transfer to a main account whose arrival nobody awaits yet. The database
+    /// computes it from the kind and the arrival state whenever the row is written, so it cannot fall
+    /// behind them, and it is never set from here.
+    /// </summary>
+    public bool NotAwaited { get; private set; }
+    /// <summary>
     /// The main account's own id of the deposit that was taken as this run's arrival. The database lets
     /// one deposit at a destination be the arrival of one run only.
     /// </summary>
@@ -249,6 +255,12 @@ public class SettlementStepData
     public string? TxId { get; set; }
     /// <summary>The balance of the wallet the step takes from, read just before sending.</summary>
     public decimal? BalanceBefore { get; set; }
+    /// <summary>
+    /// The database's time right before the exchange was asked for <see cref="BalanceBefore"/>: what was
+    /// credited to the account before it is in that balance. Null when the balance was not read, and for
+    /// a request sent before this time was kept.
+    /// </summary>
+    public DateTimeOffset? BalanceBeforeAt { get; set; }
     /// <summary>
     /// For a sale: the best bid of the exchange's public ticker read just before it was sent (the second
     /// check of the price guard). The third check compares the price the sale got with it.
@@ -308,6 +320,8 @@ public class DecisionData
     public string? RunId { get; set; }
     public string? StepId { get; set; }
     public string? PayoutWithdrawalId { get; set; }
+    /// <summary>The entry of a gift card the decision is about.</summary>
+    public string? GiftCardId { get; set; }
     public string? AccountId { get; set; }
     public string? PoolId { get; set; }
     public string? DestinationId { get; set; }
@@ -320,8 +334,13 @@ public class DecisionData
 /// <summary>A stop for one store or one exchange account. At most one open pause per scope and reason.</summary>
 public class SettlementPauseData
 {
+    private const string AccountPrefix = "account:";
+
     /// <summary>The scope of a pause that stops one exchange account, in every store that connected it.</summary>
-    public static string AccountScope(string accountKey) => $"account:{accountKey}";
+    public static string AccountScope(string accountKey) => AccountPrefix + accountKey;
+    /// <summary>The exchange account a scope stops, or null when it is the scope of a store.</summary>
+    public static string? AccountKeyOf(string scope) =>
+        scope.StartsWith(AccountPrefix, StringComparison.Ordinal) ? scope[AccountPrefix.Length..] : null;
     /// <summary>The scope of a pause that stops one store.</summary>
     public static string StoreScope(string storeId) => $"store:{storeId}";
 
@@ -391,8 +410,16 @@ public class PayoutWithdrawalData
     public string? ExternalId { get; set; }
     public string? RawStatus { get; set; }
     public string? TxId { get; set; }
+    /// <summary>The fee the exchange reports for the withdrawal, when it reports one.</summary>
     public decimal? Fee { get; set; }
+    /// <summary>
+    /// The amount the exchange lists for the withdrawal once it completed, when it lists one. Whether the
+    /// fee is part of that figure is the exchange's own way of counting, so the row is held against both.
+    /// </summary>
+    public decimal? ReportedAmount { get; set; }
     public decimal? BalanceBefore { get; set; }
+    /// <summary>The database's time right before the exchange was asked for <see cref="BalanceBefore"/>. Null as for a step.</summary>
+    public DateTimeOffset? BalanceBeforeAt { get; set; }
     public DateTimeOffset? RequestedAt { get; set; }
     public DateTimeOffset? AnsweredAt { get; set; }
     public DateTimeOffset? LookupUntil { get; set; }
@@ -404,6 +431,11 @@ public class PayoutWithdrawalData
     public string? DecisionId { get; set; }
     /// <summary>Set when a person has seen a difference that cannot be repaired.</summary>
     public DateTimeOffset? NotedAt { get; set; }
+    /// <summary>
+    /// True while the row shows a difference nobody noted. The database computes it from the row's other
+    /// columns whenever the row is written, so it cannot fall behind them, and it is never set from here.
+    /// </summary>
+    public bool Unnoted { get; private set; }
     /// <summary>The user who pressed Send.</summary>
     public string StartedBy { get; set; } = null!;
     public string? LeaseOwner { get; set; }

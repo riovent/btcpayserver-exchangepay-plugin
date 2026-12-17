@@ -86,6 +86,11 @@ public sealed class DepositRowViewModel
     public string? RawStatus { get; init; }
     public bool IsInternal { get; init; }
     public string? TxId { get; init; }
+    /// <summary>
+    /// Where the transaction can be looked at on its network. Null when the id is not one of a network's
+    /// transactions, as with a transfer inside the exchange, or the store has no address for the network.
+    /// </summary>
+    public string? TxLink { get; init; }
     public string? Address { get; init; }
     public string? Memo { get; init; }
     public string? Sender { get; init; }
@@ -126,9 +131,11 @@ public sealed class DepositRowViewModel
     public bool PaymentOutOfLine { get; init; }
 
     /// <param name="outlook">Null for a page that says nothing about what the deposit waits for.</param>
+    /// <param name="names">What the store calls its networks. Null for the names that come with the plugin.</param>
     public static DepositRowViewModel From(DepositData deposit, IReadOnlyDictionary<string, AccountView> accountsByKey,
-        DepositOutlook? outlook = null)
+        DepositOutlook? outlook = null, NameBook? names = null)
     {
+        names ??= NameBook.BuiltIn;
         accountsByKey.TryGetValue(deposit.AccountKey, out var account);
         var exchangeId = deposit.AccountKey.Split(':')[0];
         return new DepositRowViewModel
@@ -140,11 +147,12 @@ public sealed class DepositRowViewModel
             AccountId = account?.Id,
             Asset = deposit.Asset,
             Amount = deposit.Amount,
-            NetworkName = deposit.NetworkId is { } networkId ? NetworkCatalog.DisplayName(networkId, deposit.Chain) : deposit.Chain,
+            NetworkName = deposit.NetworkId is { } networkId ? names.Network(networkId, deposit.Chain) : deposit.Chain,
             State = deposit.State,
             RawStatus = string.IsNullOrWhiteSpace(deposit.RawStatus) ? null : deposit.RawStatus,
             IsInternal = deposit.IsInternal,
             TxId = deposit.TxId,
+            TxLink = deposit.IsInternal ? null : names.TxLink(deposit.NetworkId, deposit.TxId),
             Address = deposit.Address,
             Memo = deposit.Memo,
             Sender = deposit.Sender,
@@ -187,6 +195,11 @@ public sealed class DepositsViewModel : BasePagingViewModel
     /// <summary>One of <see cref="DepositLists"/>.</summary>
     public required string Show { get; init; }
     public List<DepositRowViewModel> Deposits { get; init; } = [];
+    /// <summary>
+    /// The page is the last one the list pages to (<see cref="ListPagerViewModel.Reach"/>), and deposits
+    /// older than its rows exist. Such a page has no <see cref="BasePagingViewModel.Total"/>.
+    /// </summary>
+    public bool AtReach { get; init; }
     // The five counts are of the whole lists, whatever the page is narrowed to: they say where work waits.
     public int OpenCount { get; init; }
     public int AsideCount { get; init; }
@@ -196,7 +209,9 @@ public sealed class DepositsViewModel : BasePagingViewModel
     /// <summary>How many of the deposits with an invoice wait for a read of their account.</summary>
     public int UnfinishedCount { get; init; }
 
-    public override int CurrentPageCount => Deposits.Count;
+    // BTCPay Server's pager offers "Next" after a full page that has no total. The last page the list
+    // leads to is such a page, and nothing follows it.
+    public override int CurrentPageCount => AtReach ? 0 : Deposits.Count;
 
     /// <summary>
     /// True for the two lists whose rows say what the server still does by itself about the deposit
@@ -323,4 +338,15 @@ public sealed class AssignDepositViewModel
     public decimal? Price { get; init; }
     public string? Currency { get; init; }
     public DateTimeOffset? CreatedAt { get; init; }
+
+    /// <summary>Said when a confirmation does not carry what this page shows now.</summary>
+    public const string ChangedText =
+        "The deposit or the invoice is not as the page you confirmed showed it, so nothing was credited. " +
+        "This page shows both as they are now.";
+
+    /// <summary>
+    /// What this page shows that the decision rests on, the deposit's amount and how the invoice stands,
+    /// as the form that confirms posts it back.
+    /// </summary>
+    public string Shown => Digits.Plain(Deposit.Amount) + " " + Stage;
 }

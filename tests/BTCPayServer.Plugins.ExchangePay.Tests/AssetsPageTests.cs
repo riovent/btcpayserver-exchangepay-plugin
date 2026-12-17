@@ -25,7 +25,7 @@ public sealed class AssetsPageTests(TestDatabase database) : IClassFixture<TestD
     private static Page Open(TestHost host, StoreData? store = null)
     {
         store = host.Stores.Put(store ?? new StoreData { Id = Store, StoreName = "Test store" });
-        var controller = Pages.Arm(new UIExchangePayAssetsController(host.Assets, host.Accounts, host.Stores, new PlainLocalizer()), store.Id, store);
+        var controller = Pages.Arm(new UIExchangePayAssetsController(host.Assets, host.Accounts, host.Stores, host.Names, new PlainLocalizer()), store.Id, store);
         return new Page(controller, store, host.Stores);
     }
 
@@ -68,7 +68,7 @@ public sealed class AssetsPageTests(TestDatabase database) : IClassFixture<TestD
             configure: e => e.Offer("BTC", "bitcoin").Offer("BTC", "lightning").Offer("USDT", "tron").Offer("SOL", "solana", depositEnabled: false));
         await host.AddAccountAsync(Store, "bybit", enabled: false, configure: e => e.Offer("ETH", "ethereum"));
         var refused = await host.AddAccountAsync(Store, "kucoin", configure: e => e.Offer("XRP", "ripple"));
-        await host.Accounts.MarkErrorAsync(refused.Id, "The key was refused.", true);
+        await host.AccountMarks.MarkErrorAsync(refused.Id, "The key was refused.", true);
         await host.AddAccountAsync(Other, configure: e => e.Offer("LTC", "litecoin"));
 
         var model = Pages.Model<AssetsViewModel>(await Open(host).Controller.Assets());

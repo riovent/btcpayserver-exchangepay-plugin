@@ -13,6 +13,7 @@ namespace BTCPayServer.Plugins.ExchangePay.Controllers;
 /// then the content. A caller over its limit costs a count and nothing else, and a caller without the
 /// address of an account is answered before a byte of its body is read.
 /// </remarks>
+[StopsWithRemoval]
 [AllowAnonymous]
 public sealed class ExchangePayWebhookController(WebhookService webhooks, WebhookRateLimit limit) : Controller
 {

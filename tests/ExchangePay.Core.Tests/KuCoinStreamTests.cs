@@ -227,4 +227,94 @@ public class KuCoinStreamTests
         Assert.DoesNotContain("secret456", client.LastError);
         Assert.DoesNotContain("pass789", client.LastError);
     }
+
+    // ---- Where the token is sent ------------------------------------------------------------------
+
+    private static string Servers(params string[] endpoints) => JsonSerializer.Serialize(new
+    {
+        code = "200000",
+        data = new
+        {
+            token = "2neAiuYvAU61ZD+XAN/Mg==",
+            instanceServers = endpoints.Select(endpoint => new { endpoint, encrypt = true, protocol = "websocket", pingInterval = 18000, pingTimeout = 10000 })
+        }
+    });
+
+    private static async Task<Uri> ConnectedToAsync(string tokenAnswer, string? region = null)
+    {
+        var http = new FakeHttp().On("/api/v1/bullet-private", tokenAnswer);
+        var connector = new FakeConnector();
+        connector.Add("""{"id":"c1","type":"welcome"}""", $$"""{"id":"{{Now.ToUnixTimeMilliseconds()}}","type":"ack"}""");
+        var client = Create(connector, http, region);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await client.RunAsync(_ =>
+        {
+            cts.Cancel();
+            return ValueTask.CompletedTask;
+        }, cts.Token);
+        return Assert.Single(connector.Uris);
+    }
+
+    /// <summary>
+    /// The server of a connection is the one address that is no constant of this library: KuCoin names it
+    /// in the answer that holds the token, and the token travels in the address. A name that is not under
+    /// the region's own domain is left aside, and the token goes to the region's own address.
+    /// </summary>
+    [Theory]
+    [InlineData("wss://ws-api-spot.kucoin.com.example.test/")]
+    [InlineData("wss://kucoin.com.example.test/")]
+    [InlineData("wss://examplekucoin.com/")]
+    [InlineData("wss://com/")]
+    [InlineData("wss://ws-api-spot.kucoin.tr/")]
+    [InlineData("wss://203.0.113.7/")]
+    [InlineData("wss://ws-api-spot.kucoin.com:8443/")]
+    [InlineData("wss://someone@ws-api-spot.kucoin.com/")]
+    [InlineData("wss://someone:word@ws-api-spot.kucoin.com/")]
+    [InlineData("ws://ws-api-spot.kucoin.com/")]
+    [InlineData("https://ws-api-spot.kucoin.com/")]
+    [InlineData("//ws-api-spot.kucoin.com/")]
+    [InlineData("not an address")]
+    [InlineData("")]
+    public async Task The_token_is_only_sent_to_a_server_under_the_region_s_own_domain(string named)
+    {
+        var uri = await ConnectedToAsync(Servers(named));
+
+        Assert.Equal("wss", uri.Scheme);
+        Assert.Equal("ws-api-spot.kucoin.com", uri.Host);
+        Assert.Equal(443, uri.Port);
+        Assert.Equal("", uri.UserInfo);
+        Assert.Equal("2neAiuYvAU61ZD+XAN/Mg==", System.Web.HttpUtility.ParseQueryString(uri.Query)["token"]);
+    }
+
+    [Theory]
+    [InlineData("wss://ws-api-spot.kucoin.com/endpoint", null, "ws-api-spot.kucoin.com", "/endpoint")]
+    [InlineData("wss://ws-push-7.kucoin.com/", null, "ws-push-7.kucoin.com", "/")]
+    [InlineData("wss://a.b.kucoin.com/", null, "a.b.kucoin.com", "/")]
+    [InlineData("wss://WS-Push.KuCoin.com:443/", null, "ws-push.kucoin.com", "/")]
+    [InlineData("wss://ws-push-7.kucoin.tr/", "tr", "ws-push-7.kucoin.tr", "/")]
+    public async Task A_server_under_the_region_s_own_domain_is_used_as_KuCoin_names_it(string named, string? region, string host, string path)
+    {
+        var uri = await ConnectedToAsync(Servers(named), region);
+
+        Assert.Equal(host, uri.Host);
+        Assert.Equal(path, uri.AbsolutePath);
+        Assert.Equal(443, uri.Port);
+    }
+
+    [Fact]
+    public async Task Of_several_named_servers_the_first_under_the_region_s_own_domain_is_used()
+    {
+        var uri = await ConnectedToAsync(Servers("wss://ws.example.test/", "wss://ws-push-2.kucoin.com/", "wss://ws-push-3.kucoin.com/"));
+
+        Assert.Equal("ws-push-2.kucoin.com", uri.Host);
+    }
+
+    [Fact]
+    public async Task Without_a_named_server_the_region_s_own_address_is_used()
+    {
+        var uri = await ConnectedToAsync("""{"code":"200000","data":{"token":"2neAiuYvAU61ZD+XAN/Mg=="}}""");
+
+        Assert.Equal("ws-api-spot.kucoin.com", uri.Host);
+    }
 }

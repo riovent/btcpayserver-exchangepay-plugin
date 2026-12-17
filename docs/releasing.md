@@ -152,6 +152,7 @@ for an approval of its own. It has the directory's token and not the key. Its ca
 4. It compares the commit the directory built with the commit this run built and signed for. The
    manifest hash covers six values of the manifest and not the code, so a build of another commit
    with the same version would pass the directory's own check. This comparison is what stops it.
+   Only the whole id counts: the job also stops when the directory names the commit in part.
 5. It makes sure the build is the one the release will release. The directory releases a version,
    not a build: a finished build becomes the pre-release of the version in its manifest, and the
    build's answer says so. The job stops when the directory built another version, when the build
@@ -174,6 +175,7 @@ Where the job stops, and what is at the directory then:
 | the build fails | a failed build | read the build's log on its page |
 | the build does not finish in time | the build goes on | when it has finished, check the commit its page shows and release it by hand (step 6) |
 | the directory built another commit | a finished build, not released | do not release it; run the workflow on the commit that is to be released |
+| the directory names the commit it built in part | a finished build, not released | compare the commit on the build's page with the run's commit, whole, then release by hand (step 6); "Never tried" below |
 | the directory built another version | a finished build, not released | do not release it; the ref the directory built is not the one this run signed for |
 | the build did not become its version's build | a finished build that no version points at | the version is released at the directory already (it never replaces a released version: raise the version), or the entry does not own the plugin's identifier |
 | the directory refuses the release | a finished build, not released | "If the directory refuses the signature" below |
@@ -216,6 +218,8 @@ Still to be seen at the first real run:
 - that the directory can build this repository at all: that it reads the ref it is given and gets
   what the plugin's project needs to build
 - that the manifest hash the workflow computes is the directory's; the first real build shows it
+- that `buildInfo.gitCommit` holds the whole id of the commit and not its first characters: the
+  script takes nothing shorter, so a directory that shortens it stops the job before the release
 
 The script stops at the first answer that does not fit and names the fields that answer has, so a
 wrong value costs one run and releases nothing. Correct the value in the block, and this list.

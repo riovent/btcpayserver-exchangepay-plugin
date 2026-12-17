@@ -10,6 +10,7 @@ using ExchangePay.Core.Catalog;
 using ExchangePay.Core.Exchanges;
 using ExchangePay.Core.Reservations;
 using Microsoft.Extensions.Logging;
+using Newtonsoft.Json.Linq;
 using InvoiceStatus = BTCPayServer.Client.Models.InvoiceStatus;
 
 namespace BTCPayServer.Plugins.ExchangePay.Payments;
@@ -47,6 +48,7 @@ public sealed class ExchangePayPromptService(
     ExchangePayAssets assets,
     AccountService accounts,
     StoreSettingsService storeSettings,
+    StoreNames names,
     ReservationService reservations,
     InvoiceRepository invoices,
     StoreRepository stores,
@@ -54,15 +56,46 @@ public sealed class ExchangePayPromptService(
     TimeProvider time,
     ILogger<ExchangePayPromptService> logger)
 {
+    /// <summary>What a payer reads when the checkout page asked too often, whichever limit said so.</summary>
+    public const string TooManyRequestsText = "Too many requests. Please wait a moment and try again.";
+
     private readonly KeyedLock _invoiceLocks = new();
 
-    /// <summary>The networks a payer can pick for an asset in a store right now. Reads no exchange.</summary>
+    /// <summary>
+    /// The networks a payer can pick for an asset in a store right now, under the names the store shows.
+    /// Reads no exchange.
+    /// </summary>
     public async Task<IReadOnlyList<PromptNetwork>> ListNetworksAsync(string storeId, string asset, ExchangePayAssetConfig config,
         CancellationToken cancellationToken = default)
     {
-        var receiving = await accounts.GetReceivingAccountsAsync(storeId, cancellationToken);
-        return NetworkOptions.List(receiving.Select(a => AccountService.ParseCatalogue(a.Catalogue)), asset, config);
+        var receiving = await accounts.GetReceivingCataloguesAsync(storeId, cancellationToken);
+        var book = await names.GetAsync(storeId, cancellationToken);
+        return NetworkOptions.List(receiving, asset, config, book);
     }
+
+    /// <summary>What the store calls an asset right now: its owner's name, else what its exchange accounts call it.</summary>
+    public async Task<string> AssetNameAsync(string storeId, AssetDefinition asset, CancellationToken cancellationToken = default) =>
+        (await names.GetAsync(storeId, cancellationToken)).Asset(asset.Code);
+
+    /// <summary>The exchanges whose gift cards the store takes right now. Reads no exchange.</summary>
+    public Task<IReadOnlyList<string>> GiftCardsAsync(string storeId, CancellationToken cancellationToken = default) =>
+        accounts.GiftCardExchangesAsync(storeId, cancellationToken);
+
+    /// <summary>
+    /// Writes into a prompt which gift cards its checkout offers. They are read once, when the prompt is
+    /// made, like its networks: the page of an invoice is drawn without a read of the store's accounts.
+    /// </summary>
+    public static void OfferGiftCards(PaymentPrompt prompt, IReadOnlyList<string> exchanges)
+    {
+        var details = ExchangePayJson.ParsePromptDetails(prompt.Details);
+        details.GiftCards = exchanges.Count == 0 ? null : exchanges.ToList();
+        prompt.Details = ExchangePayJson.ToToken(details);
+    }
+
+    // Whatever writes a prompt's details anew keeps the gift cards it offered: a pick of a network, a
+    // change of it and a renewal are not the moment the store's accounts are read for them.
+    private static List<string>? GiftCardsOf(PaymentPrompt prompt) =>
+        prompt.Details is JObject ? ExchangePayJson.ParsePromptDetails(prompt.Details).GiftCards : null;
 
     /// <summary>The decimals of a prompt: coarse when payments are told apart by their amount.</summary>
     public static int DivisibilityFor(AssetDefinition asset, MatchMode mode) =>
@@ -85,8 +118,9 @@ public sealed class ExchangePayPromptService(
     /// Reserves an account for the invoice on a network and, when that worked, puts address and amount into
     /// the prompt. The prompt is not saved here.
     /// </summary>
+    /// <param name="assetName">What the store calls the asset, to be kept with the prompt.</param>
     public async Task<ReserveResult> ReserveAsync(InvoiceEntity invoice, PaymentPrompt prompt, AssetDefinition asset, string networkId,
-        ExchangePayAssetConfig config, ExchangePayStoreSettings settings, IReadOnlyList<PromptNetwork> networks, bool renewal,
+        ExchangePayAssetConfig config, ExchangePayStoreSettings settings, IReadOnlyList<PromptNetwork> networks, string? assetName, bool renewal,
         CancellationToken cancellationToken = default)
     {
         var exact = settings.Mode == MatchMode.ExactAmount;
@@ -112,13 +146,13 @@ public sealed class ExchangePayPromptService(
             Renewal = renewal
         }, cancellationToken);
         if (result.Reservation is { } reservation)
-            Apply(prompt, asset, reservation, result.Account, networks);
+            Apply(prompt, asset, reservation, result.Account, networks, assetName);
         return result;
     }
 
     /// <summary>Writes a reservation into a prompt: destination, tweak fee and details.</summary>
     public static void Apply(PaymentPrompt prompt, AssetDefinition asset, Data.ReservationData reservation, Data.AccountData? account,
-        IReadOnlyList<PromptNetwork> networks)
+        IReadOnlyList<PromptNetwork> networks, string? assetName = null)
     {
         prompt.Currency = asset.Code;
         prompt.Divisibility = DivisibilityFor(asset, reservation.Mode);
@@ -134,6 +168,7 @@ public sealed class ExchangePayPromptService(
         prompt.Details = ExchangePayJson.ToToken(new ExchangePayPromptDetails
         {
             Asset = asset.Code,
+            AssetName = NameBook.Clean(assetName),
             Networks = networks.ToList(),
             ReservationId = reservation.Id,
             NetworkId = reservation.NetworkId,
@@ -146,12 +181,14 @@ public sealed class ExchangePayPromptService(
             MinDeposit = option?.MinDeposit,
             Exchange = account?.Exchange ?? reservation.AccountKey.Split(':')[0],
             AccountId = reservation.AccountId,
-            AccountLabel = account?.Label
+            AccountLabel = account?.Label,
+            GiftCards = GiftCardsOf(prompt)
         });
     }
 
     /// <summary>An active prompt that waits for the payer to pick a network.</summary>
-    public static void ApplyNoSelection(PaymentPrompt prompt, AssetDefinition asset, MatchMode mode, IReadOnlyList<PromptNetwork> networks)
+    public static void ApplyNoSelection(PaymentPrompt prompt, AssetDefinition asset, MatchMode mode, IReadOnlyList<PromptNetwork> networks,
+        string? assetName = null)
     {
         prompt.Currency = asset.Code;
         prompt.Divisibility = DivisibilityFor(asset, mode);
@@ -159,7 +196,13 @@ public sealed class ExchangePayPromptService(
         prompt.TweakFee = 0m;
         prompt.PaymentMethodFee = 0m;
         prompt.Destination = null;
-        prompt.Details = ExchangePayJson.ToToken(new ExchangePayPromptDetails { Asset = asset.Code, Networks = networks.ToList() });
+        prompt.Details = ExchangePayJson.ToToken(new ExchangePayPromptDetails
+        {
+            Asset = asset.Code,
+            AssetName = NameBook.Clean(assetName),
+            Networks = networks.ToList(),
+            GiftCards = GiftCardsOf(prompt)
+        });
     }
 
     /// <summary>
@@ -186,7 +229,7 @@ public sealed class ExchangePayPromptService(
             return new SelectNetworkResult(SelectNetworkStatus.Unchanged, null, details);
 
         if (throttle is not null && !await throttle())
-            return new SelectNetworkResult(SelectNetworkStatus.Throttled, new PayerText("Too many requests. Please wait a moment and try again."), null);
+            return new SelectNetworkResult(SelectNetworkStatus.Throttled, new PayerText(TooManyRequestsText), null);
 
         using var invoiceLock = await _invoiceLocks.AcquireAsync(invoiceId, cancellationToken);
         invoice = await invoices.GetInvoice(invoiceId);
@@ -215,7 +258,8 @@ public sealed class ExchangePayPromptService(
                 new ReserveResult(ReserveOutcome.NetworkUnavailable, null, null, null).ForPayer(asset.Code), null);
 
         var settings = await storeSettings.GetAsync(invoice.StoreId, cancellationToken);
-        var result = await ReserveAsync(invoice, prompt, asset, networkId, config, settings, networks, false, cancellationToken);
+        var assetName = await AssetNameAsync(invoice.StoreId, asset, cancellationToken);
+        var result = await ReserveAsync(invoice, prompt, asset, networkId, config, settings, networks, assetName, false, cancellationToken);
         if (!result.Ok)
         {
             var status = result.Outcome is ReserveOutcome.Busy or ReserveOutcome.NetworkUnavailable
@@ -254,7 +298,9 @@ public sealed class ExchangePayPromptService(
                 continue;
 
             var networkId = details.NetworkId!;
+            // The payer goes on with the names the prompt already showed.
             var networks = details.Networks;
+            var assetName = details.AssetName;
             await reservations.ReleaseAsync(details.ReservationId, cancellationToken);
             var store = await stores.FindStore(invoice.StoreId);
             ExchangePayAssetConfig? config = null;
@@ -272,7 +318,7 @@ public sealed class ExchangePayPromptService(
             {
                 try
                 {
-                    result = await ReserveAsync(invoice, prompt, asset, networkId, config, settings, networks, true, cancellationToken);
+                    result = await ReserveAsync(invoice, prompt, asset, networkId, config, settings, networks, assetName, true, cancellationToken);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -282,7 +328,7 @@ public sealed class ExchangePayPromptService(
             if (result is not { Ok: true })
             {
                 // Showing the old amount would ask the payer for money nothing is waiting for.
-                ApplyNoSelection(prompt, asset, settings.Mode, networks);
+                ApplyNoSelection(prompt, asset, settings.Mode, networks, assetName);
                 await WriteLogAsync(invoiceId,
                     $"{prompt.PaymentMethodId}: a payment left the invoice partly paid and no account was free for the amount still due. The payer has to pick the network again.",
                     true);

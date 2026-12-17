@@ -200,6 +200,49 @@ public class WhiteBitClientTests
         """;
 
     [Fact]
+    public async Task The_most_one_withdrawal_takes_is_the_network_s_own_figure_before_the_asset_s()
+    {
+        var (documented, _) = Create(new FakeHttp().On("/api/v4/public/assets", Assets).On("/api/v4/public/fee", Fees));
+        var networks = (await documented.GetAssetNetworksAsync()).ToDictionary(n => $"{n.Asset}/{n.Chain}");
+
+        Assert.Equal(2m, networks["BTC/BTC"].WithdrawMax);
+        Assert.Equal(1000m, networks["USDT/ERC20"].WithdrawMax);
+        // No figure of its own, and zero everywhere else: no limit.
+        Assert.Null(networks["USDT/TRC20"].WithdrawMax);
+        Assert.Null(networks["XLM/XLM"].WithdrawMax);
+        Assert.Null(networks["ETH/ARBITRUM"].WithdrawMax);
+
+        const string assets = """
+            {
+              "LTC": {"name":"Litecoin","can_withdraw":true,"can_deposit":true,"min_withdraw":"0.01","max_withdraw":"40","min_deposit":"0.001","max_deposit":"0","currency_precision":8,
+                "is_memo":false,"memo":{"deposit":false,"withdraw":false},"networks":{"deposits":["LTC"],"withdraws":["LTC"],"default":"LTC"},"confirmations":{"LTC":6}},
+              "DOGE": {"name":"Dogecoin","can_withdraw":true,"can_deposit":true,"min_withdraw":"5","max_withdraw":"900000","min_deposit":"1","max_deposit":"0","currency_precision":8,
+                "is_memo":false,"memo":{"deposit":false,"withdraw":false},"networks":{"deposits":["DOGE"],"withdraws":["DOGE"],"default":"DOGE"},"confirmations":{"DOGE":20}},
+              "DASH": {"name":"Dash","can_withdraw":true,"can_deposit":true,"min_withdraw":"0.01","max_withdraw":"300","min_deposit":"0.001","max_deposit":"0","currency_precision":8,
+                "is_memo":false,"memo":{"deposit":false,"withdraw":false},"networks":{"deposits":["DASH"],"withdraws":["DASH"],"default":"DASH"},
+                "limits":{"deposit":{"DASH":{"min":"0.001"}},"withdraw":{"DASH":{"min":"0.01","max":"75"}}},"confirmations":{"DASH":6}}
+            }
+            """;
+        const string fees = """
+            {
+              "DOGE": {"ticker":"DOGE","name":"Dogecoin","providers":[],"is_depositable":true,"is_withdrawal":true,"is_api_withdrawal":true,"is_api_depositable":true,
+                "withdraw":{"min_amount":"5","max_amount":"250000","fixed":"2","flex":null}},
+              "DASH": {"ticker":"DASH","name":"Dash","providers":[],"is_depositable":true,"is_withdrawal":true,"is_api_withdrawal":true,"is_api_depositable":true,
+                "withdraw":{"min_amount":"0.01","max_amount":"150","fixed":"0.002","flex":null}}
+            }
+            """;
+        var (client, _) = Create(new FakeHttp().On("/api/v4/public/assets", assets).On("/api/v4/public/fee", fees));
+        var read = (await client.GetAssetNetworksAsync()).ToDictionary(n => n.Asset);
+
+        // Only the asset names a figure.
+        Assert.Equal(40m, read["LTC"].WithdrawMax);
+        // The fee list names one too, and it is the nearer one.
+        Assert.Equal(250000m, read["DOGE"].WithdrawMax);
+        // The network's own figure comes before both.
+        Assert.Equal(75m, read["DASH"].WithdrawMax);
+    }
+
+    [Fact]
     public async Task Lists_every_crypto_asset_and_network()
     {
         var (client, http) = Create(new FakeHttp().On("/api/v4/public/assets", Assets).On("/api/v4/public/fee", Fees));
@@ -269,6 +312,19 @@ public class WhiteBitClientTests
             Assert.False(r.Headers.ContainsKey("X-TXC-APIKEY"));
             Assert.False(r.Headers.ContainsKey("X-TXC-SIGNATURE"));
         });
+    }
+
+    [Fact]
+    public async Task Every_network_of_an_asset_carries_the_name_the_exchange_gives_the_asset()
+    {
+        var (client, _) = Create(new FakeHttp().On("/api/v4/public/assets", Assets).On("/api/v4/public/fee", Fees));
+        var networks = await client.GetAssetNetworksAsync();
+
+        Assert.All(networks.Where(n => n.Asset == "USDT"), n => Assert.Equal("Tether US", n.AssetName));
+        Assert.All(networks.Where(n => n.Asset == "ETH"), n => Assert.Equal("Ethereum", n.AssetName));
+        Assert.Equal("Bitcoin", Assert.Single(networks, n => n.Asset == "BTC").AssetName);
+        Assert.Equal("Stellar", Assert.Single(networks, n => n.Asset == "XLM").AssetName);
+        Assert.Equal(4, networks.Count(n => n.Asset == "USDT"));
     }
 
     [Fact]

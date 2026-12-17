@@ -42,6 +42,8 @@
                     <label class="form-check-label" for="ModeReservedAddress">
                         <strong text-translate="true">One invoice per account (recommended)</strong>
                         <span class="form-text d-block" text-translate="true">An invoice holds an account for the asset its payer chose until the invoice ends. Whatever arrives there in that time is counted for the invoice, so partial payments and overpayments work. You can take as many invoices at the same time as you have accounts that offer the asset; a payer who comes while all of them are held is asked to try again in a moment or to pick another asset.</span>
+                        @* The number itself: where a store sells to the public anybody can open an invoice, and a few that are never paid hold every account. *@
+                        <span class="form-text d-block" id="Capacity">@StringLocalizer["Accounts of this store that take payments right now: {0}. No more invoices than that can wait for the same asset at the same time, and an invoice nobody pays holds its account until it has expired and the time after expiry set below has passed. The server's log says each time a payer found no free account.", Model.ReceivingAccounts]</span>
                     </label>
                 </div>
                 <div class="form-check">
@@ -140,16 +142,72 @@
                         @StringLocalizer["1 to {0}. Invoices for the same amount that wait at the same time are kept apart by adding one more of the asset's smallest shown unit for each: the first payer is asked for the plain amount, the next for a little more. This number caps how far that goes, and so how much more than the invoice's amount a payer can be asked for. It has no effect with one invoice per account.", Model.MaxSlotLimit]
                     </div>
                 </div>
-                <div class="form-group mb-0">
+                <div class="form-group">
                     <label for="PollSeconds" class="form-label" text-translate="true">Time between two reads of an account while an invoice waits</label>
                     <div class="input-group w-200px">
                         <input id="PollSeconds" name="PollSeconds" class="form-control" inputmode="numeric" value="@input.PollSeconds" />
                         <span class="input-group-text" text-translate="true">seconds</span>
                     </div>
                     <div class="form-text">
-                        @StringLocalizer["{0} to {1}. A shorter time shows a payment sooner and asks the exchange more often. The server never reads an account more often than its exchange allows, and an account whose exchange reports deposits by itself is read once a minute as a check. Accounts no invoice waits on are read rarely or not at all.", Model.MinPollSeconds, Model.MaxPollSeconds]
+                        @StringLocalizer["{0} to {1}. A shorter time shows a payment sooner and asks the exchange more often. The server never reads an account more often than its exchange allows. An account whose exchange reports deposits by itself, and an account no invoice waits on, have times of their own below.", Model.MinPollSeconds, Model.MaxPollSeconds]
                     </div>
                 </div>
+                <div class="form-group">
+                    <label for="PushedPollSeconds" class="form-label" text-translate="true">Time between two reads while the exchange reports deposits by itself</label>
+                    <div class="input-group w-200px">
+                        <input id="PushedPollSeconds" name="PushedPollSeconds" class="form-control" inputmode="numeric" value="@input.PushedPollSeconds" />
+                        <span class="input-group-text" text-translate="true">seconds</span>
+                    </div>
+                    <div class="form-text">
+                        @StringLocalizer["{0} to {1}. Some exchanges tell the server about a deposit the moment it arrives. While an invoice waits on such an account and the connection is up, the account is still read this often as a check.", Model.MinPushedPollSeconds, Model.MaxPushedPollSeconds]
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="LatePollSeconds" class="form-label" text-translate="true">Time between two reads for late payments</label>
+                    <div class="input-group w-200px">
+                        <input id="LatePollSeconds" name="LatePollSeconds" class="form-control" inputmode="numeric" value="@input.LatePollSeconds" />
+                        <span class="input-group-text" text-translate="true">seconds</span>
+                    </div>
+                    <div class="form-text">
+                        @StringLocalizer["{0} to {1}. While no invoice waits on an account and a payment for an invoice that ended can still arrive, the account is read this often. An account that waits for nothing is not read at all.", Model.MinLatePollSeconds, Model.MaxLatePollSeconds]
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="CatalogueMaxAgeMinutes" class="form-label" text-translate="true">Read an account's assets and networks again after</label>
+                    <div class="input-group w-200px">
+                        <input id="CatalogueMaxAgeMinutes" name="CatalogueMaxAgeMinutes" class="form-control" inputmode="numeric" value="@input.CatalogueMaxAgeMinutes" />
+                        <span class="input-group-text" text-translate="true">minutes</span>
+                    </div>
+                    <div class="form-text">
+                        @StringLocalizer["{0} to {1}. How old the assets, networks, fees and names an account reported may get before the server reads them again by itself. It looks for old ones every 5 minutes.", Model.MinCatalogueMaxAgeMinutes, Model.MaxCatalogueMaxAgeMinutes]
+                    </div>
+                </div>
+                <div class="form-group mb-0">
+                    <label for="AddressMaxAgeMinutes" class="form-label" text-translate="true">Ask the exchange for a deposit address again after</label>
+                    <div class="input-group w-200px">
+                        <input id="AddressMaxAgeMinutes" name="AddressMaxAgeMinutes" class="form-control" inputmode="numeric" value="@input.AddressMaxAgeMinutes" />
+                        <span class="input-group-text" text-translate="true">minutes</span>
+                    </div>
+                    <div class="form-text">
+                        @StringLocalizer["0 to {0}. A deposit address read from the exchange is shown to payers for this long before the exchange is asked again. With 0 the exchange is asked for every new invoice, which makes showing an address slower.", Model.MaxAddressMaxAgeMinutes]
+                    </div>
+                </div>
+            </div>
+
+            <h3 class="settings-section__heading settings-section__heading--spaced" text-translate="true">Other values for an exchange or an account</h3>
+            <div class="settings-section" id="OwnSettingsSection">
+                <p text-translate="true">What is set on this page holds for the whole store. An exchange, and a single account, can have a value of its own for most of it: how long an account is kept for an invoice, how often it is read, what it sells and how much, and what it sends to the main account. An account's value comes first, then its exchange's, then the store's.</p>
+                <p id="OwnSettingsCount">
+                    @if (Model.ExchangesWithOwnValues == 0 && Model.AccountsWithOwnValues == 0)
+                    {
+                        <span text-translate="true">No exchange and no account has a value of its own now.</span>
+                    }
+                    else
+                    {
+                        @StringLocalizer["Values of their own now: {0} exchange(s), {1} account(s).", Model.ExchangesWithOwnValues, Model.AccountsWithOwnValues]
+                    }
+                </p>
+                <a asp-controller="UIExchangePayOwnSettings" asp-action="OwnSettings" asp-route-storeId="@Model.StoreId" class="btn btn-secondary" role="button" id="OwnSettingsLink" text-translate="true">Settings per exchange and account</a>
             </div>
         </div>
     </div>
@@ -363,5 +421,12 @@
                 <button type="submit" class="btn btn-primary" id="SaveSettlement" text-translate="true">Save settlement settings</button>
             </div>
         </form>
+
+        @* For the people who run the server only: the removal is for every store at once. *@
+        <div class="mt-5" permission="@Policies.CanModifyServerSettings" id="RemovalSection">
+            <h3 class="mb-3" text-translate="true">Remove the plugin</h3>
+            <p class="text-secondary" text-translate="true">BTCPay Server's "Uninstall" leaves the plugin's data in the database. To take it away for every store on this server, use the removal page before you uninstall.</p>
+            <a asp-area="" asp-controller="ExchangePayRemoval" asp-action="Remove" class="btn btn-outline-danger" role="button" id="ToRemoval" text-translate="true">Remove ExchangePay from this server</a>
+        </div>
     </div>
 </div>

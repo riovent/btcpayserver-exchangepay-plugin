@@ -74,6 +74,63 @@ public sealed class MainAccountTests(TestDatabase database) : IClassFixture<Test
     }
 
     [Fact]
+    public async Task The_role_rule_is_asked_after_a_change_of_role_that_is_under_way_and_not_beside_it()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var theirs = await host.AddAccountAsync("store-a", uid: "4711", role: AccountRole.Main);
+
+        // That account is becoming a receiving account: the change holds the role lock of its exchange,
+        // was let through, and is not committed yet.
+        await using var underWay = await OpenTransaction.StartAsync(database, async db =>
+        {
+            await NamedLocks.TakeAsync(db, AccountService.RoleLock("binance"), CancellationToken.None);
+            await db.Accounts.Where(a => a.Id == theirs.Id).ExecuteUpdateAsync(s => s.SetProperty(a => a.Role, AccountRole.Receive));
+        });
+
+        // At that moment another store connects the same exchange account as its main account. Asked beside
+        // the change, the rule would find a main account only and let it through.
+        var adding = TryAddAsync(host, "store-b", "binance", "4711", AccountRole.Main);
+        await Task.Delay(TimeSpan.FromMilliseconds(500), TestContext.Current.CancellationToken);
+        Assert.False(adding.IsCompleted);
+
+        await underWay.CommitAsync();
+        var refused = await adding;
+        Assert.Equal([AccountService.MainAlsoReceivesText], refused.Errors);
+        Assert.Empty(await host.Accounts.ListAsync("store-b"));
+    }
+
+    [Fact]
+    public async Task A_change_of_role_waits_for_whoever_asks_the_role_rule_of_its_exchange_at_that_moment()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync("store-a", uid: "4711");
+        var other = await host.AddAccountAsync("store-a", uid: "4712");
+
+        await using var asking = await OpenTransaction.StartAsync(database,
+            db => NamedLocks.TakeAsync(db, AccountService.RoleLock("binance"), CancellationToken.None));
+
+        var changing = host.Accounts.UpdateAsync("store-a", account.Id, new AccountUpdate { Role = AccountRole.Main });
+        // A change that touches no role does not wait: the rule is not asked for it.
+        Assert.True((await host.Accounts.UpdateAsync("store-a", other.Id, new AccountUpdate { Label = "Renamed" })).Ok);
+        await Task.Delay(TimeSpan.FromMilliseconds(500), TestContext.Current.CancellationToken);
+        Assert.False(changing.IsCompleted);
+
+        await asking.CommitAsync();
+        Assert.True((await changing).Ok);
+        Assert.Equal(AccountRole.Main, (await host.AccountRowAsync(account.Id)).Role);
+    }
+
+    [Fact]
+    public async Task The_role_lock_of_one_exchange_holds_up_nobody_at_another()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await using var asking = await OpenTransaction.StartAsync(database,
+            db => NamedLocks.TakeAsync(db, AccountService.RoleLock("binance"), CancellationToken.None));
+
+        Assert.True((await TryAddAsync(host, "store-a", "okx", "4711", AccountRole.Main)).Ok);
+    }
+
+    [Fact]
     public async Task Saving_an_account_in_the_role_it_already_has_is_not_refused()
     {
         await using var host = await TestHost.CreateAsync(database);

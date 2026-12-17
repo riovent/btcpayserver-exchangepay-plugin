@@ -1,3 +1,4 @@
+using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using ExchangePay.Core;
 using Microsoft.EntityFrameworkCore;
@@ -11,10 +12,14 @@ namespace BTCPayServer.Plugins.ExchangePay.Services;
 public sealed class AddressCacheService(
     IDbContextFactory<ExchangePayDbContext> dbFactory,
     ExchangeClientProvider clients,
+    StoreSettingsService storeSettings,
     TimeProvider time)
 {
-    /// <summary>How long a stored address is used without asking the exchange again.</summary>
-    public static readonly TimeSpan Freshness = TimeSpan.FromHours(6);
+    /// <summary>
+    /// How long a stored address is used without asking the exchange again. What a store has until it, an
+    /// exchange or an account is given another time (<see cref="ExchangePayStoreSettings.AddressMaxAgeMinutes"/>).
+    /// </summary>
+    public static readonly TimeSpan Freshness = TimeSpan.FromMinutes(ExchangePayStoreSettings.DefaultAddressMaxAgeMinutes);
 
     public const int MaxAddressLength = 256;
 
@@ -24,11 +29,14 @@ public sealed class AddressCacheService(
         CancellationToken cancellationToken = default)
     {
         var now = time.GetUtcNow();
-        await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
+        // Zero: the exchange is asked for every invoice, for an exchange whose addresses change.
+        var freshness = (await storeSettings.GetForAccountAsync(account.StoreId, account.Exchange, account.Id, cancellationToken)).AddressMaxAge;
+        if (freshness > TimeSpan.Zero)
         {
+            await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
             var cached = await db.AddressCache.AsNoTracking()
                 .FirstOrDefaultAsync(a => a.AccountId == account.Id && a.Asset == asset && a.Chain == chain, cancellationToken);
-            if (cached is not null && now - cached.FetchedAt < Freshness && cached.FetchedAt <= now)
+            if (cached is not null && now - cached.FetchedAt < freshness && cached.FetchedAt <= now)
                 return new DepositAddress
                 {
                     Asset = cached.Asset,

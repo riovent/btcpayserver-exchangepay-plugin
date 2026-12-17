@@ -344,9 +344,10 @@ public class CoinbaseTradingTests
         await client.SellMarketAsync(Sell(1500m));
         await client.SellMarketAsync(Sell(0.10000000m));
 
+        // Not rounded and not cut. Zeros at the end that change nothing are not part of the amount.
         Assert.Contains("\"base_size\":\"0.123456789012\"", http.Requests[0].Body);
         Assert.Contains("\"base_size\":\"1500\"", http.Requests[1].Body);
-        Assert.Contains("\"base_size\":\"0.10000000\"", http.Requests[2].Body);
+        Assert.Contains("\"base_size\":\"0.1\"", http.Requests[2].Body);
     }
 
     [Theory]
@@ -394,7 +395,8 @@ public class CoinbaseTradingTests
         var ex = await Assert.ThrowsAsync<ExchangeApiException>(() => Create(http).SellMarketAsync(Sell(0.4125m)));
 
         Assert.Equal(reason, ex.Code);
-        Assert.Equal("The order configuration was invalid", ex.ExchangeMessage);
+        // What Coinbase says in "message" and what it adds in "error_details", both.
+        Assert.Equal("The order configuration was invalid (Market orders cannot be placed with empty order sizes)", ex.ExchangeMessage);
         Assert.False(ex.IsRateLimited);
         Assert.False(ex.IsAuthenticationError);
         // Coinbase said no and why: nothing was sold.

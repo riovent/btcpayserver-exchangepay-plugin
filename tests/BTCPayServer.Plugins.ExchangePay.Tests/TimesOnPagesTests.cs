@@ -32,16 +32,23 @@ public sealed partial class TimesOnPagesTests(TestDatabase database) : IClassFix
     private static partial Regex ReadsLikeATime();
 
     private static UIExchangePayDepositsController Deposits(TestHost host) =>
-        Pages.Arm(new UIExchangePayDepositsController(host.Deposits, host.Accounts, host.Reader, host.Invoices, host.Assets, host.Time,
-            new PlainLocalizer()), Store);
+        Pages.Arm(new UIExchangePayDepositsController(host.DepositQueries, host.DepositDecisions, host.Accounts, host.Reader, host.Invoices, host.Assets, host.Time,
+            host.Names, new PlainLocalizer()), Store);
+
+    /// <summary>Credits a deposit by hand as a person does: the page first, then the confirmation of what it showed.</summary>
+    private static async Task<IActionResult> ConfirmAsync(TestHost host, string depositId, string invoiceId)
+    {
+        var asked = Pages.Model<AssignDepositViewModel>(await Deposits(host).Assign(depositId, invoiceId));
+        return await Deposits(host).Assign(depositId, invoiceId, true, asked.Shown);
+    }
 
     private static UIExchangePayAccountsController Accounts(TestHost host) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, new PlainLocalizer()), Store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), Store);
 
     private static UIExchangePayOverviewController Overview(TestHost host) =>
         Pages.Arm(new UIExchangePayOverviewController(host.Overview, host.Accounts, host.Settings, host.RateCheck, host.Assets,
             ExchangePayDefaultRules.Build(host.Assets.All, []), ExchangePayDefaultRules.Others.None,
-            host.Logs.For<UIExchangePayOverviewController>(), new PlainLocalizer()), Store);
+            host.Logs.For<UIExchangePayOverviewController>(), host.Names, new PlainLocalizer()), Store);
 
     private static async Task<RenderedView> ListAsync(TestHost host, string? show = null)
     {
@@ -132,13 +139,13 @@ public sealed partial class TimesOnPagesTests(TestDatabase database) : IClassFix
         var unfinished = await CreditedAsync(host, second, "inv-unfinished", "dep-unfinished", DepositState.Pending);
         var open = await StrayAsync(host, third, "dep-open");
         var aside = await StrayAsync(host, third, "dep-aside");
-        Assert.True(await host.Deposits.SetAsideAsync(Store, aside.Id, true));
+        Assert.True(await host.DepositDecisions.SetAsideAsync(Store, aside.Id, true));
         aside = await host.DepositAsync("dep-aside");
         // Last, because the next read of its account that returns it would write its payment.
         host.OpenInvoice(Store, "inv-unwritten");
         var unwritten = await StrayAsync(host, third, "dep-unwritten");
         host.Payments.Failure = new InvalidOperationException("The database is not reachable.");
-        Pages.Redirect(await Deposits(host).Assign(unwritten.Id, "inv-unwritten", true), "Deposit");
+        Pages.Redirect(await ConfirmAsync(host, unwritten.Id, "inv-unwritten"), "Deposit");
         host.Payments.Failure = null;
 
         // The times of each list: one for each row, one more where the row says until when the server goes
@@ -167,7 +174,7 @@ public sealed partial class TimesOnPagesTests(TestDatabase database) : IClassFix
         Shows(asidePage, aside.SetAsideAt!.Value, $"#DepositRows tr[data-deposit-id='{aside.Id}'] td.date-col");
 
         // The lists of the deposits that wait say until when the server goes on by itself: as a time.
-        Shows(await ListAsync(host, DepositLists.Unfinished), unfinished.FirstSeen + DepositWatcher.FollowLimit);
+        Shows(await ListAsync(host, DepositLists.Unfinished), unfinished.FirstSeen + DepositFollowPolicy.FollowLimit);
     }
 
     [Fact]
@@ -210,7 +217,7 @@ public sealed partial class TimesOnPagesTests(TestDatabase database) : IClassFix
         Assert.Equal(0, asking.Count(Switch));
 
         // Set aside, the deposit says when: one more time on the page, and the switch of the list turns it too.
-        Assert.True(await host.Deposits.SetAsideAsync(Store, deposit.Id, true));
+        Assert.True(await host.DepositDecisions.SetAsideAsync(Store, deposit.Id, true));
         var aside = await host.DepositAsync("dep-late");
         var after = await DepositAsync(host, aside);
         Assert.Equal(5, TimesOn(after));
@@ -228,17 +235,17 @@ public sealed partial class TimesOnPagesTests(TestDatabase database) : IClassFix
         host.OpenInvoice(Store, "inv-unwritten");
         var unwritten = await StrayAsync(host, idle, "dep-unwritten");
         host.Payments.Failure = new InvalidOperationException("The database is not reachable.");
-        Pages.Redirect(await Deposits(host).Assign(unwritten.Id, "inv-unwritten", true), "Deposit");
+        Pages.Redirect(await ConfirmAsync(host, unwritten.Id, "inv-unwritten"), "Deposit");
         host.Payments.Failure = null;
 
         var waiting = await DepositAsync(host, unfinished);
         Assert.Equal(4, TimesOn(waiting));
-        Shows(waiting, unfinished.FirstSeen + DepositWatcher.FollowLimit);
+        Shows(waiting, unfinished.FirstSeen + DepositFollowPolicy.FollowLimit);
         Assert.Equal(0, waiting.Count(Switch));
 
         var owed = await DepositAsync(host, await host.DepositAsync("dep-unwritten"));
         Assert.Equal(4, TimesOn(owed));
-        Shows(owed, unwritten.FirstSeen + DepositWatcher.FollowLimit, "#DepositPaymentTried");
+        Shows(owed, unwritten.FirstSeen + DepositFollowPolicy.FollowLimit, "#DepositPaymentTried");
         Assert.Equal(0, owed.Count(Switch));
     }
 
@@ -256,7 +263,7 @@ public sealed partial class TimesOnPagesTests(TestDatabase database) : IClassFix
         var first = await host.AddAccountAsync(Store, "binance", label: "First");
         var second = await host.AddAccountAsync(Store, "okx", label: "Second");
         await host.Reader.ReadAsync(new HistoryRead(first.AccountKey, host.Now.AddMinutes(-5), host.Now, ["USDT"]));
-        await host.Accounts.MarkErrorAsync(second.Id, "The exchange could not be reached.", false);
+        await host.AccountMarks.MarkErrorAsync(second.Id, "The exchange could not be reached.", false);
         var accounts = await host.Accounts.ListAsync(Store);
         var read = Assert.Single(accounts, a => a.Id == first.Id);
         var failed = Assert.Single(accounts, a => a.Id == second.Id);
@@ -294,7 +301,7 @@ public sealed partial class TimesOnPagesTests(TestDatabase database) : IClassFix
         // Accounts and nothing that waits: the switch stands in the list of the accounts.
         var account = await host.AddAccountAsync(Store, label: "Main account");
         var other = await host.AddAccountAsync(Store, "okx", label: "Second");
-        await host.Accounts.MarkErrorAsync(other.Id, "The exchange could not be reached.", false);
+        await host.AccountMarks.MarkErrorAsync(other.Id, "The exchange could not be reached.", false);
         var quiet = await OverviewAsync(host);
         // When each account's assets were last read, and when the second one's error happened.
         Assert.Equal(3, TimesOn(quiet));
@@ -308,7 +315,7 @@ public sealed partial class TimesOnPagesTests(TestDatabase database) : IClassFix
         // Three more: when the deposit was first read, until when the server asks about it, and when its account was last read.
         Assert.Equal(6, TimesOn(busy));
         Shows(busy, unfinished.FirstSeen, $"#UnfinishedRows tr[data-deposit-id='{unfinished.Id}'] td.date-col");
-        Shows(busy, unfinished.FirstSeen + DepositWatcher.FollowLimit, "#UnfinishedRows");
+        Shows(busy, unfinished.FirstSeen + DepositFollowPolicy.FollowLimit, "#UnfinishedRows");
         Assert.Equal(1, busy.Count(Switch));
         Assert.Equal(1, busy.Count($"#UnfinishedRows thead th.date-col {Switch}"));
     }

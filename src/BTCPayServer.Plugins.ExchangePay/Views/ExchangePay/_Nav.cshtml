@@ -7,7 +7,9 @@
         <a asp-controller="UIExchangePayOverview" asp-action="Overview" asp-route-storeId="@storeId" class="nav-link @(Model == "Overview" ? "active" : "")" role="tab" text-translate="true">Overview</a>
         <a asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@storeId" class="nav-link @(Model == "Accounts" ? "active" : "")" role="tab" text-translate="true">Accounts</a>
         <a asp-controller="UIExchangePayAssets" asp-action="Assets" asp-route-storeId="@storeId" class="nav-link @(Model == "Assets" ? "active" : "")" role="tab" text-translate="true">Assets</a>
+        <a asp-controller="UIExchangePayNames" asp-action="Names" asp-route-storeId="@storeId" class="nav-link @(Model == "Names" ? "active" : "")" role="tab" text-translate="true">Names</a>
         <a asp-controller="UIExchangePayDeposits" asp-action="Deposits" asp-route-storeId="@storeId" class="nav-link @(Model == "Deposits" ? "active" : "")" role="tab" text-translate="true">Deposits</a>
+        <a asp-controller="UIExchangePayGiftCards" asp-action="GiftCards" asp-route-storeId="@storeId" class="nav-link @(Model == "GiftCards" ? "active" : "")" role="tab" text-translate="true">Gift cards</a>
         <a asp-controller="UIExchangePaySettlement" asp-action="Settlement" asp-route-storeId="@storeId" class="nav-link @(Model == "Settlement" ? "active" : "")" role="tab" text-translate="true">Settlement</a>
         <a asp-controller="UIExchangePaySettings" asp-action="Settings" asp-route-storeId="@storeId" class="nav-link @(Model == "Settings" ? "active" : "")" role="tab" text-translate="true">Settings</a>
     </div>

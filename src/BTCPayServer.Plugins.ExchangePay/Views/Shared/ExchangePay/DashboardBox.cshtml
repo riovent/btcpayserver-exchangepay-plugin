@@ -1,0 +1,51 @@
+@using BTCPayServer.Client
+@using BTCPayServer.Plugins.ExchangePay.Data
+@using BTCPayServer.Plugins.ExchangePay.Models
+@using BTCPayServer.Plugins.ExchangePay.Presenters
+@model BTCPayServer.Models.StoreViewModels.StoreDashboardViewModel
+@inject StoreDashboard Dashboard
+@{
+    // Read before anything is written: a read that fails leaves the dashboard as it is, without this box.
+    var box = await Dashboard.ReadAsync(Model?.StoreId, Context.RequestAborted);
+}
+@* A store that never connected an exchange account and has nothing waiting is shown no box. *@
+@if (box is { Shown: true })
+{
+    <div class="widget" id="ExchangePayDashboard" permission="@Policies.CanModifyStoreSettings">
+        <header>
+            <h3 text-translate="true">ExchangePay</h3>
+            <a asp-area="" asp-controller="UIExchangePayOverview" asp-action="Overview" asp-route-storeId="@box.StoreId" id="ExchangePayDashboard-Overview" text-translate="true">Overview</a>
+        </header>
+        @* Every number leads to the list that counts the same rows. *@
+        <div class="d-flex flex-wrap gap-5 mt-3">
+            <div id="ExchangePayDashboard-Accounts">
+                <h6 text-translate="true">Exchange accounts</h6>
+                <a asp-area="" asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@box.StoreId" class="h3 d-block">@box.Accounts</a>
+                @if (box.KeysRefused > 0)
+                {
+                    <a asp-area="" asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@box.StoreId" asp-route-state="@AccountStates.KeyRefused" id="ExchangePayDashboard-KeysRefused" class="text-danger">@StringLocalizer["{0} with a key the exchange refuses", box.KeysRefused]</a>
+                }
+            </div>
+            <div id="ExchangePayDashboard-Deposits">
+                <h6 text-translate="true">Deposits that wait for your decision</h6>
+                <a asp-area="" asp-controller="UIExchangePayDeposits" asp-action="Deposits" asp-route-storeId="@box.StoreId" asp-route-show="@DepositLists.Open" class="h3 d-block">@box.DepositsWaiting</a>
+            </div>
+            <div id="ExchangePayDashboard-Runs">
+                <h6 text-translate="true">Settlement runs that wait for you</h6>
+                <a asp-area="" asp-controller="UIExchangePaySettlement" asp-action="Settlement" asp-route-storeId="@box.StoreId" class="h3 d-block">@box.RunsWaiting</a>
+            </div>
+            <div id="ExchangePayDashboard-Payouts" permission="@Policies.CanManagePayouts">
+                <h6 text-translate="true">Payout withdrawals that wait for you</h6>
+                <a asp-area="" asp-controller="UIExchangePayPayouts" asp-action="Withdrawals" asp-route-storeId="@box.StoreId" asp-route-show="@PayoutPages.NeedsList" class="h3 d-block">@box.PayoutsWaiting</a>
+            </div>
+            @* Most stores take no gift cards: the number is shown only where a card waits. *@
+            @if (box.GiftCardsWaiting > 0)
+            {
+                <div id="ExchangePayDashboard-GiftCards">
+                    <h6 text-translate="true">Gift cards that wait for your decision</h6>
+                    <a asp-area="" asp-controller="UIExchangePayGiftCards" asp-action="GiftCards" asp-route-storeId="@box.StoreId" asp-route-state="@GiftCardRedemptionState.Undecided" class="h3 d-block">@box.GiftCardsWaiting</a>
+                </div>
+            }
+        </div>
+    </div>
+}

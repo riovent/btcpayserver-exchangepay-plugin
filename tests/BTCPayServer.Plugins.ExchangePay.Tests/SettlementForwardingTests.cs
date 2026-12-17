@@ -3,11 +3,13 @@ using BTCPayServer.Plugins.ExchangePay.Controllers;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Hosting;
 using BTCPayServer.Plugins.ExchangePay.Models;
+using BTCPayServer.Plugins.ExchangePay.Presenters;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using BTCPayServer.Plugins.ExchangePay.Tests.Support;
 using ExchangePay.Core;
 using ExchangePay.Core.Catalog;
 using ExchangePay.Core.Exchanges;
+using ExchangePay.Core.Exchanges.Okx;
 using ExchangePay.Core.Sweeping;
 using ExchangePay.Core.Matching;
 using Microsoft.EntityFrameworkCore;
@@ -22,7 +24,7 @@ namespace BTCPayServer.Plugins.ExchangePay.Tests;
 /// address as it was read are in their own section. The pretend exchanges never reach a real one, and the
 /// ledger's two rules hold after every scenario.
 /// </summary>
-public sealed class SettlementForwardingTests(TestDatabase database) : IClassFixture<TestDatabase>
+public sealed partial class SettlementForwardingTests(TestDatabase database) : IClassFixture<TestDatabase>
 {
     private const string Store = "store-forward";
     private const string User = "user-1";
@@ -91,7 +93,7 @@ public sealed class SettlementForwardingTests(TestDatabase database) : IClassFix
         setup.Account.Exchange.Put(host.Deposit(id, amount));
         await host.Reader.ReadAsync(new HistoryRead(setup.Account.AccountKey, host.Now.AddHours(-1), host.Now, ["USDT"]));
         var row = await host.DepositAsync(id);
-        var result = await host.Deposits.AssignDepositAsync(Store, row.Id, invoiceId);
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, row.Id, invoiceId);
         Assert.True(result.Ok, result.Error);
         setup.Money.SetBalance("USDT", setup.Money.Balance("USDT") + amount);
     }
@@ -1175,6 +1177,69 @@ public sealed class SettlementForwardingTests(TestDatabase database) : IClassFix
     }
 
     [Fact]
+    public async Task A_transfer_takes_no_more_than_the_exchange_sends_in_one_withdrawal_and_the_rest_goes_with_the_next()
+    {
+        var setup = await UnconfirmedAsync(source: fake => fake.ClearNetworks()
+            .Offer("USDT", "tron", "TRX", withdrawFee: 1m, withdrawMin: 5m, withdrawPrecision: 2, withdrawMax: 50m));
+        await PaidAsync(setup, "dep-1", 120m);
+
+        await PassAsync(setup);
+
+        var first = Assert.Single(await RunsAsync());
+        var step = Assert.Single(await StepsAsync(first.Id));
+        Assert.Equal(("tron", 50m, 1m), (step.NetworkId, step.Amount, step.PlannedFee));
+        Assert.Equal(50m, Assert.Single(Withdrawals(setup)).Amount);
+        var pool = await PoolAsync(setup);
+        Assert.Equal((69m, 51m), (pool.Available, pool.Reserved));
+
+        // The first is done and has arrived: the next takes the limit again, and what is left after it goes last.
+        Done(setup, step, "tx-1", 1m);
+        await FollowAsync(setup, step);
+        setup.Main.Exchange.Put(Arrival("arr-1", 50m, setup.Host.Now, txId: "tx-1"));
+        await PassAsync(setup);
+        await DueAsync();
+        await PassAsync(setup);
+        var runs = await RunsAsync();
+        Assert.Equal(2, runs.Count);
+        var second = Assert.Single(await StepsAsync(runs[1].Id));
+        Assert.Equal(50m, second.Amount);
+        pool = await PoolAsync(setup);
+        Assert.Equal((18m, 51m), (pool.Available, pool.Reserved));
+
+        Done(setup, second, "tx-2", 1m);
+        await FollowAsync(setup, second);
+        setup.Main.Exchange.Put(Arrival("arr-2", 50m, setup.Host.Now, txId: "tx-2"));
+        await PassAsync(setup);
+        await DueAsync();
+        await PassAsync(setup);
+        runs = await RunsAsync();
+        Assert.Equal(3, runs.Count);
+        Assert.Equal(17m, Assert.Single(await StepsAsync(runs[2].Id)).Amount);
+        Assert.Equal([50m, 50m, 17m], Withdrawals(setup).Select(w => w.Amount));
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public async Task A_proof_above_the_most_the_exchange_sends_in_one_withdrawal_is_not_sent_and_not_made_smaller()
+    {
+        var setup = await SetupAsync(source: fake => fake.ClearNetworks()
+            .Offer("USDT", "tron", "TRX", withdrawFee: 1m, withdrawMin: 5m, withdrawPrecision: 2, withdrawMax: 50m));
+        await PaidAsync(setup, "dep-1", 200m);
+        await PassAsync(setup);
+        var read = Assert.Single(await DestinationsAsync());
+        Assert.True((await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id, proofAmount: 80m)).Written);
+
+        await PassAsync(setup);
+
+        Assert.Empty(await RunsAsync());
+        Assert.Empty(Withdrawals(setup));
+        var pool = await PoolAsync(setup);
+        Assert.Equal((200m, 0m), (pool.Available, pool.Reserved));
+        Assert.Contains(string.Format(SettlementForwarding.ProofTooLargeText, "80", "USDT", "tron"), pool.PlanNote);
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
     public async Task A_transfer_the_network_with_the_lowest_fee_does_not_take_waits_and_never_goes_over_a_dearer_one()
     {
         // The cheapest network sends at least 50; the dearer one would take the 20 the pool holds.
@@ -1451,5 +1516,194 @@ public sealed class SettlementForwardingTests(TestDatabase database) : IClassFix
         Assert.Null(SettlementArrivals.Find(run, step, destination, [inside], ["a"]));
         Assert.Null(SettlementArrivals.Find(run, step, destination, [inside with { Address = "elsewhere" }], []));
         Assert.Null(SettlementArrivals.Find(run, step, destination, [Arrival("a", 10m, at.AddMinutes(1), txId: "0xabc")], []));
+    }
+
+    // ---- An address and a memo the sending exchange takes as one text ----------------------------
+
+    private const string DividedText = OkxClient.DividedDestinationText;
+
+    /// <summary>The main account's address on tron comes with a memo; its address on ethereum has none.</summary>
+    private static void MemoOnTron(FakeExchange fake, string memo) =>
+        fake.AddressFor = (asset, chain) => new DepositAddress
+        {
+            Asset = asset,
+            Chain = chain,
+            NetworkId = chain == "TRX" ? "tron" : "ethereum",
+            Address = chain == "TRX" ? "TMainWithMemo" : "0xmainwithoutmemo",
+            Memo = chain == "TRX" ? memo : null
+        };
+
+    private Task<Setup> FromAsync(string exchange, string memo, Action<SettlementSettings>? change = null) =>
+        SetupAsync(s =>
+        {
+            s.ForwardAddressConfirmation = AddressConfirmation.Automatic;
+            change?.Invoke(s);
+        }, exchange: exchange, main: fake => MemoOnTron(fake, memo));
+
+    [Fact]
+    public async Task An_address_whose_memo_OKX_could_divide_elsewhere_takes_no_transfer_from_OKX_and_the_pool_says_why()
+    {
+        var setup = await FromAsync("okx", "77:88");
+        await PaidAsync(setup, "dep-1", 100m);
+
+        await PassAsync(setup);
+
+        // Nothing was planned only to be cancelled, and nothing was asked of the exchange.
+        Assert.Empty(await RunsAsync());
+        Assert.Empty(Withdrawals(setup));
+        var pool = await PoolAsync(setup);
+        Assert.Equal((100m, 0m), (pool.Available, pool.Reserved));
+        var why = string.Format(System.Globalization.CultureInfo.InvariantCulture, SettlementForwarding.NotNamedText, "tron", DividedText);
+        Assert.Equal(why, pool.PlanNote);
+
+        // However often the pool comes due, it stays at that one sentence.
+        await DueAsync();
+        await PassAsync(setup);
+        await DueAsync();
+        await PassAsync(setup);
+        Assert.Empty(await RunsAsync());
+        Assert.Empty(Withdrawals(setup));
+        Assert.Equal(why, (await PoolAsync(setup)).PlanNote);
+
+        // With another network allowed on the account the transfer takes that one, whose address has no memo.
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"Accounts\" SET \"ForwardNetworks\" = '[\"tron\",\"ethereum\"]' WHERE \"Id\" = '{setup.Account.Id}'");
+        await DueAsync();
+        await PassAsync(setup);
+        var run = Assert.Single(await RunsAsync());
+        var step = Assert.Single(await StepsAsync(run.Id));
+        Assert.Equal(("ethereum", "0xmainwithoutmemo", (string?)null, SettlementStepState.Accepted), (step.NetworkId, step.Address, step.Memo, step.State));
+        var asked = Assert.Single(Withdrawals(setup));
+        Assert.Equal(("0xmainwithoutmemo", (string?)null), (asked.Address, asked.Memo));
+        // Why the cheaper network was passed over stays on the pool.
+        Assert.Contains(why, (await PoolAsync(setup)).PlanNote);
+        await AssertInvariantsAsync();
+    }
+
+    [Theory]
+    // OKX joins the two with a colon: a memo without one leaves one place to divide the text at.
+    [InlineData("okx", "778899")]
+    // WhiteBIT takes the memo in a field of its own, whatever it holds.
+    [InlineData("whitebit", "77:88")]
+    [InlineData("whitebit", "778899")]
+    public async Task A_memo_the_sending_exchange_can_name_goes_with_the_transfer_as_it_is(string exchange, string memo)
+    {
+        var setup = await FromAsync(exchange, memo);
+        await PaidAsync(setup, "dep-1", 100m);
+
+        await PassAsync(setup);
+
+        var run = Assert.Single(await RunsAsync());
+        var step = Assert.Single(await StepsAsync(run.Id));
+        Assert.Equal(("tron", "TMainWithMemo", memo, SettlementStepState.Accepted), (step.NetworkId, step.Address, step.Memo, step.State));
+        var asked = Assert.Single(Withdrawals(setup));
+        Assert.Equal(("TMainWithMemo", memo, "TRX"), (asked.Address, asked.Memo, asked.Chain));
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public async Task A_transfer_planned_to_an_address_OKX_could_divide_elsewhere_is_cancelled_before_anything_is_asked()
+    {
+        // A transfer that waits for approval was planned to an address that is fine; by the time it is
+        // approved the row holds a memo OKX could divide elsewhere, as a transfer planned by an earlier
+        // version to such an address would.
+        var setup = await FromAsync("okx", "778899", s => s.ForwardApproval = ForwardApproval.Manual);
+        await PaidAsync(setup, "dep-1", 100m);
+        await PassAsync(setup);
+        var waiting = Assert.Single(await RunsAsync());
+        Assert.Equal(SettlementRunState.AwaitingApproval, waiting.State);
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"SettlementDestinations\" SET \"Memo\" = '77:88' WHERE \"Id\" = '{waiting.DestinationId}'");
+
+        var approved = await setup.Decisions.ApproveForwardAsync(Store, User, waiting.Id, waiting.UpdatedAt);
+        Assert.True(approved.Written, approved.Refusal);
+        await PassAsync(setup);
+        await PassAsync(setup);
+
+        var cancelled = await RunAsync(waiting.Id);
+        Assert.Equal((SettlementRunState.Cancelled, 0m), (cancelled.State, cancelled.ReservedAmount));
+        Assert.Contains(DividedText, cancelled.Reason);
+        Assert.Empty(await StepsAsync(waiting.Id));
+        Assert.Empty(Withdrawals(setup));
+        var pool = await PoolAsync(setup);
+        Assert.Equal((100m, 0m), (pool.Available, pool.Reserved));
+        await AssertInvariantsAsync();
+    }
+
+    // ---- A lookup by the exchange's own id that says "not listed" --------------------------------
+
+    private async Task<List<SettlementPauseData>> PausesAsync()
+    {
+        await using var db = database.CreateContext();
+        return await db.SettlementPauses.AsNoTracking().Where(p => p.LiftedAt == null).ToListAsync();
+    }
+
+    /// <summary>As if the time between two lookups of withdrawals by client id had passed.</summary>
+    private Task WithdrawalLookupsMayGoAsync() =>
+        database.ExecuteAsync($"UPDATE \"{S}\".\"ExchangeAccountLimits\" SET \"WithdrawalLookupNotBefore\" = NULL");
+
+    [Fact]
+    public async Task A_transfer_settled_as_not_sent_that_the_exchange_answers_not_listed_for_has_not_turned_up_and_one_it_lists_again_has()
+    {
+        var setup = await UnconfirmedAsync();
+        setup.Money.NamesUnlistedById = true;
+        await PaidAsync(setup, "dep-1", 100m);
+        // The answer is lost, and a lookup finds the withdrawal in a state that says nothing: the step
+        // learns the exchange's id. Then the exchange stops listing it.
+        setup.Money.Next(MoneyScript.Lost with { WithdrawalState = WithdrawalState.Unknown });
+        await PassAsync(setup);
+        var first = Assert.Single(await RunsAsync());
+        var old = Assert.Single(await StepsAsync(first.Id));
+        await FollowAsync(setup, old);
+        old = Assert.Single(await StepsAsync(first.Id));
+        Assert.NotNull(old.ExternalId);
+        setup.Money.Change(old.ClientId!, r => r.NeverListed = true);
+        await database.ExecuteAsync(
+            $"UPDATE \"{S}\".\"SettlementSteps\" SET \"State\" = 'Unknown', \"RequestedAt\" = now() - interval '6 minutes' WHERE \"Id\" = '{old.Id}'");
+        await FollowAsync(setup, old);
+        old = Assert.Single(await StepsAsync(first.Id));
+        Assert.Equal(SettlementStepState.Unknown, old.State);
+
+        // A person looked at the exchange and settles it as not sent; the exchange gave the amount back.
+        var decided = await setup.Decisions.StepDidNotHappenAsync(Store, User, old.Id, old.UpdatedAt, balanceLowerSeen: true);
+        Assert.True(decided.Written, decided.Refusal);
+        setup.Money.SetBalance("USDT", 100m);
+        Assert.Equal(SettlementStepState.NotSent, (await StepsAsync(first.Id)).Single().State);
+
+        // Before the next transfer leaves, the old one is looked up by the exchange's id, and the
+        // exchange answers "not listed": it has not turned up, and the next transfer is sent.
+        await database.ExecuteAsync(
+            $"UPDATE \"{S}\".\"SettlementSteps\" SET \"LastLookupAt\" = now() - interval '6 minutes' WHERE \"Id\" = '{old.Id}'");
+        await WithdrawalLookupsMayGoAsync();
+        var lookups = setup.Money.LookupCalls;
+        await PassAsync(setup);
+        Assert.NotNull((await RunAsync(first.Id)).FinishedAt);
+        await DueAsync();
+        await PassAsync(setup);
+        await PassAsync(setup);
+
+        Assert.True(setup.Money.LookupCalls > lookups);
+        Assert.Empty(await PausesAsync());
+        Assert.Equal(SettlementStepState.NotSent, (await StepsAsync(first.Id)).Single().State);
+        var second = (await RunsAsync()).Single(r => r.Id != first.Id);
+        var next = Assert.Single(await StepsAsync(second.Id));
+        Assert.Equal(SettlementStepState.Accepted, next.State);
+        Assert.Equal(2, Withdrawals(setup).Count);
+
+        // Listed again under that id, it has turned up: it takes its result and the account is paused.
+        setup.Money.Change(old.ClientId!, r =>
+        {
+            r.NeverListed = false;
+            r.WithdrawalState = WithdrawalState.Completed;
+            r.TxId = "tx-late";
+            r.Fee = 1m;
+        });
+        await database.ExecuteAsync(
+            $"UPDATE \"{S}\".\"SettlementSteps\" SET \"NextLookupAt\" = now() - interval '1 second', \"LastLookupAt\" = now() - interval '6 minutes' WHERE \"Id\" = '{old.Id}'");
+        await WithdrawalLookupsMayGoAsync();
+        await PassAsync(setup);
+
+        Assert.Equal(SettlementStepState.Done, (await StepsAsync(first.Id)).Single().State);
+        var pause = Assert.Single(await PausesAsync());
+        Assert.Equal((SettlementPauseData.AccountScope(setup.Account.AccountKey), SettlementPauseReason.LateResult), (pause.Scope, pause.Reason));
+        Assert.Equal(2, Withdrawals(setup).Count);
     }
 }

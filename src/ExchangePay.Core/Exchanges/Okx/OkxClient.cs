@@ -90,7 +90,8 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
                 Asset = asset,
                 Chain = chain,
                 NetworkId = networkId,
-                ChainName = NullIfEmpty(OkxChains.Label(asset, chain)),
+                ChainName = DisplayText(OkxChains.Label(asset, chain)),
+                AssetName = DisplayText(row.Str("name")),
                 DepositEnabled = row.Bool("canDep") ?? false,
                 WithdrawEnabled = row.Bool("canWd") ?? false,
                 MinDeposit = Positive(row.Dec("minDep")),
@@ -98,6 +99,7 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
                 Confirmations = (int?)row.Long("minDepArrivalConfirm"),
                 WithdrawFee = row.Dec("fee"),
                 WithdrawMin = row.Dec("minWd"),
+                WithdrawMax = Positive(row.Dec("maxWd")),
                 WithdrawPrecision = (int?)row.Long("wdTickSz"),
                 MemoRequired = row.Bool("needTag"),
                 ContractAddress = NullIfEmpty(row.Str("ctAddr"))
@@ -166,8 +168,10 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
             var startMs = start.ToUnixTimeMilliseconds();
             var endMs = end.ToUnixTimeMilliseconds();
             var after = endMs + 1;
+            var pages = Pages(PageSize);
             while (true)
             {
+                pages.Next();
                 var page = await SignedAsync(HttpMethod.Get, "/api/v5/asset/deposit-history",
                 [
                     new("after", after.Inv()),
@@ -344,8 +348,23 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
             ?? throw UnknownOutcome("OKX accepted the withdrawal request without naming the withdrawal. Look it up by its client id before sending again."));
     }
 
+    public const string DividedDestinationText =
+        "OKX takes the address and the memo of a withdrawal as one text with a colon between them. " +
+        "With a colon inside the address or the memo OKX could divide the two at another place, so this withdrawal is not asked of OKX.";
+
+    /// <summary>
+    /// OKX takes address and memo as one text, "address:memo". Without a memo the address goes as it is,
+    /// whatever it holds. With a memo, a colon inside the address or inside the memo would leave more than
+    /// one place to divide the text at, and a memo read wrongly is money that does not arrive: such a pair
+    /// is not sent.
+    /// </summary>
+    public static string? DestinationProblem(string address, string? memo) =>
+        !string.IsNullOrEmpty(memo) && (address.Contains(':') || memo.Contains(':')) ? DividedDestinationText : null;
+
     internal static string WithdrawBody(WithdrawalRequest request)
     {
+        if (DestinationProblem(request.Address, request.Memo) is { } problem)
+            throw new ArgumentException(problem, nameof(request));
         // OKX writes addresses of tag coins as "address:tag".
         var toAddr = string.IsNullOrEmpty(request.Memo) ? request.Address : $"{request.Address}:{request.Memo}";
         var buffer = new ArrayBufferWriter<byte>();
@@ -401,22 +420,6 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
     /// <summary>Raw status of a request that OKX named itself and that its answer to a lookup does not hold.</summary>
     internal const string NotListed = ExchangeLookup.NotListed;
 
-    /// <summary>
-    /// Reads the entry a lookup found. An entry that cannot be read does not tell where the request stands.
-    /// That is "cannot tell" as well: the request exists, so it must not pass for missing or refused.
-    /// </summary>
-    private T ReadListed<T>(Func<T> read, string what)
-    {
-        try
-        {
-            return read();
-        }
-        catch (Exception e) when (e is FormatException or OverflowException)
-        {
-            throw UnknownOutcome($"The {what} is listed, but its entry could not be read.");
-        }
-    }
-
     internal static WithdrawalStatus ParseWithdrawal(JsonElement row)
     {
         var state = row.Str("state") ?? "";
@@ -431,7 +434,12 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
             Fee = feeAsset is null || string.Equals(feeAsset, asset, StringComparison.OrdinalIgnoreCase) ? row.Dec("fee") : null,
             // Without the fee: OKX takes it on top.
             Amount = row.Dec("amt"),
-            RawStatus = state
+            RawStatus = state,
+            Asset = NullIfEmpty(asset)?.ToUpperInvariant(),
+            Address = NullIfEmpty(row.Str("to")),
+            // One of the three, by the currency; a currency without one lists none.
+            Memo = NullIfEmpty(row.Str("tag")) ?? NullIfEmpty(row.Str("pmtId")) ?? NullIfEmpty(row.Str("memo")),
+            ClientId = NullIfEmpty(row.Str("clientId"))
         };
     }
 
@@ -587,7 +595,7 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
             // OKX on this call: "The success or failure of the request does not necessarily reflect the actual
             // transfer result." A failure answer is therefore no proof that nothing moved. Only an answer that
             // shows OKX never took the request up (the key, the signature, the rate limit) is a refusal.
-            throw new ExchangeApiException(Exchange, ex.HttpStatus, ex.Code, ex.ExchangeMessage, outcomeUnknown: true);
+            throw ex.WithMessage(ex.ExchangeMessage, outcomeUnknown: true);
         }
         // For the same reason an accepted transfer is never reported as done here: the state call says how it
         // ended. An answer that does not name the transfer says even less, and it is no refusal either.
@@ -604,7 +612,7 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
             w.WriteStartObject();
             w.WriteString("type", "0"); // 0 = within this account
             w.WriteString("ccy", request.Asset.ToUpperInvariant());
-            w.WriteString("amt", Plain(request.Amount));
+            w.WriteString("amt", Digits.Plain(request.Amount));
             w.WriteString("from", AccountCode(request.From));
             w.WriteString("to", AccountCode(request.To));
             w.WriteString("clientId", request.ClientId);
@@ -691,7 +699,7 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
             w.WriteString("tdMode", "cash"); // plain spot: nothing is borrowed
             w.WriteString("side", "sell");
             w.WriteString("ordType", "market");
-            w.WriteString("sz", Plain(request.Amount));
+            w.WriteString("sz", Digits.Plain(request.Amount));
             w.WriteString("tgtCcy", "base_ccy"); // sz is an amount of the base asset
             // Without this OKX sells less when the balance is short. Refusing keeps "sell exactly this much".
             w.WriteBoolean("banAmend", true);
@@ -820,9 +828,6 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
     private static bool MayMeanUnknownToOkx(ExchangeApiException ex) =>
         TurnedDown(ex) && ex.Code is { Length: > 0 } code && !(code.Length == 5 && code.StartsWith("50", StringComparison.Ordinal));
 
-    /// <summary>An amount in plain digits without trailing zeros. The value itself is not changed.</summary>
-    private static string Plain(decimal value) => value.ToString("0.############################", CultureInfo.InvariantCulture);
-
     /// <summary>
     /// Sends a signed request and returns the answer's <c>data</c>. The signature covers
     /// timestamp + METHOD + path with query + body.
@@ -830,6 +835,8 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
     internal async Task<JsonElement> SignedAsync(HttpMethod method, string path, IEnumerable<KeyValuePair<string, string?>> query, string? body,
         CancellationToken cancellationToken, TimeSpan? goodFor = null)
     {
+        RequireKeyThatCanBeSent();
+        RequirePassphraseThatCanBeSent();
         var queryString = RequestSigner.BuildQuery(query);
         var requestPath = queryString.Length == 0 ? path : $"{path}?{queryString}";
         var now = Time.GetUtcNow();
@@ -857,7 +864,8 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
         var message = NullIfEmpty(failed.Str("sMsg")) ?? NullIfEmpty(root.Str("msg"));
         // Batch-style answers put the reason in data[].sMsg.
         message ??= (root.Obj("data") ?? default).Items().Select(d => NullIfEmpty(d.Str("sMsg"))).FirstOrDefault(m => m is not null);
-        return (NullIfEmpty(failed.Str("sCode")) ?? root.Str("code"), Redact(message ?? "Request failed"));
+        // An error text is shown to people and logged; it must never carry any part of the key.
+        return (NullIfEmpty(failed.Str("sCode")) ?? root.Str("code"), Credentials.Redact(message ?? ExchangeWords.NoMessage));
     }
 
     /// <summary>OKX answers HTTP 200 with a non-zero <c>code</c> when a request fails.</summary>
@@ -893,17 +901,4 @@ public sealed class OkxClient(HttpClient http, ExchangeConnectionOptions options
     /// </summary>
     protected override bool IsOutcomeUnknown(HttpStatusCode status, string? code) =>
         base.IsOutcomeUnknown(status, code) || code is "50001" or "50004" or "50005" or "50013" or "50026";
-
-    // An error text is shown to people and logged; it must never carry the secret or the passphrase.
-    private string Redact(string message)
-    {
-        foreach (var secret in new[] { Credentials.ApiSecret, Credentials.Passphrase })
-        {
-            if (!string.IsNullOrEmpty(secret) && secret.Length >= 4)
-                message = message.Replace(secret, "***", StringComparison.Ordinal);
-        }
-        return message;
-    }
-
-    private static decimal? Positive(decimal? value) => value is > 0 ? value : null;
 }

@@ -1,0 +1,116 @@
+@using BTCPayServer.Plugins.ExchangePay.Services
+@model RemovalProgress
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Removing ExchangePay from this server"]).SetCategory(WellKnownCategories.Server));
+    var running = Model.Stage == RemovalStage.Running;
+    // A removal that is done leaves one step open at most: the order to uninstall, when it was refused.
+    var done = Model.Stage == RemovalStage.Done;
+    string Mark(RemovalStep step) =>
+        Model.Reached(step) ? StringLocalizer["done"].Value
+        : done ? StringLocalizer["by hand"].Value
+        : Model.Step == step ? (Model.Stage == RemovalStage.Failed ? StringLocalizer["stopped here"].Value : StringLocalizer["now"].Value)
+        : StringLocalizer["waiting"].Value;
+    string Class(RemovalStep step) =>
+        Model.Reached(step) ? "bg-success"
+        : done || Model.Step == step ? (Model.Stage == RemovalStage.Failed ? "bg-danger" : "bg-warning text-dark")
+        : "bg-secondary";
+}
+@section PageHeadContent {
+    @if (running)
+    {
+        @* The page asks again by itself for as long as the removal runs. No script is needed for it. *@
+        <meta http-equiv="refresh" content="2" />
+    }
+}
+
+<div class="sticky-header align-items-start">
+    <div class="d-flex flex-column gap-1 flex-grow-1">
+        <h2 class="mb-0">@ViewData["Title"]</h2>
+    </div>
+</div>
+<partial name="_StatusMessage" />
+
+<div class="row">
+    <div class="col-xl-8 col-xxl-constrain">
+        @if (Model.Stage == RemovalStage.Done)
+        {
+            <div class="alert alert-success" role="alert" id="RemovalDone">
+                <span text-translate="true">ExchangePay's data is removed from this server.</span>
+                @if (Model.UninstallQueued)
+                {
+                    <span id="RestartNow" text-translate="true">Restart BTCPay Server now: at its next start it takes the plugin's files away. Until then the plugin's pages answer "not found".</span>
+                }
+            </div>
+            @if (!Model.UninstallQueued)
+            {
+                <div class="alert alert-warning" role="alert" id="UninstallByHand">
+                    <span text-translate="true">BTCPay Server could not be told to uninstall the plugin. Uninstall it on the server's plugins page before the next restart; a start that still finds the plugin sets its tables up again, empty.</span>
+                    <a asp-area="@BTCPayServer.Plugins.PluginManagement.PluginManagerPlugin.Area" asp-controller="UIPluginManager" asp-action="ListPlugins" class="alert-link" id="ToPlugins" text-translate="true">The server's plugins</a>
+                    @if (!string.IsNullOrEmpty(Model.UninstallError))
+                    {
+                        <div class="mt-2" id="UninstallError">@Model.UninstallError</div>
+                    }
+                </div>
+            }
+        }
+        else if (Model.Stage == RemovalStage.Failed)
+        {
+            <div class="alert alert-danger" role="alert" id="RemovalFailed">
+                <span text-translate="true">The removal stopped before it was finished. What it had done stays done, and the plugin does no work any more. It can go on from here. The server's log says more about what stopped it.</span>
+                <div class="mt-2" id="RemovalError">@Model.Error</div>
+            </div>
+            <form method="post" asp-action="Again" id="RemovalAgain" class="mb-4">
+                <button type="submit" class="btn btn-danger" id="RemoveAgain" text-translate="true">Go on with the removal</button>
+            </form>
+        }
+        else
+        {
+            <p id="RemovalRunning" text-translate="true">The removal is running. This page shows how far it is; it can be left and opened again.</p>
+        }
+
+        <ol class="list-group list-group-numbered" id="RemovalSteps">
+            <li class="list-group-item d-flex justify-content-between align-items-start" data-step="@RemovalStep.StopWork">
+                <span class="ms-2 me-auto" text-translate="true">The plugin stops working: its workers end, its pages close.</span>
+                <span class="badge @Class(RemovalStep.StopWork)">@Mark(RemovalStep.StopWork)</span>
+            </li>
+            <li class="list-group-item d-flex justify-content-between align-items-start" data-step="@RemovalStep.Stores">
+                <span class="ms-2 me-auto">
+                    <span text-translate="true">The stores stop naming the plugin.</span>
+                    @if (Model.Stores is { } stores)
+                    {
+                        <span class="d-block text-secondary" id="StoresCleaned">@StringLocalizer["{0} stores cleaned.", stores.Stores] @(stores.Template ? StringLocalizer["The settings new stores start with were cleaned too."].Value : "")</span>
+                    }
+                </span>
+                <span class="badge @Class(RemovalStep.Stores)">@Mark(RemovalStep.Stores)</span>
+            </li>
+            <li class="list-group-item d-flex justify-content-between align-items-start" data-step="@RemovalStep.Payouts">
+                <span class="ms-2 me-auto">
+                    <span text-translate="true">Payouts that wait are cancelled.</span>
+                    @if (Model.Payouts is { } payouts)
+                    {
+                        <span class="d-block text-secondary" id="PayoutsCleaned">@StringLocalizer["{0} payouts cancelled, {1} left in progress.", payouts.Cancelled, payouts.LeftInProgress]</span>
+                    }
+                </span>
+                <span class="badge @Class(RemovalStep.Payouts)">@Mark(RemovalStep.Payouts)</span>
+            </li>
+            <li class="list-group-item d-flex justify-content-between align-items-start" data-step="@RemovalStep.Invoices">
+                <span class="ms-2 me-auto">
+                    <span text-translate="true">The invoices lose the plugin's part.</span>
+                    @if (Model.Invoices is { } invoices)
+                    {
+                        <span class="d-block text-secondary" id="InvoicesCleaned">@StringLocalizer["{0} unpaid prompts removed. {1} prompts stay, on invoices that were paid through the plugin.", invoices.PromptsRemoved, invoices.PromptsKept]</span>
+                    }
+                </span>
+                <span class="badge @Class(RemovalStep.Invoices)">@Mark(RemovalStep.Invoices)</span>
+            </li>
+            <li class="list-group-item d-flex justify-content-between align-items-start" data-step="@RemovalStep.Tables">
+                <span class="ms-2 me-auto" text-translate="true">The plugin's own tables are dropped.</span>
+                <span class="badge @Class(RemovalStep.Tables)">@Mark(RemovalStep.Tables)</span>
+            </li>
+            <li class="list-group-item d-flex justify-content-between align-items-start" data-step="@RemovalStep.Uninstall">
+                <span class="ms-2 me-auto" text-translate="true">BTCPay Server is told to uninstall the plugin at its next start.</span>
+                <span class="badge @Class(RemovalStep.Uninstall)">@Mark(RemovalStep.Uninstall)</span>
+            </li>
+        </ol>
+    </div>
+</div>

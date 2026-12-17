@@ -79,6 +79,7 @@ public sealed class BinanceClient(HttpClient http, ExchangeConnectionOptions opt
             var asset = coin.Str("coin")?.ToUpperInvariant();
             if (string.IsNullOrEmpty(asset) || coin.Bool("isLegalMoney") == true)
                 continue;
+            var assetName = DisplayText(coin.Str("name"));
             // The default network first, so it wins when two codes mean the same network (BTC and SEGWITBTC).
             foreach (var n in coin.Arr("networkList").OrderByDescending(n => n.Bool("isDefault") == true))
             {
@@ -91,13 +92,15 @@ public sealed class BinanceClient(HttpClient http, ExchangeConnectionOptions opt
                     Asset = asset,
                     Chain = chain,
                     NetworkId = chains.Resolve(asset, chain),
-                    ChainName = NullIfEmpty(n.Str("name")),
+                    ChainName = DisplayText(n.Str("name")),
+                    AssetName = assetName,
                     DepositEnabled = n.Bool("depositEnable") ?? false,
                     WithdrawEnabled = n.Bool("withdrawEnable") ?? false,
                     MinDeposit = Positive(n.Dec("depositDust")),
                     Confirmations = (int?)n.Long("minConfirm"),
                     WithdrawFee = n.Dec("withdrawFee"),
                     WithdrawMin = n.Dec("withdrawMin"),
+                    WithdrawMax = Positive(n.Dec("withdrawMax")),
                     WithdrawPrecision = Decimals(n.Dec("withdrawIntegerMultiple")),
                     MemoRequired = n.Bool("withdrawTag") ?? n.Bool("sameAddress"),
                     ContractAddress = NullIfEmpty(n.Str("contractAddress"))
@@ -133,8 +136,10 @@ public sealed class BinanceClient(HttpClient http, ExchangeConnectionOptions opt
         var result = new Dictionary<string, DepositRecord>();
         foreach (var (start, end) in TimeWindows.Split(query.From, query.To, MaxWindow))
         {
+            var pages = Pages(PageSize);
             for (var offset = 0; ; offset += PageSize)
             {
+                pages.Next();
                 var page = await SignedAsync(HttpMethod.Get, "/sapi/v1/capital/deposit/hisrec",
                 [
                     new("startTime", start.ToUnixTimeMilliseconds().Inv()),
@@ -299,22 +304,6 @@ public sealed class BinanceClient(HttpClient http, ExchangeConnectionOptions opt
         return null;
     }
 
-    /// <summary>
-    /// Reads the entry a lookup found. An entry that cannot be read does not tell where the request stands.
-    /// That is "cannot tell" as well: the request exists, so it must not pass for missing or refused.
-    /// </summary>
-    private T ReadListed<T>(Func<T> read, string what)
-    {
-        try
-        {
-            return read();
-        }
-        catch (Exception e) when (e is FormatException or OverflowException)
-        {
-            throw UnknownOutcome($"The {what} is listed, but its entry could not be read.");
-        }
-    }
-
     internal static WithdrawalStatus ParseWithdrawal(JsonElement row)
     {
         var status = row.Str("status");
@@ -326,7 +315,11 @@ public sealed class BinanceClient(HttpClient http, ExchangeConnectionOptions opt
             TxId = NullIfEmpty(row.Str("txId")),
             Fee = row.Dec("transactionFee"),
             Amount = row.Dec("amount"),
-            RawStatus = status
+            RawStatus = status,
+            Asset = NullIfEmpty(row.Str("coin"))?.ToUpperInvariant(),
+            Address = NullIfEmpty(row.Str("address")),
+            Memo = NullIfEmpty(row.Str("addressTag")),
+            ClientId = NullIfEmpty(row.Str("withdrawOrderId"))
         };
     }
 
@@ -340,6 +333,100 @@ public sealed class BinanceClient(HttpClient http, ExchangeConnectionOptions opt
         "0" or "2" or "4" => WithdrawalState.Pending,
         _ => WithdrawalState.Unknown
     };
+
+    // What the gift card calls answer with for a request that was carried out, in "code".
+    private const string GiftCardCarriedOut = "000000";
+
+    /// <summary>
+    /// What a gift card holds, by its Gift Card Number ("referenceNo"). The number is not the code that
+    /// redeems the card, and the read takes nothing from it. Binance does not document what it answers for
+    /// a card that was redeemed, has expired or never existed; anything but a card it calls valid is
+    /// passed on as not valid, or as the refusal Binance gave.
+    /// </summary>
+    public override async Task<GiftCardCheck> CheckGiftCardAsync(string number, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(number);
+        var root = await SignedAsync(HttpMethod.Get, "/sapi/v1/giftcard/verify", [new("referenceNo", number.Trim())], cancellationToken).ConfigureAwait(false);
+        if (GiftCardData(root) is not { } data || data.Bool("valid") is not { } valid)
+            throw new ExchangeApiException(Exchange, null, null, "Binance's answer about the gift card does not say whether the card is valid.");
+        if (!valid)
+            return new GiftCardCheck { Valid = false };
+        var asset = NullIfEmpty(data.Str("token"))?.ToUpperInvariant();
+        if (asset is null || data.Number("amount") is not { } amount || amount <= 0)
+            throw new ExchangeApiException(Exchange, null, null, "Binance's answer about the gift card does not say what the card holds.");
+        return new GiftCardCheck { Valid = true, Asset = asset, Amount = amount };
+    }
+
+    /// <summary>
+    /// Redeems a gift card by its code. The request is sent once and has no id of its own: Binance has no
+    /// call that lists what an account redeemed, so an answer that was lost stays open, and all that can be
+    /// asked afterwards is whether the card's number is still valid. The code travels where every parameter
+    /// of a signed request travels, in the address of the request; this library writes no address down, and
+    /// no error repeats the code.
+    /// </summary>
+    public override async Task<GiftCardRedemption> RedeemGiftCardAsync(GiftCardRedemptionRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.Code);
+        var code = request.Code.Trim();
+        return await WithoutRepeatingAsync(async () =>
+        {
+            var root = await SignedAsync(HttpMethod.Post, "/sapi/v1/giftcard/redeemCode",
+            [
+                new("code", code),
+                // Binance counts wrong entries for each end user of a platform when it is told who they are.
+                new("externalUid", NullIfEmpty(request.PayerReference))
+            ], cancellationToken, MoneyRecvWindow).ConfigureAwait(false);
+            var data = GiftCardData(root);
+            var asset = NullIfEmpty(data?.Str("token"))?.ToUpperInvariant();
+            // A success that does not say what was credited is no refusal: the card may be spent.
+            if (asset is null || data?.Number("amount") is not { } amount || amount <= 0)
+                throw UnknownOutcome("Binance answered the redemption without saying what was credited.");
+            return new GiftCardRedemption { Asset = asset, Amount = amount, Reference = NullIfEmpty(data?.Str("referenceNo")) };
+        }, code).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The "data" of a gift card answer. These calls answer in an envelope of their own: "success" and the
+    /// code "000000" for a request that was carried out, and otherwise the reason in "message". An envelope
+    /// that says no is read like an error status with the same code: a refusal, unless the code is one of
+    /// Binance's own for "nobody knows what became of the request".
+    /// </summary>
+    private JsonElement? GiftCardData(JsonElement root)
+    {
+        var code = root.Str("code");
+        var data = root.Obj("data");
+        if (root.Bool("success") != false && (data is not null || code is null or GiftCardCarriedOut))
+            return data;
+        var status = code switch
+        {
+            "-2014" or "-2015" or "-1002" => HttpStatusCode.Unauthorized,
+            "-1003" or "-1015" => HttpStatusCode.TooManyRequests,
+            _ => HttpStatusCode.BadRequest
+        };
+        var words = NullIfEmpty(root.Str("message")) ?? NullIfEmpty(root.Str("msg")) ?? ExchangeWords.NoMessage;
+        throw new ExchangeApiException(Exchange, status, code, Credentials.Redact(words), IsOutcomeUnknown(status, code), answeredWith: HttpStatusCode.OK);
+    }
+
+    /// <summary>
+    /// Binance documents four codes of its own for gift cards and none for a wrong, a redeemed or an
+    /// expired code, so those come back as <see cref="GiftCardRefusal.Other"/>: a caller that counts wrong
+    /// entries has to count them as well.
+    /// </summary>
+    public override GiftCardRefusal ReadGiftCardRefusal(ExchangeApiException refusal)
+    {
+        ArgumentNullException.ThrowIfNull(refusal);
+        return refusal.Code switch
+        {
+            // Too many wrong codes within 24 hours, and too many wrong numbers within an hour.
+            "-18004" or "-18005" => GiftCardRefusal.LockedOut,
+            // The amount is too small, and the card's token is not supported.
+            "-18006" or "-18007" => GiftCardRefusal.NotAccepted,
+            // The key, the address it came from or what it may do.
+            "-2014" or "-2015" or "-1002" => GiftCardRefusal.KeyCannot,
+            _ => base.ReadGiftCardRefusal(refusal)
+        };
+    }
 
     // Deposits are credited to the Spot wallet, spot orders trade from it and withdrawals are taken from it
     // (walletType 0), so nothing has to be moved: HasSeparateTradingWallet stays false.
@@ -485,7 +572,7 @@ public sealed class BinanceClient(HttpClient http, ExchangeConnectionOptions opt
             new("side", "SELL"),
             new("type", "MARKET"),
             // The amount of the base asset. (quoteOrderQty would sell whatever it takes to receive an amount.)
-            new("quantity", Plain(request.Amount)),
+            new("quantity", Digits.Plain(request.Amount)),
             new("newClientOrderId", request.ClientId),
             // The full answer lists the fills, and only they say what the sale cost.
             new("newOrderRespType", "FULL")
@@ -633,8 +720,7 @@ public sealed class BinanceClient(HttpClient http, ExchangeConnectionOptions opt
     {
         // A key that cannot travel in a header is turned down before anything is built from it, in words
         // that do not repeat it. Nothing was sent, so this is a refusal.
-        if (!IsHeaderValue(Credentials.ApiKey))
-            throw new ExchangeApiException(Exchange, null, null, "The API key holds characters that cannot be sent to Binance. Nothing was sent.");
+        RequireKeyThatCanBeSent();
         var query = RequestSigner.BuildQuery(parameters.Concat(
         [
             new("recvWindow", recvWindow.Inv()),
@@ -643,15 +729,12 @@ public sealed class BinanceClient(HttpClient http, ExchangeConnectionOptions opt
         var signature = RequestSigner.Binance(Credentials.ApiSecret, query);
         using var request = new HttpRequestMessage(method, MakeUri($"{path}?{query}&signature={signature}"));
         if (!request.Headers.TryAddWithoutValidation("X-MBX-APIKEY", Credentials.ApiKey))
-            throw new ExchangeApiException(Exchange, null, null, "The API key holds characters that cannot be sent to Binance. Nothing was sent.");
+            throw CannotBeSent("API key");
         return await SendAsync(request, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Printable ASCII without spaces: what a key is made of, and all a header value may safely carry.</summary>
-    private static bool IsHeaderValue(string value) => value.Length > 0 && value.All(c => c is > ' ' and < (char)127);
-
     protected override (string? Code, string Message) ReadError(JsonElement root) =>
-        (root.Str("code"), root.Str("msg") ?? "Request failed");
+        (root.Str("code"), NullIfEmpty(root.Str("msg")) ?? ExchangeWords.NoMessage);
 
     /// <summary>
     /// Binance's own words for "nobody knows what became of the request": -1006 ("Execution status
@@ -663,11 +746,7 @@ public sealed class BinanceClient(HttpClient http, ExchangeConnectionOptions opt
     protected override bool IsOutcomeUnknown(HttpStatusCode status, string? code) =>
         base.IsOutcomeUnknown(status, code) || code is "-1000" or "-1001" or "-1006" or "-1007";
 
-    private static decimal? Positive(decimal? value) => value is > 0 ? value : null;
-
     private static decimal? Larger(decimal? a, decimal? b) => a is null ? b : b is null ? a : Math.Max(a.Value, b.Value);
-
-    private static decimal? Smaller(decimal? a, decimal? b) => a is null ? b : b is null ? a : Math.Min(a.Value, b.Value);
 
     /// <summary>The smallest step that is a multiple of both steps, so an amount cut to it passes both.</summary>
     private static decimal? CommonStep(decimal? a, decimal? b)
@@ -685,9 +764,6 @@ public sealed class BinanceClient(HttpClient http, ExchangeConnectionOptions opt
         list is { ValueKind: JsonValueKind.Array } array
             ? array.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!).ToArray()
             : [];
-
-    /// <summary>An amount in plain digits without trailing zeros. The value itself is not changed.</summary>
-    private static string Plain(decimal value) => value.ToString("0.############################", CultureInfo.InvariantCulture);
 
     /// <summary>Number of decimals of a step such as 0.001. Null when the step is missing or zero.</summary>
     private static int? Decimals(decimal? step)

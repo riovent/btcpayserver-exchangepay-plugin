@@ -1,5 +1,4 @@
 @using BTCPayServer.Plugins.ExchangePay.Controllers
-@using BTCPayServer.Plugins.ExchangePay.Hosting
 @using BTCPayServer.Plugins.ExchangePay.Services
 @using ExchangePay.Core
 @model DepositsViewModel
@@ -29,8 +28,8 @@
         _ => StringLocalizer["To decide"].Value
     };
 
-    var followDays = DepositWatcher.FollowLimit.Days;
-    var reachDays = DepositWatcher.FollowReach.Days;
+    var followDays = DepositFollowPolicy.FollowLimit.Days;
+    var reachDays = DepositFollowPolicy.FollowReach.Days;
 }
 
 <div class="sticky-header align-items-start">
@@ -319,10 +318,14 @@ else
     <div class="mt-3" id="DepositPages">
         <vc:pager view-model="Model" />
     </div>
+    @if (Model.AtReach)
+    {
+        <p class="text-secondary" id="DepositsReach">@StringLocalizer["This list is paged through its newest {0} rows. Narrow it with the filters to see older ones.", ListPagerViewModel.Reach + Model.Count]</p>
+    }
 }
 
 <h3 class="mt-5 mb-3" text-translate="true">A payment that is not listed</h3>
-<p class="text-secondary">@StringLocalizer["The server reads an account whose key works while an invoice waits for a payment there, for as long as BTCPay Server keeps watching that invoice afterwards, and, for up to {0} days after it first read the deposit, while the payment of a deposit that belongs to an invoice can still change. A payment that arrived at another time is not known here until the account is read for that time.", DepositWatcher.FollowLimit.Days]</p>
+<p class="text-secondary">@StringLocalizer["The server reads an account whose key works while an invoice waits for a payment there, for as long as BTCPay Server keeps watching that invoice afterwards, and, for up to {0} days after it first read the deposit, while the payment of a deposit that belongs to an invoice can still change. A payment that arrived at another time is not known here until the account is read for that time.", DepositFollowPolicy.FollowLimit.Days]</p>
 @if (Model.CanLook)
 {
     <form method="post" asp-action="Look" asp-route-storeId="@Model.StoreId" id="LookForm" class="row g-3 align-items-end">

@@ -27,14 +27,19 @@ public sealed class PayoutOffers : BackgroundService
     }
 
     private readonly IDbContextFactory<ExchangePayDbContext> _dbFactory;
+    private readonly AccountCatalogues _catalogues;
+    private readonly RemovalState _removal;
     private readonly TimeProvider _time;
     private readonly ILogger<PayoutOffers> _logger;
-    private readonly SemaphoreSlim _signal = new(0, 1);
+    private readonly WakeSignal _signal = new();
     private volatile Snapshot _snapshot = Snapshot.Empty;
 
-    public PayoutOffers(IDbContextFactory<ExchangePayDbContext> dbFactory, AccountService accounts, TimeProvider time, ILogger<PayoutOffers> logger)
+    public PayoutOffers(IDbContextFactory<ExchangePayDbContext> dbFactory, AccountService accounts, AccountCatalogues catalogues,
+        RemovalState removal, TimeProvider time, ILogger<PayoutOffers> logger)
     {
         _dbFactory = dbFactory;
+        _catalogues = catalogues;
+        _removal = removal;
         _time = time;
         _logger = logger;
         accounts.Changed += _ => Raise();
@@ -43,9 +48,12 @@ public sealed class PayoutOffers : BackgroundService
     /// <summary>When the list was last built; null before the first build.</summary>
     public DateTimeOffset? BuiltAt { get; private set; }
 
-    /// <summary>True when an account of the store may offer payouts in the asset.</summary>
+    /// <summary>
+    /// True when an account of the store may offer payouts in the asset. Never once the plugin's data is
+    /// being removed: the list in memory outlives the accounts it was built from.
+    /// </summary>
     public bool IsOffered(string storeId, string asset) =>
-        _snapshot.AssetsByStore.TryGetValue(storeId, out var assets) && assets.Contains(asset);
+        !_removal.Begun && _snapshot.AssetsByStore.TryGetValue(storeId, out var assets) && assets.Contains(asset);
 
     /// <summary>
     /// The smallest stored withdrawal minimum for the asset on the network among all paying accounts on the
@@ -60,6 +68,12 @@ public sealed class PayoutOffers : BackgroundService
     /// Whether an account may pay payouts at all, by what is stored: enabled, a receiving account with
     /// "pay payouts" and "may withdraw" on, a key that passes the check for withdrawing, a client that
     /// withdraws through the exchange's API, and an exchange whose fee mode is known.
+    /// <para>
+    /// A key the exchange refused does not end the offer. BTCPay shows the payouts of a store only for
+    /// the methods the store is offered, so an offer that ended with the refusal would take the payouts that
+    /// wait out of BTCPay's page until the key is repaired. The Send page refuses such an account and says
+    /// why (<see cref="PayoutPlanner.WhyNotPaying"/>).
+    /// </para>
     /// </summary>
     public static bool Pays(AccountData account)
     {
@@ -80,9 +94,11 @@ public sealed class PayoutOffers : BackgroundService
 
         var assetsByStore = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var minimums = new Dictionary<(string, string), decimal>();
-        foreach (var account in candidates.Where(Pays))
+        var paying = candidates.Where(Pays).ToList();
+        var lists = await _catalogues.OfAsync(db, paying.Select(a => a.Id), cancellationToken);
+        foreach (var account in paying)
         {
-            foreach (var network in AccountService.ParseCatalogue(account.Catalogue).Where(n => n.WithdrawEnabled))
+            foreach (var network in lists[account.Id].Where(n => n.WithdrawEnabled))
             {
                 if (!assetsByStore.TryGetValue(account.StoreId, out var assets))
                     assetsByStore[account.StoreId] = assets = new HashSet<string>(StringComparer.Ordinal);
@@ -95,6 +111,21 @@ public sealed class PayoutOffers : BackgroundService
             }
         }
 
+        // A store keeps the method of every asset a withdrawal of it is still on its way in, whatever became
+        // of the account meanwhile: BTCPay shows a store's payouts only for the methods it is offered, and
+        // a payout that is being paid has to stay on its page.
+        var onTheirWay = await db.PayoutWithdrawals.AsNoTracking()
+            .Where(w => w.State == PayoutWithdrawalState.Created || w.State == PayoutWithdrawalState.Queued ||
+                        w.State == PayoutWithdrawalState.Sending || w.State == PayoutWithdrawalState.Accepted ||
+                        w.State == PayoutWithdrawalState.Unknown || w.State == PayoutWithdrawalState.Duplicate)
+            .Select(w => new { w.StoreId, w.Asset }).Distinct().ToListAsync(cancellationToken);
+        foreach (var open in onTheirWay)
+        {
+            if (!assetsByStore.TryGetValue(open.StoreId, out var assets))
+                assetsByStore[open.StoreId] = assets = new HashSet<string>(StringComparer.Ordinal);
+            assets.Add(open.Asset);
+        }
+
         _snapshot = new Snapshot(
             assetsByStore.ToDictionary(p => p.Key, p => (IReadOnlySet<string>)p.Value, StringComparer.Ordinal),
             minimums);
@@ -102,17 +133,7 @@ public sealed class PayoutOffers : BackgroundService
     }
 
     /// <summary>Asks for a build at once, for a change made in this process.</summary>
-    public void Raise()
-    {
-        try
-        {
-            _signal.Release();
-        }
-        catch (SemaphoreFullException)
-        {
-            // Already raised: one build covers all of them.
-        }
-    }
+    public void Raise() => _signal.Raise();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

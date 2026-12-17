@@ -109,6 +109,19 @@ public sealed class StandInExchangeTests
     }
 
     [Fact]
+    public void The_example_in_the_reason_is_a_value_that_can_be_used()
+    {
+        var error = Assert.Throws<FormatException>(() => StandInExchange.Parse(""));
+
+        // The example names an exchange of this version, whichever exchanges that version has.
+        var example = System.Text.RegularExpressions.Regex.Match(error.Message, @"as in (\S+=https://\S+)\.$");
+        Assert.True(example.Success, error.Message);
+        var standIn = StandInExchange.Parse(example.Groups[1].Value);
+        Assert.Same(global::ExchangePay.Core.Exchanges.ExchangeRegistry.All[0], standIn.Exchange);
+        Assert.True(standIn.RestBase.IsLoopback);
+    }
+
+    [Fact]
     public void Only_the_named_exchange_is_given_the_address()
     {
         var standIn = StandInExchange.Parse(Setting);

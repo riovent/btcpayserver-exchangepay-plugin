@@ -202,7 +202,8 @@ public sealed class BTCPayInvoiceLookup(InvoiceRepository invoices) : IInvoiceLo
         // A top-up invoice has no price until it is paid.
         Price = invoice.IsUnsetTopUp() ? null : invoice.Price,
         Currency = invoice.Currency,
-        CreatedAt = invoice.InvoiceTime
+        CreatedAt = invoice.InvoiceTime,
+        Archived = invoice.Archived
     };
 
     internal static InvoiceStage ToStage(InvoiceStatus status) => status switch

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using Microsoft.EntityFrameworkCore;
@@ -17,14 +18,19 @@ namespace BTCPayServer.Plugins.ExchangePay.Hosting;
 public sealed class CatalogueRefresher(
     IDbContextFactory<ExchangePayDbContext> dbFactory,
     AccountService accounts,
+    CatalogueReader catalogueReader,
+    StoreSettingsService storeSettings,
     IStoreGateway stores,
     TimeProvider time,
     ILogger<CatalogueRefresher> logger) : BackgroundService
 {
     /// <summary>How often the refresher looks for catalogues that got old.</summary>
     public static readonly TimeSpan Tick = TimeSpan.FromMinutes(5);
-    /// <summary>A catalogue older than this is read again.</summary>
-    public static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(30);
+    /// <summary>
+    /// A catalogue older than this is read again. What a store has until it, an exchange or an account is
+    /// given another time (<see cref="ExchangePayStoreSettings.CatalogueMaxAgeMinutes"/>).
+    /// </summary>
+    public static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(ExchangePayStoreSettings.DefaultCatalogueMaxAgeMinutes);
     /// <summary>What an account's key may do is read again when the stored answer is older than this.</summary>
     public static readonly TimeSpan CapabilitiesMaxAge = TimeSpan.FromDays(1);
     /// <summary>The server is left alone while it starts.</summary>
@@ -97,7 +103,7 @@ public sealed class CatalogueRefresher(
     /// <summary>One pass over the accounts. Returns how many catalogue reads it asked for.</summary>
     internal async Task<int> RunOnceAsync(CancellationToken cancellationToken = default)
     {
-        List<(string Id, string StoreId, DateTimeOffset? CatalogueAt, DateTimeOffset? CapabilitiesAt)> inUse;
+        List<(string Id, string StoreId, string Exchange, DateTimeOffset? CatalogueAt, DateTimeOffset? CapabilitiesAt)> inUse;
         await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
         {
             // The accounts a payer can be sent to, and the main accounts: the route of a transfer to a main
@@ -105,9 +111,9 @@ public sealed class CatalogueRefresher(
             // not called for housekeeping.
             inUse = (await db.Accounts.AsNoTracking()
                     .Where(a => a.Enabled && a.AuthFailedAt == null)
-                    .Select(a => new { a.Id, a.StoreId, a.CatalogueAt, a.CapabilitiesAt })
+                    .Select(a => new { a.Id, a.StoreId, a.Exchange, a.CatalogueAt, a.CapabilitiesAt })
                     .ToListAsync(cancellationToken))
-                .Select(a => (a.Id, a.StoreId, a.CatalogueAt, a.CapabilitiesAt))
+                .Select(a => (a.Id, a.StoreId, a.Exchange, a.CatalogueAt, a.CapabilitiesAt))
                 .ToList();
         }
 
@@ -135,7 +141,9 @@ public sealed class CatalogueRefresher(
             var now = time.GetUtcNow();
             _failures.TryGetValue(account.Id, out var failure);
             _capabilityFailures.TryGetValue(account.Id, out var capabilityFailure);
-            var catalogueDue = (account.CatalogueAt is not { } readAt || now - readAt >= MaxAge) &&
+            // How old the assets and networks may get is the store's to say, for an exchange or one account too.
+            var maxAge = (await storeSettings.GetForAccountAsync(account.StoreId, account.Exchange, account.Id, cancellationToken)).CatalogueMaxAge;
+            var catalogueDue = (account.CatalogueAt is not { } readAt || now - readAt >= maxAge) &&
                                (failure is null || now >= failure.NotBefore);
             // An account that was never asked what its key may do, as every account from before this was
             // stored, is asked in the first pass.
@@ -170,13 +178,13 @@ public sealed class CatalogueRefresher(
             if (catalogueDue)
             {
                 asked++;
-                if (await accounts.RefreshCatalogueInBackgroundAsync(account.Id, cancellationToken) is null)
+                if (await catalogueReader.ReadInBackgroundAsync(account.Id, cancellationToken) is null)
                     _failures.TryRemove(account.Id, out _);
                 else
                 {
                     catalogueFailed = true;
                     var wait = NoteFailure(_failures, account.Id, failure);
-                    // The account service logged what went wrong. Here only when it is tried again.
+                    // The reader logged what went wrong. Here only when it is tried again.
                     logger.LogInformation("Account {AccountId}: its assets and networks are read again in {Wait}", account.Id, wait);
                 }
             }

@@ -11,18 +11,14 @@ public sealed class OkxTickerSource : ITickerSource
     public string DisplayName => "OKX";
     public string Url => "https://openapi.okx.com/api/v5/market/tickers?instType=SPOT";
 
-    public async Task<IReadOnlyList<Ticker>> GetTickersAsync(HttpClient http, CancellationToken cancellationToken = default)
-    {
-        using var response = await http.GetAsync(Url, cancellationToken).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
-        var root = doc.RootElement;
-        // OKX reports failures with HTTP 200 and a non-zero code; an empty list must not pass for "no markets".
-        if (root.Str("code") is { } code && code != "0")
-            throw new ExchangeApiException(ExchangeKind.Okx, response.StatusCode, code, root.Str("msg") is { Length: > 0 } msg ? msg : "The ticker request failed.");
-        return Parse(root);
-    }
+    public Task<IReadOnlyList<Ticker>> GetTickersAsync(HttpClient http, CancellationToken cancellationToken = default) =>
+        PublicAnswer.ReadAsync(http, Url, (root, status) =>
+        {
+            // OKX reports failures with HTTP 200 and a non-zero code; an empty list must not pass for "no markets".
+            if (root.Str("code") is { } code && code != "0")
+                throw new ExchangeApiException(ExchangeKind.Okx, status, code, root.Str("msg") is { Length: > 0 } msg ? msg : "The ticker request failed.");
+            return Parse(root);
+        }, cancellationToken);
 
     internal static IReadOnlyList<Ticker> Parse(JsonElement root)
     {

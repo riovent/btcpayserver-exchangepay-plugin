@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -268,7 +267,7 @@ public sealed class KrakenClient(
             var canonical = KrakenAssets.ToCanonical(code);
             if (KrakenAssets.IsFiat(canonical) || !Wanted(wanted, canonical))
                 continue;
-            result.TryAdd(canonical, new KrakenAsset(canonical, code, info.Str("status"), (int?)Number(info, "decimals")));
+            result.TryAdd(canonical, new KrakenAsset(canonical, code, info.Str("status"), (int?)info.Number("decimals")));
         }
         return result.Values.ToArray();
     }
@@ -296,10 +295,13 @@ public sealed class KrakenClient(
                 ExchangeAsset = asset.Code == asset.Canonical ? null : asset.Code,
                 Chain = method,
                 NetworkId = networkId,
-                ChainName = method,
+                // Kraken has no name of a network, only names of funding methods ("Tether USD (TRC20)"),
+                // which name the asset as well. For a network the plugin's list knows that is no network
+                // name; for one it does not know, the network part of the method's name is all there is.
+                ChainName = NetworkCatalog.IsFallback(networkId) ? DisplayText(KrakenChains.Normalize(asset.Canonical, method)) : null,
                 DepositEnabled = deposits,
                 WithdrawEnabled = withdrawals,
-                MinDeposit = Positive(Number(m, "minimum")),
+                MinDeposit = Positive(m.Number("minimum")),
                 // Amounts of an asset are kept with this many decimals, so a withdrawal cannot have more.
                 WithdrawPrecision = asset.Decimals
             });
@@ -328,7 +330,7 @@ public sealed class KrakenClient(
         {
             if (!byNetwork.TryGetValue((n.Asset, n.NetworkId), out var w))
                 return n;
-            return n with { WithdrawFee = FlatFee(w, n.Asset), WithdrawMin = Positive(Number(w, "minimum")) };
+            return n with { WithdrawFee = FlatFee(w, n.Asset), WithdrawMin = Positive(w.Number("minimum")) };
         }).ToList();
     }
 
@@ -337,11 +339,11 @@ public sealed class KrakenClient(
     {
         if (withdrawMethod.Obj("fee") is not { } fee)
             return null;
-        if (Number(fee, "fee_percentage") is > 0)
+        if (fee.Number("fee_percentage") is > 0)
             return null;
         if (fee.Str("asset") is { Length: > 0 } feeAsset && KrakenAssets.ToCanonical(feeAsset) != asset)
             return null;
-        return Number(fee, "fee") is >= 0 and var flat ? flat : null;
+        return fee.Number("fee") is >= 0 and var flat ? flat : null;
     }
 
     public override async Task<DepositAddress> GetDepositAddressAsync(string asset, string chain, CancellationToken cancellationToken = default)
@@ -382,7 +384,7 @@ public sealed class KrakenClient(
         {
             if (string.IsNullOrWhiteSpace(entry.Str("address")))
                 continue;
-            if (Number(entry, "expiretm") is null or 0m)
+            if (entry.Number("expiretm") is null or 0m)
                 return entry;
         }
         return null;
@@ -395,8 +397,10 @@ public sealed class KrakenClient(
         var result = new Dictionary<string, DepositRecord>();
         var cursors = new HashSet<string>(StringComparer.Ordinal);
         var cursor = "true";
+        var pages = Pages(PageSize);
         while (true)
         {
+            pages.Next();
             var page = await PrivateAsync("/0/private/DepositStatus",
             [
                 new("start", query.From.ToUnixTimeSeconds().Inv()),
@@ -446,8 +450,8 @@ public sealed class KrakenClient(
         var status = item.Str("status") ?? "";
         var property = NullIfEmpty(item.Str("status-prop"));
         var txId = NullIfEmpty(item.Str("txid"));
-        var amount = Number(item, "amount") ?? 0m;
-        var fee = Number(item, "fee");
+        var amount = item.Number("amount") ?? 0m;
+        var fee = item.Number("fee");
         return new DepositRecord
         {
             // The reference id stays the same from the first sighting to the credit.
@@ -465,7 +469,7 @@ public sealed class KrakenClient(
             TxId = txId,
             // "Method transaction information": in Kraken's examples the address the deposit was sent to.
             Address = NullIfEmpty(item.Str("info")),
-            Timestamp = Json.FromSeconds((long)(Number(item, "time") ?? 0m))
+            Timestamp = Json.FromSeconds((long)(item.Number("time") ?? 0m))
         };
     }
 
@@ -519,7 +523,7 @@ public sealed class KrakenClient(
             if (KrakenAssets.IsFiat(asset) || !Wanted(assets, asset))
                 continue;
             // What open orders hold cannot be withdrawn. A credit line is left out on purpose.
-            var available = (Number(entry.Value, "balance") ?? 0m) - (Number(entry.Value, "hold_trade") ?? 0m);
+            var available = (entry.Value.Number("balance") ?? 0m) - (entry.Value.Number("hold_trade") ?? 0m);
             totals[asset] = totals.GetValueOrDefault(asset) + available;
         }
         return totals.Where(t => t.Value > 0).Select(t => new AssetBalance(t.Key, t.Value)).ToArray();
@@ -544,7 +548,7 @@ public sealed class KrakenClient(
         var methods = await BeforeSendingAsync(() => PrivateAsync("/0/private/WithdrawMethods", [new("asset", code)], cancellationToken), cancellationToken).ConfigureAwait(false);
         var key = FindWithdrawKey(saved, methods, request, networkId, Chains)
                   ?? throw new ExchangeApiException(Exchange, null, null,
-                      $"No saved Kraken withdrawal address fits {asset} to {request.Address} on {request.Chain}. Save the address in Kraken first; if it is saved for more than one network or name, keep one.");
+                      $"No saved Kraken withdrawal address fits {asset} to {AddressText.Short(request.Address)} on {request.Chain}. Save the address in Kraken first; if it is saved for more than one network or name, keep one.");
 
         var r = await PrivateAsync("/0/private/Withdraw",
         [
@@ -558,29 +562,6 @@ public sealed class KrakenClient(
         // reference id there is nothing to look the withdrawal up by: the outcome is open.
         return new WithdrawalResult(NullIfEmpty(r.Str("refid"))
             ?? throw UnknownOutcome("Kraken answered the withdrawal request without a reference id. Whether the funds were sent has to be checked in the account."));
-    }
-
-    /// <summary>
-    /// Runs a read that has to go before a request that moves money. When the read fails the request is not
-    /// sent, so nothing can have moved: whatever the read failed with, a server error, a dropped connection
-    /// and a timeout included, is reported as a refusal and not as an open outcome. A caller that cancels
-    /// gets its cancellation back.
-    /// </summary>
-    private async Task<T> BeforeSendingAsync<T>(Func<Task<T>> read, CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await read().ConfigureAwait(false);
-        }
-        catch (ExchangeApiException ex)
-        {
-            throw new ExchangeApiException(Exchange, ex.HttpStatus, ex.Code, $"Nothing was sent, a read before the request failed: {ex.ExchangeMessage}");
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            // The type and nothing else: a transport error's text is not written for the merchant.
-            throw new ExchangeApiException(Exchange, null, null, $"Nothing was sent, a read before the request failed ({ex.GetType().Name}).");
-        }
     }
 
     /// <summary>The name of the one saved address that matches the request, or null when none or several do.</summary>
@@ -677,9 +658,13 @@ public sealed class KrakenClient(
             WithdrawalId = referenceId,
             State = MapWithdrawalStatus(status, property),
             TxId = NullIfEmpty(row.Str("txid")),
-            Fee = Number(row, "fee"),
-            Amount = Number(row, "amount"),
-            RawStatus = property is null ? status : $"{status}/{property}"
+            Fee = row.Number("fee"),
+            Amount = row.Number("amount"),
+            RawStatus = property is null ? status : $"{status}/{property}",
+            // Kraken's own code of the asset, in the plugin's naming. A withdrawal has no client id at Kraken.
+            Asset = NullIfEmpty(row.Str("asset")) is { } code ? KrakenAssets.ToCanonical(code).ToUpperInvariant() : null,
+            // "info" is the address the withdrawal went to; "key" is only the name the address was saved under.
+            Address = NullIfEmpty(row.Str("info"))
         };
     }
 
@@ -771,10 +756,10 @@ public sealed class KrakenClient(
             Symbol = pair.Str("altname") is { Length: > 0 } altname ? altname : matches[0].Name,
             Base = wantedBase,
             Quote = wantedQuote,
-            MinAmount = Positive(Number(pair, "ordermin")),
-            MinValue = Positive(Number(pair, "costmin")),
+            MinAmount = Positive(pair.Number("ordermin")),
+            MinValue = Positive(pair.Number("costmin")),
             // Kraken publishes the decimals of an order size, not a step.
-            AmountDecimals = Number(pair, "lot_decimals") is >= 0 and <= 28 and var decimals && decimals == decimal.Truncate(decimals)
+            AmountDecimals = pair.Number("lot_decimals") is >= 0 and <= 28 and var decimals && decimals == decimal.Truncate(decimals)
                 ? (int)decimals
                 : null
         };
@@ -985,8 +970,8 @@ public sealed class KrakenClient(
             throw CannotTell($"Kraken order {orderId} is not a sell order.");
 
         var status = (order.Str("status") ?? "").Trim().ToLowerInvariant();
-        var sold = Number(order, "vol_exec");
-        var cost = Number(order, "cost");
+        var sold = order.Number("vol_exec");
+        var cost = order.Number("cost");
         SpotOrderState state;
         if (status is not ("closed" or "canceled" or "expired"))
             state = SpotOrderState.Pending;
@@ -1009,7 +994,7 @@ public sealed class KrakenClient(
             State = state,
             Sold = sold ?? 0m,
             Received = cost ?? 0m,
-            Fee = Number(order, "fee"),
+            Fee = order.Number("fee"),
             FeeAsset = feeInQuote ? market.Quote : null,
             RawStatus = reason is null ? status : $"{status}/{reason}"
         };
@@ -1040,8 +1025,7 @@ public sealed class KrakenClient(
     {
         // A key that cannot travel in a header is turned down before anything is built from it, in words
         // that do not repeat it. Nothing was sent, so this is a refusal.
-        if (!IsHeaderValue(Credentials.ApiKey))
-            throw KeyCannotBeSent();
+        RequireKeyThatCanBeSent();
         var nonce = NextNonce(NowMs()).Inv();
         var body = RequestSigner.BuildQuery(parameters.Prepend(new("nonce", nonce)));
         using var request = new HttpRequestMessage(HttpMethod.Post, MakeUri(path))
@@ -1049,17 +1033,11 @@ public sealed class KrakenClient(
             Content = new StringContent(body, Encoding.UTF8, "application/x-www-form-urlencoded")
         };
         if (!request.Headers.TryAddWithoutValidation("API-Key", Credentials.ApiKey))
-            throw KeyCannotBeSent();
+            throw CannotBeSent("API key");
         request.Headers.Add("API-Sign", KrakenSigner.Sign(Credentials.ApiSecret, path, nonce, body));
         var root = await SendAsync(request, cancellationToken).ConfigureAwait(false);
         return root.Obj("result") ?? default;
     }
-
-    private ExchangeApiException KeyCannotBeSent() =>
-        new(Exchange, null, null, "The API key holds characters that cannot be sent to Kraken. Nothing was sent.");
-
-    /// <summary>Printable ASCII without spaces: what a key is made of, and all a header value may safely carry.</summary>
-    private static bool IsHeaderValue(string value) => value.Length > 0 && value.All(c => c is > ' ' and < (char)127);
 
     private async Task<JsonElement> PublicAsync(string pathAndQuery, CancellationToken cancellationToken)
     {
@@ -1081,17 +1059,27 @@ public sealed class KrakenClient(
     }
 
     protected override (string? Code, string Message) ReadError(JsonElement root) =>
-        FirstError(root) is { } error ? (error, Describe(error)) : (null, "Request failed");
+        FirstError(root) is { } error ? (error, Words(root)) : (null, ExchangeWords.NoMessage);
 
     // Kraken answers HTTP 200 and puts its errors in the body.
     protected override (string? Code, string Message, HttpStatusCode? Status)? ReadBodyError(JsonElement root) =>
-        FirstError(root) is { } error ? (error, Describe(error), StatusOf(error)) : null;
+        FirstError(root) is { } error ? (error, Words(root), StatusOf(error)) : null;
 
     /// <summary>The first entry of "error" that is an error. Entries that start with W are warnings.</summary>
-    internal static string? FirstError(JsonElement root) =>
+    internal static string? FirstError(JsonElement root) => Errors(root).FirstOrDefault();
+
+    /// <summary>Every entry of "error" that is an error, in Kraken's order.</summary>
+    private static IEnumerable<string> Errors(JsonElement root) =>
         root.Arr("error")
             .Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() : null)
-            .FirstOrDefault(e => e is { Length: > 0 } && e[0] != 'W');
+            .Where(e => e is { Length: > 0 } && e[0] != 'W')!;
+
+    /// <summary>
+    /// Everything Kraken gave as an error, not only its first entry. The first entry, whole, is the code
+    /// the adapter's rules go by.
+    /// </summary>
+    internal static string Words(JsonElement root) =>
+        ExchangeWords.List(Errors(root).Select(Describe)) ?? ExchangeWords.NoMessage;
 
     /// <summary>
     /// Kraken answers HTTP 200 whatever happened, so the errors that leave open what became of a request are
@@ -1146,10 +1134,4 @@ public sealed class KrakenClient(
         (code.StartsWith("EFunding:", StringComparison.OrdinalIgnoreCase) ||
          code.StartsWith("EQuery:", StringComparison.OrdinalIgnoreCase) ||
          code.StartsWith("EGeneral:Invalid arguments", StringComparison.OrdinalIgnoreCase));
-
-    /// <summary>A number Kraken may send as a string, as a number, or as <c>false</c> for "none".</summary>
-    private static decimal? Number(JsonElement e, string name) =>
-        decimal.TryParse(e.Str(name), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ? value : null;
-
-    private static decimal? Positive(decimal? value) => value is > 0 ? value : null;
 }

@@ -43,19 +43,44 @@ public sealed class KuCoinPushClient(PushClientContext context)
         if (string.IsNullOrEmpty(token))
             throw new ExchangeApiException(ExchangeKind.KuCoin, null, null, "KuCoin returned no token for the private stream.");
         Secret(token);
-        var server = data.Arr("instanceServers").FirstOrDefault(s => IsWss(s.Str("endpoint")));
-        if (server.Long("pingInterval") is { } interval && interval > 0)
+        // The region's own address, or the one set by hand, which wins over anything KuCoin names.
+        var own = KuCoinExchange.Descriptor.ResolveWebSocketBase(_options);
+        var servers = data.Arr("instanceServers").ToList();
+        var server = _options.WebSocketUri is null && own is not null
+            ? servers.FirstOrDefault(s => NamedUnder(s.Str("endpoint"), own) is not null)
+            : default;
+        var named = own is null ? null : NamedUnder(server.Str("endpoint"), own);
+        // How often to ping is taken from the server that is used, and from the first one otherwise.
+        var paced = named is not null ? server : servers.FirstOrDefault(s => IsWss(s.Str("endpoint")));
+        if (paced.Long("pingInterval") is { } interval && interval > 0)
         {
             _pingInterval = PingEvery(interval);
-            _silenceTimeout = SilentAfter(_pingInterval, server.Long("pingTimeout") ?? 10_000);
+            _silenceTimeout = SilentAfter(_pingInterval, paced.Long("pingTimeout") ?? 10_000);
         }
-        // An address set by hand wins; otherwise the server KuCoin named, and the region's host as a last resort.
-        var endpoint = _options.WebSocketUri is not null
-            ? KuCoinExchange.Descriptor.ResolveWebSocketBase(_options)
-            : server.Str("endpoint") is { } named ? new Uri(named) : KuCoinExchange.Descriptor.ResolveWebSocketBase(_options);
+        var endpoint = named ?? own;
         if (endpoint is null)
             throw new PushStreamException("KuCoin has no WebSocket address for this region.");
         return WithToken(endpoint, token, Guid.NewGuid().ToString("N"));
+    }
+
+    /// <summary>
+    /// The server KuCoin named, where the token may be sent to it. It is the one address of a connection
+    /// that is no constant of this library, and the token travels in it. So it is taken only when it lies
+    /// under the same domain as the region's own address, with TLS, on the usual port and without a user
+    /// name; any other is left aside and the region's own address is used.
+    /// </summary>
+    internal static Uri? NamedUnder(string? address, Uri own)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var named) || named.Scheme != Uri.UriSchemeWss ||
+            !named.IsDefaultPort || named.UserInfo.Length > 0)
+            return null;
+        // "ws-api-spot.kucoin.com" stands under ".kucoin.com"; a host of two names has only itself.
+        var first = own.IdnHost.IndexOf('.');
+        var parent = first >= 0 && own.IdnHost.IndexOf('.', first + 1) >= 0 ? own.IdnHost[first..] : "." + own.IdnHost;
+        return named.IdnHost.Equals(own.IdnHost, StringComparison.OrdinalIgnoreCase) ||
+               named.IdnHost.EndsWith(parent, StringComparison.OrdinalIgnoreCase)
+            ? named
+            : null;
     }
 
     internal static Uri WithToken(Uri endpoint, string token, string connectId)

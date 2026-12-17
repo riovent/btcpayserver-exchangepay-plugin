@@ -23,8 +23,18 @@ public sealed record DecisionOutcome
     /// request. The second form shows both and takes the decision only with its box ticked.
     /// </summary>
     public bool NeedsBalanceBox { get; init; }
+    /// <summary>
+    /// StepHappened and PayoutHappened by an id: refused because the withdrawal the exchange lists under
+    /// the id says something else than the request (<see cref="ListedWithdrawalCheck"/>). The second form
+    /// shows the difference and takes the decision only with its box ticked.
+    /// </summary>
+    public bool NeedsDifferenceBox { get; init; }
     public decimal? BalanceBefore { get; init; }
     public decimal? BalanceNow { get; init; }
+    /// <summary>With <see cref="NeedsBalanceBox"/>: what deposits put into the balance since the request, when they were read.</summary>
+    public decimal? CreditedSince { get; init; }
+    /// <summary>With <see cref="NeedsBalanceBox"/>: what was credited since the request could not be counted, so the balance shows nothing.</summary>
+    public bool DepositsUncounted { get; init; }
     /// <summary>LiftPause: what the balance check found, when it was run.</summary>
     public AccountCheck? Check { get; init; }
 
@@ -56,6 +66,8 @@ public sealed class SettlementDecisions(
     SettlementSignal signal,
     ExchangeClientProvider clients,
     SettlementForwarding forwarding,
+    AccountCatalogues catalogues,
+    CreditedSince credited,
     TimeProvider time,
     ILogger<SettlementDecisions> logger)
 {
@@ -95,7 +107,6 @@ public sealed class SettlementDecisions(
     public const string AmountText = "Give an amount above zero.";
     public const string NotThatMuchText = "The pool has {0} {1} available, less than {2}.";
     public const string NotOpenForStepText = "This decision is not open for this request now.";
-    public const string NoIdText = "Give the exchange's own id of the request.";
     public const string IdTakenText = "This id already belongs to {0}.";
     /// <summary>What <see cref="IdTakenText"/> names when the other request is not this store's: its id is not this store's to see.</summary>
     public const string OtherStoresRequestText = "a request another store made with this exchange account";
@@ -111,7 +122,15 @@ public sealed class SettlementDecisions(
     public const decimal GivenProceedsFactor = 2m;
     public const string BalanceLowerText =
         "The balance is lower than before the request ({0} now, {1} before); it may have happened. Look at the history of the exchange.";
+    /// <summary>{0} the balance now, {1} before the request, {2} what was credited since, {3} what the balance would be at least.</summary>
+    public const string BalanceHiddenText =
+        "The balance is not lower than before the request ({0} now, {1} before), but {2} was credited to the account since then: " +
+        "without the request it would be {3} or more. It may have happened. Look at the history of the exchange.";
     public const string BalanceUnreadText = "The balance could not be read: {0}";
+    /// <summary>{0} why not: what the exchange's read failed with, or <see cref="CreditedSince.UndatedText"/>.</summary>
+    public const string DepositsUncountedText =
+        "What was credited to the account since the request could not be counted ({0}), so the balance cannot show that " +
+        "the request did not happen. Look at the history of the exchange.";
     public const string AccountGoneText = "The exchange account of this run no longer exists.";
     public const string NotOverTransferBackText = "The run does not wait for a person over a transfer back to the funding wallet.";
     public const string NotSentByPersonText = "A person settled this request as not sent.";
@@ -138,7 +157,7 @@ public sealed class SettlementDecisions(
     private const string AddPersonPause =
         $"INSERT INTO \"{Schema}\".\"SettlementPauses\" (\"Id\", \"Scope\", \"Reason\", \"Detail\", \"CreatedAt\", \"CreatedBy\") " +
         "VALUES ({0}, {1}, {2}, {3}, now(), {4}) ON CONFLICT (\"Scope\", \"Reason\") WHERE \"LiftedAt\" IS NULL DO NOTHING";
-    internal const string IdLock = "SELECT pg_advisory_xact_lock(hashtext('exchangepay-id:' || {0}))";
+    internal static string IdLock(string holdKey) => "id|" + holdKey;
     private const string LockAccountRow = $"SELECT 1 AS \"Value\" FROM \"{Schema}\".\"Accounts\" WHERE \"Id\" = {{0}} FOR UPDATE";
 
     // ---- The store --------------------------------------------------------------------------------
@@ -223,10 +242,10 @@ public sealed class SettlementDecisions(
                 return DecisionOutcome.No(UseResumeText);
             if (pause.Reason == SettlementPauseReason.LedgerMismatch)
                 return DecisionOutcome.No(LedgerMismatchText);
-            if (AccountKeyOf(pause) is not { } key || !await db.Accounts.AnyAsync(a => a.StoreId == storeId && a.AccountKey == key, cancellationToken))
+            if (SettlementPauseData.AccountKeyOf(pause.Scope) is not { } key || !await db.Accounts.AnyAsync(a => a.StoreId == storeId && a.AccountKey == key, cancellationToken))
                 return DecisionOutcome.No(NotThisStoreText);
         }
-        var accountKey = AccountKeyOf(pause)!;
+        var accountKey = SettlementPauseData.AccountKeyOf(pause.Scope)!;
         switch (pause.Reason)
         {
             case SettlementPauseReason.PriceFarOff or SettlementPauseReason.LateResult when !looked:
@@ -248,9 +267,12 @@ public sealed class SettlementDecisions(
                 return PauseNotOpenText;
             decision.AccountId = await db.Accounts.Where(a => a.StoreId == storeId && a.AccountKey == accountKey)
                 .Select(a => a.Id).FirstOrDefaultAsync(cancellationToken);
+            // The record is this store's: it keeps the detail of a pause that a row of this store raised, and
+            // of another store's only that there was one.
+            var ofAnotherStore = (await PauseDetails.OfOtherStoresAsync(db, storeId, [pause], cancellationToken)).Count > 0;
             decision.Details = JsonConvert.SerializeObject(new
             {
-                pauseId = pause.Id, reason = pause.Reason.ToString(), detail = pause.Detail, looked, sameAccount,
+                pauseId = pause.Id, reason = pause.Reason.ToString(), detail = ofAnotherStore ? null : pause.Detail, ofAnotherStore, looked, sameAccount,
                 check = check?.Assets.Select(a => new { asset = a.Asset, balance = a.Balance, claimed = a.Claimed })
             });
             var stores = await db.SettlementPools.Where(p => p.AccountKey == accountKey).Select(p => p.StoreId).Distinct().ToListAsync(cancellationToken);
@@ -263,13 +285,10 @@ public sealed class SettlementDecisions(
         return outcome with { Check = check };
     }
 
-    private static string? AccountKeyOf(SettlementPauseData pause) =>
-        pause.Scope.StartsWith("account:", StringComparison.Ordinal) ? pause.Scope["account:".Length..] : null;
-
     private static string Describe(AccountCheck? check) =>
         check is null ? "it could not be made." :
         check.Error ?? string.Join("; ", check.Assets.Where(a => a.Lower).Select(a =>
-            $"{a.Asset}: the exchange shows {SettlementPlanner.Plain(a.Balance)}, the ledger expects at least {SettlementPlanner.Plain(a.Claimed)}"));
+            $"{a.Asset}: the exchange shows {Digits.Plain(a.Balance)}, the ledger expects at least {Digits.Plain(a.Claimed)}"));
 
     private static Task<int> LiftAsync(ExchangePayDbContext db, string pauseId, string userId, DateTimeOffset now, CancellationToken cancellationToken) =>
         db.SettlementPauses.Where(p => p.Id == pauseId && p.LiftedAt == null)
@@ -336,7 +355,7 @@ public sealed class SettlementDecisions(
         return PoolDecisionAsync(storeId, userId, poolId, seenUpdatedAt, TakeOutOfPoolAction, note, async (db, pool, decision, _) =>
         {
             if (pool.Available < amount)
-                return string.Format(CultureInfo.InvariantCulture, NotThatMuchText, SettlementPlanner.Plain(pool.Available), pool.Asset, SettlementPlanner.Plain(amount));
+                return string.Format(CultureInfo.InvariantCulture, NotThatMuchText, Digits.Plain(pool.Available), pool.Asset, Digits.Plain(amount));
             decision.Details = JsonConvert.SerializeObject(new { amount, availableBefore = pool.Available });
             await SaveDecisionAsync(db, decision, cancellationToken);
             await db.Database.ExecuteSqlRawAsync(SettlementSql.AddDecisionEntry,
@@ -468,16 +487,12 @@ public sealed class SettlementDecisions(
                 return DecisionOutcome.No(DestinationNotReadText);
             if (amount is null)
             {
-                var sources = (await db.Accounts.AsNoTracking()
-                        .Where(a => a.StoreId == storeId && a.Role == AccountRole.Receive && a.MayWithdraw).Select(a => a.Catalogue).ToListAsync(cancellationToken))
-                    .SelectMany(AccountService.ParseCatalogue)
-                    .Where(n => string.Equals(n.Asset, destination.Asset, StringComparison.OrdinalIgnoreCase) && n.NetworkId == destination.NetworkId)
-                    .ToList();
-                var mainCatalogue = await db.Accounts.AsNoTracking().Where(a => a.Id == destination.MainAccountId).Select(a => a.Catalogue)
-                    .FirstOrDefaultAsync(cancellationToken);
-                var main = AccountService.ParseCatalogue(mainCatalogue)
-                    .FirstOrDefault(n => string.Equals(n.Asset, destination.Asset, StringComparison.OrdinalIgnoreCase) && n.NetworkId == destination.NetworkId);
-                amount = SettlementForwarding.DefaultProofAmount(sources, main);
+                bool Same(AssetNetwork n) => string.Equals(n.Asset, destination.Asset, StringComparison.OrdinalIgnoreCase) && n.NetworkId == destination.NetworkId;
+                var senders = await db.Accounts.AsNoTracking()
+                    .Where(a => a.StoreId == storeId && a.Role == AccountRole.Receive && a.MayWithdraw).Select(a => a.Id).ToListAsync(cancellationToken);
+                var lists = await catalogues.OfAsync(db, senders.Append(destination.MainAccountId), cancellationToken);
+                amount = SettlementForwarding.DefaultProofAmount(senders.SelectMany(id => lists[id]).Where(Same).ToList(),
+                    lists[destination.MainAccountId].FirstOrDefault(Same));
             }
             if (amount is not > 0m)
                 return DecisionOutcome.No(ProofAmountText);
@@ -722,7 +737,7 @@ public sealed class SettlementDecisions(
         var (step, run) = (read.Step!, read.Run!);
         var most = step.Amount + (step.PlannedFee ?? 0m);
         if (left < 0m || left > most)
-            return DecisionOutcome.No(string.Format(CultureInfo.InvariantCulture, LeftText, SettlementPlanner.Plain(most)));
+            return DecisionOutcome.No(string.Format(CultureInfo.InvariantCulture, LeftText, Digits.Plain(most)));
         var answer = new MoneyRequests.Answer
         {
             State = SettlementStepState.Done, Received = left, RawStatus = SettlementBooking.LeftByPersonStatus
@@ -764,15 +779,17 @@ public sealed class SettlementDecisions(
     /// and its answer settles the step as <c>Accepted</c>, <c>Done</c> or <c>Failed</c>. Refused when the id
     /// belongs to another request of the same exchange account, or when what the exchange reports does not
     /// fit the step. When the exchange cannot answer by that id, <see cref="DecisionOutcome.NeedsWord"/> is set
-    /// and <see cref="StepHappenedByWordAsync"/> takes the person's figures.
+    /// and <see cref="StepHappenedByWordAsync"/> takes the person's figures. A withdrawal the exchange lists
+    /// under the id is also held against the step (<see cref="ListedWithdrawalCheck"/>): the withdrawal of
+    /// another request of this server is refused, and any other difference sets
+    /// <see cref="DecisionOutcome.NeedsDifferenceBox"/> until the person has seen it (<paramref name="differenceSeen"/>).
     /// </summary>
     public async Task<DecisionOutcome> StepHappenedAsync(string storeId, string userId, string stepId, DateTimeOffset seenUpdatedAt, string externalId,
-        string? note = null, CancellationToken cancellationToken = default)
+        bool differenceSeen = false, string? note = null, CancellationToken cancellationToken = default)
     {
         Require(storeId, userId);
-        externalId = externalId?.Trim() ?? "";
-        if (externalId.Length == 0)
-            return DecisionOutcome.No(NoIdText);
+        if (DecisionText.WhyNotId(externalId, out externalId) is { } noId)
+            return DecisionOutcome.No(noId);
         var read = await ReadStepAsync(storeId, stepId, seenUpdatedAt, HappenedOpen, cancellationToken);
         if (read.Refusal is not null)
             return DecisionOutcome.No(read.Refusal);
@@ -789,11 +806,27 @@ public sealed class SettlementDecisions(
             return DecisionOutcome.No(misfit);
 
         answer = answer with { ExternalId = externalId, Error = null };
+        var listed = step.Kind == SettlementStepKind.Withdraw ? asked.Listed : null;
+        var difference = ListedWithdrawalCheck.Describe(listed, step.Asset, step.Address, step.Memo, step.ClientId);
         var decision = NewDecision(storeId, userId, StepHappenedAction, note, step, run, new
         {
-            by = "id", externalId, state = answer.State.ToString(), answer.Sold, answer.Received, answer.Fee, answer.FeeAsset, answer.RawStatus, amount = asked.Amount
+            by = "id", externalId, state = answer.State.ToString(), answer.Sold, answer.Received, answer.Fee, answer.FeeAsset, answer.RawStatus, amount = asked.Amount,
+            // What the exchange's entry says against the step and the person saw before deciding.
+            differs = difference?.Kind.ToString(), differenceSeen = difference is not null && differenceSeen
         });
-        return await DecideStepAsync(step, seenUpdatedAt, decision, answer, HappenedOpen, externalId, givenBy: null, cancellationToken);
+        var needsBox = false;
+        var outcome = await DecideStepAsync(step, seenUpdatedAt, decision, answer, HappenedOpen, externalId, givenBy: null, cancellationToken,
+            async (db, locked, lockedRun) =>
+            {
+                if (await ListedWithdrawalCheck.MadeByOtherAsync(db, lockedRun.StoreId, locked.ClientId, listed?.ClientId, null, lockedRun.Id,
+                        cancellationToken) is { } other)
+                    return other;
+                if (difference is null || differenceSeen)
+                    return null;
+                needsBox = true;
+                return difference.Text;
+            });
+        return needsBox ? outcome with { NeedsDifferenceBox = true } : outcome;
     }
 
     /// <summary>
@@ -807,9 +840,8 @@ public sealed class SettlementDecisions(
         string externalId, GivenFigures? figures = null, string? note = null, CancellationToken cancellationToken = default)
     {
         Require(storeId, userId);
-        externalId = externalId?.Trim() ?? "";
-        if (externalId.Length == 0)
-            return DecisionOutcome.No(NoIdText);
+        if (DecisionText.WhyNotId(externalId, out externalId) is { } noId)
+            return DecisionOutcome.No(noId);
         var read = await ReadStepAsync(storeId, stepId, seenUpdatedAt, HappenedOpen, cancellationToken);
         if (read.Refusal is not null)
             return DecisionOutcome.No(read.Refusal);
@@ -825,10 +857,14 @@ public sealed class SettlementDecisions(
         {
             case SettlementStepKind.Sell:
                 figures ??= new GivenFigures();
-                var feeAsset = figures.FeeAsset?.Trim().ToUpperInvariant();
                 if (figures.Sold <= 0m || figures.Sold > step.Amount || figures.Received < 0m || figures.Fee < 0m ||
-                    (figures.Fee > 0m && string.IsNullOrEmpty(feeAsset)))
-                    return DecisionOutcome.No(string.Format(CultureInfo.InvariantCulture, FiguresText, SettlementPlanner.Plain(step.Amount)));
+                    (figures.Fee > 0m && string.IsNullOrWhiteSpace(figures.FeeAsset)))
+                    return DecisionOutcome.No(string.Format(CultureInfo.InvariantCulture, FiguresText, Digits.Plain(step.Amount)));
+                // The code is kept on the request and looked up among the store's pools. Without a fee it is
+                // not kept, so it is not asked for either.
+                string? feeAsset = null;
+                if (figures.Fee > 0m && !DecisionText.TryAsset(figures.FeeAsset, out feeAsset))
+                    return DecisionOutcome.No(DecisionText.FeeAssetText);
                 // What a person gives is credited to the target pool as it stands. Nothing checks it against
                 // the exchange, so a blank field or a slipped decimal point must not pass as a figure.
                 if (figures.Received == 0m)
@@ -836,7 +872,7 @@ public sealed class SettlementDecisions(
                 if ((step.PriceBeforeSend ?? run.PlannedPrice) is > 0m and var price &&
                     figures.Received > figures.Sold * price * GivenProceedsFactor)
                     return DecisionOutcome.No(string.Format(CultureInfo.InvariantCulture, ReceivedTooHighText,
-                        SettlementPlanner.Plain(figures.Received), run.TargetAsset, SettlementPlanner.Plain(figures.Sold), run.Asset, SettlementPlanner.Plain(price)));
+                        Digits.Plain(figures.Received), run.TargetAsset, Digits.Plain(figures.Sold), run.Asset, Digits.Plain(price)));
                 answer = new MoneyRequests.Answer
                 {
                     State = SettlementStepState.Done, Sold = figures.Sold, Received = figures.Received,
@@ -909,9 +945,11 @@ public sealed class SettlementDecisions(
             return DecisionOutcome.No(read.Refusal);
         var (step, run, account) = (read.Step!, read.Run!, read.Account!);
         decimal balance;
+        bool depositsReachWallet;
         try
         {
             var client = clients.GetClient(account);
+            depositsReachWallet = MoneyRequests.DepositsReachWallet(client, step);
             using var limit = new CancellationTokenSource(MoneyRequests.CallLimit, time);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, cancellationToken);
             balance = await MoneyRequests.ReadBalanceAsync(client, step, linked.Token);
@@ -921,20 +959,37 @@ public sealed class SettlementDecisions(
             logger.LogWarning(e, "Step {StepId}: the balance could not be read for a person's decision.", step.Id);
             return DecisionOutcome.No(string.Format(CultureInfo.InvariantCulture, BalanceUnreadText, ErrorText.Describe(e)));
         }
-        var lower = step.BalanceBefore is not { } before || balance < before;
-        if (lower && !balanceLowerSeen)
-            return new DecisionOutcome
-            {
-                Refusal = string.Format(CultureInfo.InvariantCulture, BalanceLowerText, SettlementPlanner.Plain(balance),
-                    step.BalanceBefore is { } b ? SettlementPlanner.Plain(b) : "not read"),
-                NeedsBalanceBox = true, BalanceBefore = step.BalanceBefore, BalanceNow = balance
-            };
-        var decision = NewDecision(storeId, userId, action, note, step, run, new
-        {
-            balanceBefore = step.BalanceBefore, balanceNow = balance, balanceLowerSeen = lower && balanceLowerSeen
-        });
+        var reading = await credited.JudgeForPersonAsync(run.AccountKey, step.Asset, step.BalanceBefore, step.BalanceBeforeAt, balance,
+            depositsReachWallet, $"Step {step.Id}", cancellationToken);
+        if (reading.Objects && !balanceLowerSeen)
+            return BalanceRefusal(reading);
+        var decision = NewDecision(storeId, userId, action, note, step, run, BalanceDetails(reading, balanceLowerSeen));
         return await DecideStepAsync(step, seenUpdatedAt, decision, answer, open, null, givenBy: null, cancellationToken);
     }
+
+    /// <summary>
+    /// What a person reads when the balance does not show that a request left nothing behind: the form
+    /// comes back with the figures and takes the decision only with its box ticked.
+    /// </summary>
+    internal static DecisionOutcome BalanceRefusal(BalanceReading reading) => new()
+    {
+        Refusal = reading.Uncounted is { } why
+            ? string.Format(CultureInfo.InvariantCulture, DepositsUncountedText, why)
+            : reading is { Hidden: true, Before: { } before, Credited: { } since, Expected: { } expected }
+                ? string.Format(CultureInfo.InvariantCulture, BalanceHiddenText, Digits.Plain(reading.Now), Digits.Plain(before),
+                    Digits.Plain(since), Digits.Plain(expected))
+                : string.Format(CultureInfo.InvariantCulture, BalanceLowerText, Digits.Plain(reading.Now),
+                    reading.Before is { } known ? Digits.Plain(known) : "not read"),
+        NeedsBalanceBox = true, BalanceBefore = reading.Before, BalanceNow = reading.Now, CreditedSince = reading.Credited,
+        DepositsUncounted = reading.Uncounted is not null
+    };
+
+    /// <summary>What a decision that nothing left the account keeps of the balance it was taken against.</summary>
+    internal static object BalanceDetails(BalanceReading reading, bool balanceLowerSeen) => new
+    {
+        balanceBefore = reading.Before, balanceNow = reading.Now, creditedSince = reading.Credited, depositsUncounted = reading.Uncounted,
+        balanceLowerSeen = reading.Objects && balanceLowerSeen
+    };
 
     private sealed record StepRead(string? Refusal, SettlementStepData? Step, SettlementRunData? Run, AccountData? Account);
 
@@ -960,7 +1015,7 @@ public sealed class SettlementDecisions(
         return new StepRead(null, step, run, account);
     }
 
-    private sealed record Asked(MoneyRequests.Answer? Answer, decimal? Amount, string? Error);
+    private sealed record Asked(MoneyRequests.Answer? Answer, decimal? Amount, string? Error, WithdrawalStatus? Listed = null);
 
     /// <summary>
     /// Asks the exchange about a step by the id a person gave. No answer and no error: the exchange cannot
@@ -989,7 +1044,7 @@ public sealed class SettlementDecisions(
                         : new Asked(null, null, null);
                 case SettlementStepKind.Withdraw:
                     return await client.GetWithdrawalAsync(externalId, step.ClientId, step.Asset, linked.Token) is { } withdrawal
-                        ? new Asked(MoneyRequests.FromWithdrawalStatus(withdrawal), withdrawal.Amount, null)
+                        ? new Asked(MoneyRequests.FromWithdrawalStatus(withdrawal), withdrawal.Amount, null, withdrawal)
                         : new Asked(null, null, null);
                 default:
                     return await client.GetTransferAsync(externalId, step.ClientId, step.Asset, linked.Token) is { } transfer
@@ -1020,13 +1075,13 @@ public sealed class SettlementDecisions(
     private static string? Misfit(SettlementStepData step, MoneyRequests.Answer answer, decimal? amount)
     {
         if (step.Kind == SettlementStepKind.Sell && answer.Sold is { } sold && sold > step.Amount)
-            return string.Format(CultureInfo.InvariantCulture, SaleDoesNotFitText, SettlementPlanner.Plain(sold), step.Asset, SettlementPlanner.Plain(step.Amount));
+            return string.Format(CultureInfo.InvariantCulture, SaleDoesNotFitText, Digits.Plain(sold), step.Asset, Digits.Plain(step.Amount));
         if (step.Kind == SettlementStepKind.Withdraw && amount is { } reported)
         {
             var fee = step.PlannedFee ?? 0m;
             if (reported < step.Amount - fee || reported > step.Amount + fee)
-                return string.Format(CultureInfo.InvariantCulture, WithdrawalDoesNotFitText, SettlementPlanner.Plain(reported), step.Asset,
-                    SettlementPlanner.Plain(step.Amount), SettlementPlanner.Plain(fee));
+                return string.Format(CultureInfo.InvariantCulture, WithdrawalDoesNotFitText, Digits.Plain(reported), step.Asset,
+                    Digits.Plain(step.Amount), Digits.Plain(fee));
         }
         return null;
     }
@@ -1039,9 +1094,38 @@ public sealed class SettlementDecisions(
         _ => [SettlementStepKind.TransferToTrading, SettlementStepKind.TransferToFunding]
     };
 
+    /// <summary>
+    /// Why the id a person gave may not be this step's, or null: under a lock on the hold key, it must be no
+    /// other request's of its kind at the same exchange account, among the steps and, for a withdrawal,
+    /// among the payout withdrawals. "The same exchange account" is the hold key, as the lock says: an
+    /// exchange that reports no account id gives two API keys of one account two account keys, and the id
+    /// of a sale made with one key must not settle a step of the other. Another store's request is not named.
+    /// </summary>
+    internal static async Task<string?> IdTakenAsync(ExchangePayDbContext db, SettlementStepData locked, SettlementRunData run, string externalId,
+        CancellationToken cancellationToken)
+    {
+        await NamedLocks.TakeAsync(db, IdLock(run.HoldKey), cancellationToken);
+        var kinds = SameKind(locked.Kind);
+        var other = await (
+            from s in db.SettlementSteps.AsNoTracking()
+            join r in db.SettlementRuns.AsNoTracking() on s.RunId equals r.Id
+            where r.HoldKey == run.HoldKey && s.Id != locked.Id && s.ExternalId == externalId && kinds.Contains(s.Kind)
+            orderby r.StoreId == run.StoreId descending
+            select new { r.Id, r.StoreId }).FirstOrDefaultAsync(cancellationToken);
+        if (other is not null)
+            return string.Format(CultureInfo.InvariantCulture, IdTakenText, other.StoreId == run.StoreId ? $"run {other.Id}" : OtherStoresRequestText);
+        if (locked.Kind == SettlementStepKind.Withdraw &&
+            await db.PayoutWithdrawals.AsNoTracking().Where(w => w.HoldKey == run.HoldKey && w.ExternalId == externalId)
+                .OrderByDescending(w => w.StoreId == run.StoreId)
+                .Select(w => new { w.PayoutId, w.StoreId }).FirstOrDefaultAsync(cancellationToken) is { } payout)
+            return string.Format(CultureInfo.InvariantCulture, IdTakenText, payout.StoreId == run.StoreId ? $"payout {payout.PayoutId}" : OtherStoresRequestText);
+        return null;
+    }
+
+    /// <param name="alsoCheck">A last reason to refuse an id, asked after the id was found to be no other request's.</param>
     private async Task<DecisionOutcome> DecideStepAsync(SettlementStepData step, DateTimeOffset seenUpdatedAt, DecisionData decision,
         MoneyRequests.Answer answer, Func<SettlementStepData, DateTimeOffset, bool> open, string? externalId, string? givenBy,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<ExchangePayDbContext, SettlementStepData, SettlementRunData, Task<string?>>? alsoCheck = null)
     {
         var refusal = await requests.DecideStepAsync(step.Id, seenUpdatedAt, decision, answer,
             async (db, locked, run, now) =>
@@ -1050,26 +1134,9 @@ public sealed class SettlementDecisions(
                     return NotOpenForStepText;
                 if (externalId is null)
                     return null;
-                // The id must be no other request's, under a lock on the hold key, in the steps and the payout
-                // withdrawals. "The same exchange account" is the hold key, as the lock says: an exchange
-                // that reports no account id gives two API keys of one account two account keys, and the
-                // id of a sale made with one key must not settle a step of the other.
-                await db.Database.ExecuteSqlRawAsync(IdLock, [run.HoldKey], cancellationToken);
-                var kinds = SameKind(locked.Kind);
-                var other = await (
-                    from s in db.SettlementSteps.AsNoTracking()
-                    join r in db.SettlementRuns.AsNoTracking() on s.RunId equals r.Id
-                    where r.HoldKey == run.HoldKey && s.Id != locked.Id && s.ExternalId == externalId && kinds.Contains(s.Kind)
-                    orderby r.StoreId == run.StoreId descending
-                    select new { r.Id, r.StoreId }).FirstOrDefaultAsync(cancellationToken);
-                if (other is not null)
-                    return string.Format(CultureInfo.InvariantCulture, IdTakenText, other.StoreId == run.StoreId ? $"run {other.Id}" : OtherStoresRequestText);
-                if (locked.Kind == SettlementStepKind.Withdraw &&
-                    await db.PayoutWithdrawals.AsNoTracking().Where(w => w.HoldKey == run.HoldKey && w.ExternalId == externalId)
-                        .OrderByDescending(w => w.StoreId == run.StoreId)
-                        .Select(w => new { w.PayoutId, w.StoreId }).FirstOrDefaultAsync(cancellationToken) is { } payout)
-                    return string.Format(CultureInfo.InvariantCulture, IdTakenText, payout.StoreId == run.StoreId ? $"payout {payout.PayoutId}" : OtherStoresRequestText);
-                return null;
+                if (await IdTakenAsync(db, locked, run, externalId, cancellationToken) is { } taken)
+                    return taken;
+                return alsoCheck is null ? null : await alsoCheck(db, locked, run);
             },
             (db, run, locked) => booking.BookAsync(db, run, locked, decision.Id, givenBy, CancellationToken.None),
             cancellationToken);
@@ -1090,7 +1157,7 @@ public sealed class SettlementDecisions(
         StepId = step.Id,
         AccountId = run.AccountId,
         PoolId = run.PoolId,
-        Note = note?.Trim() ?? "",
+        Note = DecisionText.Note(note),
         Details = JsonConvert.SerializeObject(details)
     };
 
@@ -1122,7 +1189,7 @@ public sealed class SettlementDecisions(
             var now = await db.NowAsync(cancellationToken);
             var decision = new DecisionData
             {
-                Id = decisionId, StoreId = storeId, UserId = userId, At = now, Action = action, Note = note?.Trim() ?? ""
+                Id = decisionId, StoreId = storeId, UserId = userId, At = now, Action = action, Note = DecisionText.Note(note)
             };
             if (await change(db, decision, now) is { } no)
                 return no;

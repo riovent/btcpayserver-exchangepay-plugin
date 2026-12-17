@@ -91,6 +91,9 @@ public static class SweepPlanner
         foreach (var route in routes)
         {
             var amount = available - policy.KeepAmount - route.Fee;
+            // One withdrawal takes no more than the exchange sends in one: the rest stays for the next.
+            if (route.Source.WithdrawMax is > 0 and var most && amount > most)
+                amount = most;
             amount = RoundDown(amount, route.Source.WithdrawPrecision ?? 8);
             if (amount <= 0)
             {

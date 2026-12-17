@@ -1,5 +1,4 @@
 using BTCPayServer.Plugins.ExchangePay.Data;
-using BTCPayServer.Plugins.ExchangePay.Hosting;
 using ExchangePay.Core.Matching;
 
 namespace BTCPayServer.Plugins.ExchangePay.Services;
@@ -25,9 +24,9 @@ public enum DepositNeed
 /// <summary>Why the watcher does nothing for the sake of a deposit that still waits for something.</summary>
 public enum DepositLeftAlone
 {
-    /// <summary>The deposit was first read longer ago than <see cref="DepositWatcher.FollowLimit"/>.</summary>
+    /// <summary>The deposit was first read longer ago than <see cref="DepositFollowPolicy.FollowLimit"/>.</summary>
     FirstReadTooLongAgo,
-    /// <summary>The exchange dates the deposit further back than <see cref="DepositWatcher.FollowReach"/>.</summary>
+    /// <summary>The exchange dates the deposit further back than <see cref="DepositFollowPolicy.FollowReach"/>.</summary>
     DatedTooFarBack,
     /// <summary>No key of the deposit's exchange account works, so the account is not read.</summary>
     NoWorkingKey
@@ -41,7 +40,7 @@ public sealed record InvoiceReads(IReadOnlySet<string> Assets, DateTimeOffset Fr
 /// <summary>
 /// What a deposit still waits for and what the server does about it by itself. The pages take every
 /// sentence about "the server still tries" or "still asks the exchange" from here, and it says what
-/// <see cref="DepositWatcher"/> does: its tries to write a missing payment, its reads for deposits that are
+/// the watcher of the deposits does: its tries to write a missing payment, its reads for deposits that are
 /// not finished, and its reads for invoices that can still be paid.
 /// </summary>
 /// <param name="Until">
@@ -88,8 +87,8 @@ public sealed record DepositOutlook(DepositNeed Need, DateTimeOffset? Until, boo
         var withInvoiceReads = keyWorks && invoiceReads is not null && invoiceReads.Assets.Contains(deposit.Asset) &&
                                arrived >= invoiceReads.From - DepositAttributor.ClockSkew;
         // DepositWatcher.WriteOwedPaymentsAsync and LoadUnfinishedAsync: both count from the first read.
-        var recent = deposit.FirstSeen > now - DepositWatcher.FollowLimit;
-        var followedUntil = deposit.FirstSeen + DepositWatcher.FollowLimit;
+        var recent = deposit.FirstSeen > now - DepositFollowPolicy.FollowLimit;
+        var followedUntil = deposit.FirstSeen + DepositFollowPolicy.FollowLimit;
         if (need == DepositNeed.Payment)
         {
             // Written from what is stored: no key is needed for that.
@@ -100,11 +99,11 @@ public sealed record DepositOutlook(DepositNeed Need, DateTimeOffset? Until, boo
 
         if (!recent)
             return new DepositOutlook(need, null, withInvoiceReads, DepositLeftAlone.FirstReadTooLongAgo);
-        if (deposit.Timestamp < now - DepositWatcher.FollowReach)
+        if (deposit.Timestamp < now - DepositFollowPolicy.FollowReach)
             return new DepositOutlook(need, null, withInvoiceReads, DepositLeftAlone.DatedTooFarBack);
         if (!keyWorks)
             return new DepositOutlook(need, null, false, DepositLeftAlone.NoWorkingKey);
-        var reachedUntil = deposit.Timestamp + DepositWatcher.FollowReach;
+        var reachedUntil = deposit.Timestamp + DepositFollowPolicy.FollowReach;
         return new DepositOutlook(need, reachedUntil < followedUntil ? reachedUntil : followedUntil, withInvoiceReads, null);
     }
 }

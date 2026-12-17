@@ -14,18 +14,14 @@ public sealed class WhiteBitTickerSource : ITickerSource
     public string DisplayName => "WhiteBIT";
     public string Url => "https://whitebit.com/api/v4/public/ticker";
 
-    public async Task<IReadOnlyList<Ticker>> GetTickersAsync(HttpClient http, CancellationToken cancellationToken = default)
-    {
-        using var response = await http.GetAsync(Url, cancellationToken).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
-        var root = doc.RootElement;
-        // The public API reports its own failures as {"success":false,"message":...}.
-        if (root.Bool("success") == false)
-            throw new ExchangeApiException(ExchangeKind.WhiteBit, response.StatusCode, null, root.Str("message") is { Length: > 0 } message ? message : "The ticker request failed.");
-        return Parse(root);
-    }
+    public Task<IReadOnlyList<Ticker>> GetTickersAsync(HttpClient http, CancellationToken cancellationToken = default) =>
+        PublicAnswer.ReadAsync(http, Url, (root, status) =>
+        {
+            // The public API reports its own failures as {"success":false,"message":...}.
+            if (root.Bool("success") == false)
+                throw new ExchangeApiException(ExchangeKind.WhiteBit, status, null, root.Str("message") is { Length: > 0 } message ? message : "The ticker request failed.");
+            return Parse(root);
+        }, cancellationToken);
 
     internal static IReadOnlyList<Ticker> Parse(JsonElement root)
     {

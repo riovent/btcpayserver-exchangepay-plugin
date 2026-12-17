@@ -216,6 +216,30 @@ public class OkxClientTests
     }
 
     [Fact]
+    public async Task A_deposit_list_that_does_not_end_is_given_up()
+    {
+        string Row(int i, long ts) =>
+            $$"""{"amt":"1","ccy":"USDT","chain":"USDT-TRC20","depId":"{{i}}","from":"","fromWdId":"","state":"2","to":"TXabc","ts":"{{ts}}","txId":"tx{{i}}"}""";
+        // Full pages of new rows, each a little older than what was asked for: the list moves on, a
+        // millisecond a page, and never ends.
+        var row = 0;
+        var (client, http) = Create(new FakeHttp().On(LockedPath, Ok("[]")).On(r =>
+        {
+            var after = long.Parse(System.Web.HttpUtility.ParseQueryString(r.RequestUri!.Query)["after"]!);
+            return Ok("[" + string.Join(",", Enumerable.Range(0, OkxClient.PageSize).Select(_ => Row(row++, after - 2))) + "]");
+        }));
+
+        var ex = await Assert.ThrowsAsync<ExchangeApiException>(() => client.GetDepositsAsync(new DepositQuery { From = Now.AddHours(-1), To = Now }));
+
+        var most = Exchanges.ExchangeClientBase.MaxPagesOf(OkxClient.PageSize);
+        Assert.Equal(ExchangeKind.Okx, ex.Exchange);
+        Assert.EndsWith($": The list did not end within {most} pages, so it could not be read to its end.", ex.Message);
+        // What was read so far is not handed out as the history, and a list cut short proves nothing.
+        Assert.True(ex.OutcomeUnknown);
+        Assert.Equal(most, HistoryRequests(http).Length);
+    }
+
+    [Fact]
     public async Task Paging_ends_when_the_cursor_is_not_applied()
     {
         string Row(int i) =>
@@ -407,7 +431,7 @@ public class OkxClientTests
         [
           {"burningFeeRate":"","canDep":true,"canInternal":true,"canWd":true,"ccy":"BTC","chain":"BTC-Bitcoin","ctAddr":"","depEstOpenTime":"","depQuotaFixed":"","depQuoteDailyLayer2":"","fee":"0.00005","logoLink":"https://static.coinall.ltd/cdn/oksupport/asset/currency/icon/btc20230419112752.png","mainNet":true,"maxFee":"0.00005","maxFeeForCtAddr":"","maxWd":"500","minDep":"0.0005","minDepArrivalConfirm":"1","minFee":"0.00005","minFeeForCtAddr":"","minInternal":"0.0001","minWd":"0.0005","minWdUnlockConfirm":"2","name":"Bitcoin","needTag":false,"usedDepQuotaFixed":"","usedWdQuota":"0","wdEstOpenTime":"","wdQuota":"10000000","wdTickSz":"8"},
           {"canDep":true,"canWd":true,"ccy":"BTC","chain":"BTC-Lightning","ctAddr":"","fee":"0.000001","minDep":"0.000001","minDepArrivalConfirm":"0","minWd":"0.00001","needTag":false,"wdTickSz":"8"},
-          {"canDep":true,"canWd":false,"ccy":"USDT","chain":"USDT-TRC20","ctAddr":"TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t","fee":"1.5","minDep":"0.01","minDepArrivalConfirm":"38","minWd":"2","needTag":false,"wdTickSz":"6"},
+          {"canDep":true,"canWd":false,"ccy":"USDT","chain":"USDT-TRC20","ctAddr":"TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t","name":"Tether","fee":"1.5","minDep":"0.01","minDepArrivalConfirm":"38","minWd":"2","needTag":false,"wdTickSz":"6"},
           {"canDep":true,"canWd":true,"ccy":"USDT","chain":"USDT-Arbitrum One","ctAddr":"0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9","fee":"0.1","minDep":"0.01","minDepArrivalConfirm":"40","minWd":"1","needTag":false,"wdTickSz":"6"},
           {"canDep":false,"canWd":true,"ccy":"usdc","chain":"USDC-Avalanche C-Chain","ctAddr":"","fee":"0.2","minDep":"0","minDepArrivalConfirm":"6","minWd":"1","needTag":false,"wdTickSz":"6"},
           {"canDep":true,"canWd":true,"ccy":"usdc","chain":"USDC-Avalanche C","ctAddr":"","fee":"0.3","minDep":"0","minDepArrivalConfirm":"6","minWd":"1","needTag":false,"wdTickSz":"6"},
@@ -416,6 +440,30 @@ public class OkxClientTests
           {"canDep":true,"canWd":true,"ccy":"EUR","chain":"","fee":""}
         ]
         """);
+
+    [Fact]
+    public async Task The_most_one_withdrawal_takes_is_read_for_each_chain()
+    {
+        var (documented, _) = Create(new FakeHttp().On("/api/v5/asset/currencies", Currencies));
+        var networks = await documented.GetAssetNetworksAsync();
+        Assert.Equal(500m, Assert.Single(networks, n => n.Asset == "BTC").WithdrawMax);
+        // A row without the figure has no limit.
+        Assert.All(networks.Where(n => n.Asset != "BTC"), n => Assert.Null(n.WithdrawMax));
+
+        var (client, _) = Create(new FakeHttp().On("/api/v5/asset/currencies", Ok("""
+            [
+              {"canDep":true,"canWd":true,"ccy":"USDT","chain":"USDT-TRC20","fee":"1.5","minDep":"0.01","minDepArrivalConfirm":"38","minWd":"2","maxWd":"8000000","needTag":false,"wdTickSz":"6"},
+              {"canDep":true,"canWd":true,"ccy":"USDT","chain":"USDT-Arbitrum One","fee":"0.1","minDep":"0.01","minDepArrivalConfirm":"40","minWd":"1","maxWd":"","needTag":false,"wdTickSz":"6"},
+              {"canDep":true,"canWd":true,"ccy":"TON","chain":"TON-TON","fee":"0.01","minDep":"0.1","minDepArrivalConfirm":"1","minWd":"0.5","maxWd":"0","needTag":true,"wdTickSz":"4"}
+            ]
+            """)));
+        var read = (await client.GetAssetNetworksAsync()).ToDictionary(n => $"{n.Asset}/{n.NetworkId}");
+
+        Assert.Equal(8000000m, read["USDT/tron"].WithdrawMax);
+        // An empty figure and zero are no limit.
+        Assert.Null(read["USDT/arbitrum"].WithdrawMax);
+        Assert.Null(read["TON/ton"].WithdrawMax);
+    }
 
     [Fact]
     public async Task Lists_every_asset_and_network()
@@ -455,6 +503,19 @@ public class OkxClientTests
         var req = Assert.Single(http.Requests);
         Assert.Equal("/api/v5/asset/currencies", req.Uri.PathAndQuery);
         AssertSigned(req, "GET");
+    }
+
+    [Fact]
+    public async Task A_network_carries_the_name_the_exchange_gives_the_asset()
+    {
+        var (client, _) = Create(new FakeHttp().On("/api/v5/asset/currencies", Currencies));
+        var networks = await client.GetAssetNetworksAsync();
+
+        Assert.Equal("Bitcoin", Assert.Single(networks, n => n.Asset == "BTC").AssetName);
+        Assert.Equal("Tether", networks.Single(n => n is { Asset: "USDT", NetworkId: "tron" }).AssetName);
+        // OKX names the asset on each row; a row without a name has none, and nothing is made up.
+        Assert.Null(networks.Single(n => n is { Asset: "USDT", NetworkId: "arbitrum" }).AssetName);
+        Assert.Null(Assert.Single(networks, n => n.Asset == "TON").AssetName);
     }
 
     [Theory]
@@ -643,7 +704,7 @@ public class OkxClientTests
         var (silent, _) = Create(new FakeHttp().On("/api/v5/", """{"code":"58305"}"""));
         var bare = await Assert.ThrowsAsync<ExchangeApiException>(() => FirstRound(silent, call));
         Assert.Equal("58305", bare.Code);
-        Assert.Equal("Request failed", bare.ExchangeMessage);
+        Assert.Equal(ExchangePay.Core.Exchanges.ExchangeWords.NoMessage, bare.ExchangeMessage);
     }
 
     [Fact]

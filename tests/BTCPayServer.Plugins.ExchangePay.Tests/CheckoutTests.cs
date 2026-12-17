@@ -1,3 +1,4 @@
+using System.Net;
 using System.Security.Claims;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
@@ -14,6 +15,7 @@ using ExchangePay.Core.Reservations;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -731,7 +733,7 @@ public sealed class CheckoutTests(TestDatabase database) : IClassFixture<TestDat
         Assert.Equal(1, await host.WatchAsync());
         var deposit = await host.DepositAsync("dep-40");
         Assert.Null(deposit.InvoiceId);
-        var assigned = await host.Deposits.AssignDepositAsync(store.Id, deposit.Id, created.Id);
+        var assigned = await host.DepositDecisions.AssignDepositAsync(store.Id, deposit.Id, created.Id);
         Assert.True(assigned.Ok, assigned.Error);
         Assert.Contains(checkout.PublishedOf<InvoiceEvent>(), e => e.Name == InvoiceEvent.ReceivedPayment && e.InvoiceId == created.Id);
         Assert.True((await checkout.InvoiceAsync(created.Id)).IsUnderPaid);
@@ -1032,28 +1034,10 @@ public sealed class CheckoutTests(TestDatabase database) : IClassFixture<TestDat
 
     // ---- The endpoint and the configuration ---------------------------------------------------------
 
-    private sealed class Limits(bool allow) : IRateLimitService
-    {
-        public List<(string Zone, string Scope)> Asked { get; } = [];
+    private static string Json(IActionResult result) => CheckoutEndpoint.Json(result);
 
-        public int BucketsCount => 0;
-
-        public void SetZone(LimitRequestZone zone)
-        {
-        }
-
-        public void SetZone(string zone)
-        {
-        }
-
-        public Task<bool> Throttle(string zoneName, object scope, CancellationToken cancellationToken)
-        {
-            Asked.Add((zoneName, scope.ToString() ?? ""));
-            return Task.FromResult(allow);
-        }
-    }
-
-    private static string Json(IActionResult result) => JsonConvert.SerializeObject(Assert.IsAssignableFrom<ObjectResult>(result).Value);
+    private static ExchangePayCheckoutController Endpoint(Checkout checkout, IRateLimitService limits, IStringLocalizer? localizer = null,
+        CheckoutRateLimit? callers = null, string caller = "203.0.113.7") => CheckoutEndpoint.For(checkout, limits, localizer, callers, caller);
 
     [Fact]
     public async Task The_endpoint_answers_the_page_with_the_address_and_nothing_about_the_account()
@@ -1062,8 +1046,8 @@ public sealed class CheckoutTests(TestDatabase database) : IClassFixture<TestDat
         var store = await checkout.AddStoreAsync(NewStoreId());
         var account = await checkout.Host.AddAccountAsync(store.Id, label: "Private label 5c1e");
         var created = await OpenedAsync(checkout, store);
-        var limits = new Limits(true);
-        var controller = new ExchangePayCheckoutController(checkout.Prompts, limits, new PlainLocalizer());
+        var limits = new CheckoutLimits(true);
+        var controller = Endpoint(checkout, limits);
         var method = ExchangePayAssets.IdOf("USDT");
 
         var picked = await controller.SelectNetwork(created.Id, method, new ExchangePayCheckoutController.NetworkRequest { Network = "tron" }, CancellationToken.None);
@@ -1086,19 +1070,84 @@ public sealed class CheckoutTests(TestDatabase database) : IClassFixture<TestDat
         var unavailable = await controller.SelectNetwork(created.Id, method, new() { Network = "solana" }, CancellationToken.None);
         Assert.Equal(409, Assert.IsType<ObjectResult>(unavailable).StatusCode);
         Assert.Equal("{\"error\":\"This network is not available for USDT right now. Please pick another network.\"}", Json(unavailable));
-        var throttled = await new ExchangePayCheckoutController(checkout.Prompts, new Limits(false), new PlainLocalizer())
+        var throttled = await Endpoint(checkout, new CheckoutLimits(false))
             .SelectNetwork(created.Id, method, new() { Network = "ethereum" }, CancellationToken.None);
         Assert.Equal(StatusCodes.Status429TooManyRequests, Assert.IsType<ObjectResult>(throttled).StatusCode);
         Assert.Equal("{\"error\":\"Too many requests. Please wait a moment and try again.\"}", Json(throttled));
         Assert.Equal("tron", (await checkout.DetailsAsync(created.Id)).NetworkId);
     }
 
-    /// <summary>A server whose language is not English: it has other words for some of the plugin's sentences.</summary>
-    private sealed class Translations(Dictionary<string, string> words) : IStringLocalizer
+    [Fact]
+    public async Task A_caller_over_its_limit_is_turned_away_before_an_invoice_is_looked_up_and_the_other_callers_are_served()
     {
-        public LocalizedString this[string name] => new(name, words.GetValueOrDefault(name, name));
-        public LocalizedString this[string name, params object[] arguments] => new(name, string.Format(words.GetValueOrDefault(name, name), arguments));
-        public IEnumerable<LocalizedString> GetAllStrings(bool includeParentCultures) => [];
+        await using var checkout = await Checkout.CreateAsync(database);
+        var store = await checkout.AddStoreAsync(NewStoreId());
+        await checkout.Host.AddAccountAsync(store.Id);
+        var created = await OpenedAsync(checkout, store);
+        var method = ExchangePayAssets.IdOf("USDT");
+        var time = new StillClock();
+        var callers = new CheckoutRateLimit(time);
+        var limits = new CheckoutLimits(true);
+        Task<IActionResult> Call(string invoiceId, string network, string caller = "198.51.100.23") =>
+            Endpoint(checkout, limits, callers: callers, caller: caller)
+                .SelectNetwork(invoiceId, method, new() { Network = network }, CancellationToken.None);
+        Assert.Equal(200, Assert.IsType<OkObjectResult>(await Call(created.Id, "tron")).StatusCode);
+
+        // Somebody tries invoice ids, as many as one caller may at once. Each try is answered for what it is.
+        for (var i = 1; i < CheckoutRateLimit.Burst; i++)
+            Assert.IsType<NotFoundResult>(await Call($"invented-{i}", "tron"));
+        limits.Asked.Clear();
+
+        // From then on its calls are answered without a look at any invoice: an invoice that is there and
+        // one that is not get the same answer, and the pick that was made before is not even told again.
+        var known = await Call(created.Id, "tron");
+        var invented = await Call("invented-again", "tron");
+        var another = await Call(created.Id, "ethereum");
+        foreach (var answer in new[] { known, invented, another })
+        {
+            Assert.Equal(StatusCodes.Status429TooManyRequests, Assert.IsType<ObjectResult>(answer).StatusCode);
+            Assert.Equal("{\"error\":\"Too many requests. Please wait a moment and try again.\"}", Json(answer));
+        }
+        Assert.Empty(limits.Asked);
+        Assert.Equal("tron", (await checkout.DetailsAsync(created.Id)).NetworkId);
+
+        // The payer of that invoice calls from another address and is served, also for another network.
+        Assert.Equal(200, Assert.IsType<OkObjectResult>(await Call(created.Id, "tron", "192.0.2.44")).StatusCode);
+        Assert.Equal(200, Assert.IsType<OkObjectResult>(await Call(created.Id, "ethereum", "192.0.2.44")).StatusCode);
+        Assert.Equal("ethereum", (await checkout.DetailsAsync(created.Id)).NetworkId);
+        // The count goes down by five calls a second: a fifth of a second later one call of the first caller is served.
+        time.Pass(199);
+        Assert.Equal(StatusCodes.Status429TooManyRequests, Assert.IsType<ObjectResult>(await Call(created.Id, "ethereum")).StatusCode);
+        time.Pass(1);
+        Assert.Equal(200, Assert.IsType<OkObjectResult>(await Call(created.Id, "ethereum")).StatusCode);
+        Assert.Equal(StatusCodes.Status429TooManyRequests, Assert.IsType<ObjectResult>(await Call(created.Id, "ethereum")).StatusCode);
+    }
+
+    [Fact]
+    public async Task The_checkout_has_a_table_of_callers_of_its_own_beside_the_one_of_the_webhooks()
+    {
+        await using var checkout = await Checkout.CreateAsync(database);
+        var forCheckout = checkout.Host.Get<CheckoutRateLimit>();
+        var forWebhooks = checkout.Host.Get<WebhookRateLimit>();
+        Assert.Same(forCheckout, checkout.Host.Get<CheckoutRateLimit>());
+        Assert.NotSame((object)forCheckout, forWebhooks);
+        Assert.Equal((100, 5, 256), (CheckoutRateLimit.Burst, CheckoutRateLimit.PerSecond, CheckoutRateLimit.MaxCallers));
+
+        // Who used up its calls of the webhook address is still served at the checkout, and the other way round.
+        var caller = IPAddress.Parse("198.51.100.99");
+        Assert.Equal(100, Enumerable.Range(0, 300).Count(_ => forWebhooks.Admits(caller)));
+        Assert.False(forWebhooks.Admits(caller));
+        Assert.True(forCheckout.Admits(caller));
+        Assert.Equal((1, 1), (forCheckout.Callers, forWebhooks.Callers));
+
+        // The endpoint is made out of the services the plugin registers.
+        var http = new DefaultHttpContext { RequestServices = checkout.Host.Services };
+        http.Connection.RemoteIpAddress = caller;
+        var endpoint = ActivatorUtilities.CreateInstance<ExchangePayCheckoutController>(checkout.Host.Services,
+            (IRateLimitService)new CheckoutLimits(true), (IStringLocalizer)new PlainLocalizer());
+        endpoint.ControllerContext = new ControllerContext { HttpContext = http };
+        Assert.IsType<NotFoundResult>(await endpoint.SelectNetwork("no-such-invoice", ExchangePayAssets.IdOf("USDT"), new() { Network = "tron" }, CancellationToken.None));
+        Assert.Equal(1, forCheckout.Callers);
     }
 
     [Fact]
@@ -1111,24 +1160,31 @@ public sealed class CheckoutTests(TestDatabase database) : IClassFixture<TestDat
         var method = ExchangePayAssets.IdOf("USDT");
         // The page prints the answer as it comes. A translation is looked up by the sentence with its
         // places still open, the way BTCPay Server's translations keep every text with a changing part.
-        var translations = new Translations(new()
+        var translations = new TranslatedLocalizer(new()
         {
             ["This network is not available for {0} right now. Please pick another network."] = "{0} için bu ağ şu anda kullanılamıyor. Lütfen başka bir ağ seçin.",
             ["Unknown network."] = "Bilinmeyen ağ.",
             ["Too many requests. Please wait a moment and try again."] = "Çok fazla istek. Lütfen biraz bekleyip yeniden deneyin."
         });
-        var controller = new ExchangePayCheckoutController(checkout.Prompts, new Limits(true), translations);
+        var controller = Endpoint(checkout, new CheckoutLimits(true), translations);
 
         var unavailable = await controller.SelectNetwork(created.Id, method, new() { Network = "solana" }, CancellationToken.None);
         var unknown = await controller.SelectNetwork(created.Id, method, null, CancellationToken.None);
-        var throttled = await new ExchangePayCheckoutController(checkout.Prompts, new Limits(false), translations)
+        var throttled = await Endpoint(checkout, new CheckoutLimits(false), translations)
+            .SelectNetwork(created.Id, method, new() { Network = "tron" }, CancellationToken.None);
+        // A caller over its own limit is told the same, before anything is looked up.
+        var callers = new CheckoutRateLimit(new StillClock());
+        for (var i = 0; i < CheckoutRateLimit.Burst; i++)
+            await Endpoint(checkout, new CheckoutLimits(true), translations, callers).SelectNetwork("no-such-invoice", method, new() { Network = "tron" }, CancellationToken.None);
+        var over = await Endpoint(checkout, new CheckoutLimits(true), translations, callers)
             .SelectNetwork(created.Id, method, new() { Network = "tron" }, CancellationToken.None);
 
         Assert.Equal("{\"error\":\"USDT için bu ağ şu anda kullanılamıyor. Lütfen başka bir ağ seçin.\"}", Json(unavailable));
         Assert.Equal("{\"error\":\"Bilinmeyen ağ.\"}", Json(unknown));
         Assert.Equal("{\"error\":\"Çok fazla istek. Lütfen biraz bekleyip yeniden deneyin.\"}", Json(throttled));
+        Assert.Equal(Json(throttled), Json(over));
         // A sentence the server has no other words for is said in English, with what changes filled in.
-        var english = new ExchangePayCheckoutController(checkout.Prompts, new Limits(true), new Translations([]));
+        var english = Endpoint(checkout, new CheckoutLimits(true), new TranslatedLocalizer([]));
         Assert.Equal("{\"error\":\"This network is not available for USDT right now. Please pick another network.\"}",
             Json(await english.SelectNetwork(created.Id, method, new() { Network = "solana" }, CancellationToken.None)));
     }

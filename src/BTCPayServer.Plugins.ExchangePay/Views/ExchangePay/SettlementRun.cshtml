@@ -1,13 +1,14 @@
 @using BTCPayServer.Plugins.ExchangePay.Controllers
 @using BTCPayServer.Plugins.ExchangePay.Services
+@using ExchangePay.Core
 @model SettlementRunViewModel
 @{
     var run = Model.Run;
     ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId,
         run.Kind == SettlementRunKind.Convert
-            ? StringLocalizer["Sale of {0} {1}", SettlementPlanner.Plain(run.Amount), run.Asset]
-            : StringLocalizer["Transfer of {0} {1}", SettlementPlanner.Plain(run.Amount), run.Asset]).SetCategory(WellKnownCategories.Store));
-    string Amount(decimal? value) => value is { } v ? SettlementPlanner.Plain(v) : "";
+            ? StringLocalizer["Sale of {0} {1}", Digits.Plain(run.Amount), run.Asset]
+            : StringLocalizer["Transfer of {0} {1}", Digits.Plain(run.Amount), run.Asset]).SetCategory(WellKnownCategories.Store));
+    string Amount(decimal? value) => value is { } v ? Digits.Plain(v) : "";
     string StepState(SettlementStepState state) => state switch
     {
         SettlementStepState.Planned => StringLocalizer["Planned"].Value,
@@ -176,7 +177,7 @@
                             </div>
                             <div class="form-group">
                                 <label class="form-label" for="FeeAsset" text-translate="true">Fee paid in</label>
-                                <input type="text" class="form-control" name="feeAsset" id="FeeAsset" />
+                                <input type="text" class="form-control" name="feeAsset" id="FeeAsset" maxlength="@DecisionText.AssetLength" />
                             </div>
                         }
                         else
@@ -189,13 +190,44 @@
             </div>
         }
 
+        @if (followUp is { NeedsDifferenceBox: true })
+        {
+            <div class="card mb-4" id="DifferenceBox">
+                <div class="card-body">
+                    <p text-translate="true">Open the withdrawal with this id at the exchange and compare it with this request: the asset, the address, the memo and the amount.</p>
+                    <p class="text-danger" text-translate="true">If it is another withdrawal, this request was not made by it. Settling it here would book money as sent that was not.</p>
+                    <form method="post" asp-action="StepHappened" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id" asp-route-stepId="@followUp.StepId">
+                        <input type="hidden" name="seen" value="@followUp.Seen" />
+                        <input type="hidden" name="externalId" value="@followUp.ExternalId" />
+                        <input type="hidden" name="note" value="@followUp.Note" />
+                        <div class="form-check mb-2">
+                            <input type="checkbox" class="form-check-input" name="differenceSeen" value="true" id="DifferenceSeen" required />
+                            <label class="form-check-label" for="DifferenceSeen" text-translate="true">I have compared the two at the exchange. It is the withdrawal of this request, written another way.</label>
+                        </div>
+                        <button type="submit" class="btn btn-primary" id="SubmitDifferenceBox" text-translate="true">Settle it as the exchange shows it</button>
+                    </form>
+                </div>
+            </div>
+        }
+
         @if (followUp is { NeedsBalanceBox: true })
         {
             <div class="card mb-4" id="BalanceBox">
                 <div class="card-body">
                     <p>
-                        @StringLocalizer["Before the request:"] <span data-sensitive>@(followUp.BalanceBefore is { } before ? SettlementPlanner.Plain(before) : StringLocalizer["not read"].Value)</span>.
+                        @StringLocalizer["Before the request:"] <span data-sensitive>@(followUp.BalanceBefore is { } before ? Digits.Plain(before) : StringLocalizer["not read"].Value)</span>.
                         @StringLocalizer["Now:"] <span data-sensitive>@Amount(followUp.BalanceNow)</span>.
+                        @if (followUp.CreditedSince is { } creditedSince)
+                        {
+                            <span id="CreditedSince">
+                                @StringLocalizer["Credited to the account since the request:"] <span data-sensitive>@Digits.Plain(creditedSince)</span>.
+                                @StringLocalizer["Without the request the balance would be at least:"] <span data-sensitive>@Amount(followUp.BalanceExpected)</span>.
+                            </span>
+                        }
+                        @if (followUp.DepositsUncounted)
+                        {
+                            <span id="DepositsUncounted" text-translate="true">What was credited to the account since the request could not be counted.</span>
+                        }
                     </p>
                     <form method="post" asp-action="@(followUp.FailedAtExchange ? "StepFailedAtExchange" : "StepDidNotHappen")" asp-route-storeId="@Model.StoreId" asp-route-runId="@run.Id" asp-route-stepId="@followUp.StepId">
                         <input type="hidden" name="seen" value="@followUp.Seen" />
@@ -265,7 +297,16 @@
                         }
                         @if (step.TxId is { } txId)
                         {
-                            <tr><th class="fw-semibold" text-translate="true">Transaction</th><td class="font-monospace text-break"><span data-sensitive>@txId</span></td></tr>
+                            <tr>
+                                <th class="fw-semibold" text-translate="true">Transaction</th>
+                                <td class="text-break">
+                                    <span class="font-monospace" data-sensitive>@txId</span>
+                                    @if (step.TxLink is { } txLink)
+                                    {
+                                        <div><a href="@txLink" class="exchangepay-tx-link" target="_blank" rel="noreferrer noopener" text-translate="true">Open in the block explorer</a></div>
+                                    }
+                                </td>
+                            </tr>
                         }
                         <tr>
                             <th class="fw-semibold" text-translate="true">Lookups</th>
@@ -297,7 +338,7 @@
                                     <input type="hidden" name="seen" value="@step.Seen" />
                                     <div>
                                         <label class="form-label" for="ExternalId-@step.Seq" text-translate="true">The exchange's id of the request</label>
-                                        <input type="text" class="form-control form-control-sm" name="externalId" id="ExternalId-@step.Seq" />
+                                        <input type="text" class="form-control form-control-sm" name="externalId" id="ExternalId-@step.Seq" maxlength="@DecisionText.IdLength" />
                                     </div>
                                     <button type="submit" class="btn btn-sm btn-primary" text-translate="true">It happened</button>
                                 </form>

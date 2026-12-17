@@ -28,6 +28,30 @@ public sealed class SettlementLedgerTests(TestDatabase database) : IClassFixture
         host.Advance(TimeSpan.FromSeconds(1));
     }
 
+    /// <summary>
+    /// The decisions of persons to start a new ledger, in every store. Switching settlement on starts a
+    /// ledger too and writes a decision of the same action, which says so in its details.
+    /// </summary>
+    private async Task<List<DecisionData>> StartedByAPersonAsync()
+    {
+        await using var db = database.CreateContext();
+        var started = await db.Decisions.AsNoTracking().Where(d => d.Action == SettlementLedger.ResetLedgerAction).ToListAsync();
+        return started.Where(d => (string?)JObject.Parse(d.Details)["why"] == "by a person").ToList();
+    }
+
+    /// <summary>An open pause of the store that says its books do not add up: what a new ledger ends.</summary>
+    private async Task<string> MismatchAsync(TestHost host, string store = Store, string id = "pause-books")
+    {
+        await using var db = database.CreateContext();
+        db.SettlementPauses.Add(new SettlementPauseData
+        {
+            Id = id, Scope = SettlementPauseData.StoreScope(store), Reason = SettlementPauseReason.LedgerMismatch,
+            CreatedAt = host.Now
+        });
+        await db.SaveChangesAsync();
+        return id;
+    }
+
     /// <summary>A deposit read on the account and credited to an invoice by a person: a settled payment.</summary>
     private static async Task<DepositData> PaidAsync(TestHost host, TestAccount account, string id, decimal amount,
         string invoiceId = "inv-1", string store = Store)
@@ -35,7 +59,7 @@ public sealed class SettlementLedgerTests(TestDatabase database) : IClassFixture
         host.OpenInvoice(store, invoiceId);
         await ReadAsync(host, account, host.Deposit(id, amount));
         var row = await host.DepositAsync(id);
-        var result = await host.Deposits.AssignDepositAsync(store, row.Id, invoiceId);
+        var result = await host.DepositDecisions.AssignDepositAsync(store, row.Id, invoiceId);
         Assert.True(result.Ok, result.Error);
         return await host.DepositAsync(id);
     }
@@ -373,8 +397,9 @@ public sealed class SettlementLedgerTests(TestDatabase database) : IClassFixture
             });
             await db.SaveChangesAsync();
         }
+        var pause = await MismatchAsync(host);
 
-        Assert.Equal(SettlementLedger.RunOpenText, await Ledger(host).ResetLedgerAsync(Store, User, null));
+        Assert.Equal(SettlementLedger.RunOpenText, await Ledger(host).ResetLedgerAsync(Store, User, pause, null));
         Assert.Empty(await Ledger(host).SaveSettingsAsync(Store, new SettlementSettings { Enabled = false }, User));
         Assert.Equal([SettlementLedger.RunOpenText], await Ledger(host).SaveSettingsAsync(Store, new SettlementSettings { Enabled = true }, User));
         Assert.False((await StoredAsync()).Settlement.Enabled);
@@ -395,13 +420,16 @@ public sealed class SettlementLedgerTests(TestDatabase database) : IClassFixture
             });
             await db.SaveChangesAsync();
         }
-        Assert.Equal(SettlementLedger.RunOpenText, await Ledger(host).ResetLedgerAsync(Store, User, null));
+        Assert.Equal(SettlementLedger.RunOpenText, await Ledger(host).ResetLedgerAsync(Store, User, pause, null));
+        // A refusal leaves the pause open, so the decision can be taken once the run has ended.
+        await using (var db = database.CreateContext())
+            Assert.Null((await db.SettlementPauses.AsNoTracking().SingleAsync(p => p.Id == pause)).LiftedAt);
 
         await using (var db = database.CreateContext())
             await db.PayoutWithdrawals.ExecuteUpdateAsync(s => s
                 .SetProperty(w => w.State, PayoutWithdrawalState.Completed)
                 .SetProperty(w => w.FinishedAt, host.Now));
-        Assert.Null(await Ledger(host).ResetLedgerAsync(Store, User, "  counted twice by hand  "));
+        Assert.Null(await Ledger(host).ResetLedgerAsync(Store, User, pause, "  counted twice by hand  "));
         Assert.Equal(0m, (await PoolAsync(account)).Available);
         await using (var db = database.CreateContext())
             Assert.Equal("counted twice by hand", (await db.Decisions.AsNoTracking().OrderByDescending(d => d.At).FirstAsync()).Note);
@@ -434,16 +462,85 @@ public sealed class SettlementLedgerTests(TestDatabase database) : IClassFixture
             await db.SaveChangesAsync();
         }
 
-        Assert.Null(await Ledger(host).ResetLedgerAsync(Store, User, null));
+        Assert.Null(await Ledger(host).ResetLedgerAsync(Store, User, "pause-1", null));
 
         await using (var db = database.CreateContext())
         {
             var pauses = await db.SettlementPauses.AsNoTracking().OrderBy(p => p.Id).ToListAsync();
             Assert.Equal((User, (string?)null), (pauses[0].LiftedBy, pauses[1].LiftedBy));
             Assert.NotNull(pauses[0].LiftedAt);
+            // The decision names the pause it ended.
+            var decision = Assert.Single(await StartedByAPersonAsync());
+            Assert.Equal("pause-1", (string?)JObject.Parse(decision.Details)["pauseId"]);
         }
         Assert.Equal(10m, (await PoolAsync(otherAccount, store: "store-other")).Available);
         Assert.Equal(10m, (await host.DepositAsync("dep-2")).SettlementCounted);
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public async Task A_new_ledger_is_started_only_for_the_open_pause_of_the_store_that_says_the_books_do_not_add_up()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store);
+        var otherAccount = await host.AddAccountAsync("store-other");
+        await SwitchOnAsync(host);
+        await SwitchOnAsync(host, "store-other");
+        await PaidAsync(host, account, "dep-1", 25m);
+        await PaidAsync(host, otherAccount, "dep-2", 10m, "inv-other", "store-other");
+        var start = (await StoredAsync()).Settlement.LedgerStartAt;
+        var others = await MismatchAsync(host, "store-other", "pause-other");
+        await using (var db = database.CreateContext())
+        {
+            db.SettlementPauses.AddRange(
+                new SettlementPauseData
+                {
+                    Id = "pause-person", Scope = SettlementPauseData.StoreScope(Store), Reason = SettlementPauseReason.ByPerson,
+                    CreatedAt = host.Now
+                },
+                new SettlementPauseData
+                {
+                    Id = "pause-price", Scope = SettlementPauseData.StoreScope(Store), Reason = SettlementPauseReason.PriceFarOff,
+                    CreatedAt = host.Now
+                },
+                new SettlementPauseData
+                {
+                    Id = "pause-lifted", Scope = SettlementPauseData.StoreScope(Store), Reason = SettlementPauseReason.LedgerMismatch,
+                    CreatedAt = host.Now, LiftedAt = host.Now, LiftedBy = User
+                });
+            await db.SaveChangesAsync();
+        }
+        host.Advance(TimeSpan.FromMinutes(1));
+
+        // No pause, a pause that is not known, another store's pause, a pause of another kind and a pause
+        // that has ended already: each starts nothing.
+        foreach (var pause in new[] { "", "pause-none", others, "pause-person", "pause-price", "pause-lifted" })
+        {
+            Assert.False(await Ledger(host).EndsWithNewLedgerAsync(Store, pause));
+            Assert.Equal(SettlementLedger.NoMismatchPauseText, await Ledger(host).ResetLedgerAsync(Store, User, pause, null));
+        }
+        Assert.Equal(start, (await StoredAsync()).Settlement.LedgerStartAt);
+        Assert.Equal(25m, (await PoolAsync(account)).Available);
+        Assert.Equal(10m, (await PoolAsync(otherAccount, store: "store-other")).Available);
+        Assert.Empty(await StartedByAPersonAsync());
+        await using (var db = database.CreateContext())
+            Assert.Null((await db.SettlementPauses.AsNoTracking().SingleAsync(p => p.Id == others)).LiftedAt);
+
+        // The store's own open pause starts one, once: the same form sent again finds the pause ended.
+        var own = await MismatchAsync(host);
+        Assert.True(await Ledger(host).EndsWithNewLedgerAsync(Store, own));
+        Assert.Null(await Ledger(host).ResetLedgerAsync(Store, User, own, null));
+        var started = (await StoredAsync()).Settlement.LedgerStartAt;
+        Assert.NotEqual(start, started);
+        host.Advance(TimeSpan.FromMinutes(1));
+        await PaidAsync(host, account, "dep-3", 7m, "inv-3");
+
+        Assert.False(await Ledger(host).EndsWithNewLedgerAsync(Store, own));
+        Assert.Equal(SettlementLedger.NoMismatchPauseText, await Ledger(host).ResetLedgerAsync(Store, User, own, null));
+
+        Assert.Equal(started, (await StoredAsync()).Settlement.LedgerStartAt);
+        Assert.Equal(7m, (await PoolAsync(account)).Available);
+        Assert.Single(await StartedByAPersonAsync());
         await AssertInvariantsAsync();
     }
 

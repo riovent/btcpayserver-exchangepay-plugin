@@ -77,6 +77,79 @@ public sealed class FaultLogTests
     }
 
     [Fact]
+    public void A_fault_nobody_asks_about_any_more_is_forgotten_after_a_day()
+    {
+        var clock = new FixedTime(Start);
+        var faults = new FaultLog(clock);
+        // A payout that failed once and that a person then ended: the job never comes back to it, so it
+        // never says that the fault is over either.
+        Assert.True(faults.IsNews("payout:1"));
+        Assert.True(faults.IsNews("payout:2"));
+        Assert.Equal(2, faults.Count);
+
+        // A day on, with a job that asks about something else every hour.
+        for (var hour = 1; hour <= 24; hour++)
+        {
+            clock.Now += FaultLog.RemindAfter;
+            faults.IsNews("pass");
+        }
+
+        Assert.Equal(1, faults.Count);
+        Assert.False(faults.Clear("payout:1"));
+        Assert.False(faults.Clear("payout:2"));
+        Assert.True(faults.Clear("pass"));
+        Assert.Equal(TimeSpan.FromDays(1), FaultLog.ForgetAfter);
+    }
+
+    [Fact]
+    public void A_fault_that_lasts_is_remembered_however_long_it_lasts()
+    {
+        var clock = new FixedTime(Start);
+        var faults = new FaultLog(clock);
+        Assert.True(faults.IsNews("claim-1"));
+
+        // Asked about every fifteen seconds for three days: a line an hour, and never forgotten.
+        var lines = 0;
+        for (var asked = 0; asked < 3 * 24 * 60 * 4; asked++)
+        {
+            clock.Now += TimeSpan.FromSeconds(15);
+            if (faults.IsNews("claim-1"))
+                lines++;
+        }
+
+        Assert.Equal(3 * 24, lines);
+        Assert.Equal(1, faults.Count);
+        // Its end is still worth a line.
+        Assert.True(faults.Clear("claim-1"));
+    }
+
+    [Fact]
+    public void A_fault_of_a_job_that_runs_once_an_hour_is_not_forgotten_between_two_runs()
+    {
+        var clock = new FixedTime(Start);
+        var faults = new FaultLog(clock);
+        Assert.True(faults.IsNews("hourly check"));
+
+        for (var run = 0; run < 48; run++)
+        {
+            clock.Now += FaultLog.RemindAfter;
+            Assert.True(faults.IsNews("hourly check"));
+        }
+
+        Assert.True(faults.Clear("hourly check"));
+    }
+
+    [Fact]
+    public void A_line_that_kept_only_the_first_names_counts_the_others_from_the_total()
+    {
+        Assert.Equal("a, b", FaultLog.Names(["a", "b"], 2, 2));
+        Assert.Equal("a, b, and 5 more", FaultLog.Names(["a", "b"], 2, 7));
+        Assert.Equal("a, b, and 1 more", FaultLog.Names(["a", "b", "c"], 2, 3));
+        Assert.Equal("a", FaultLog.Names(["a"], 20, 1));
+        Assert.Equal("a, b, c, and 2 more", FaultLog.Names(["a", "b", "c", "d", "e"], 3));
+    }
+
+    [Fact]
     public void What_a_line_that_only_counts_would_pass_over_is_listed_up_to_a_number_and_counted_beyond_it()
     {
         Assert.Equal("", FaultLog.Names([], 3));

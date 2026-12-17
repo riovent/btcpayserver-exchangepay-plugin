@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using ExchangePay.Core;
 using Microsoft.EntityFrameworkCore;
@@ -34,7 +33,7 @@ public sealed class SettlementArrivals(
     private static readonly SettlementStepState[] NotLeaving =
         [SettlementStepState.Failed, SettlementStepState.Refused, SettlementStepState.NotSent, SettlementStepState.Cancelled];
 
-    private readonly ConcurrentDictionary<(string MainAccountId, string Asset), DateTimeOffset> _reads = new();
+    private readonly RecentReads<(string MainAccountId, string Asset), DateTimeOffset> _reads = new(at => at);
 
     /// <summary>How often the deposits are read for a run, by how long ago its withdrawal was requested and taken; null when no longer.</summary>
     public static TimeSpan? ReadEvery(DateTimeOffset requestedAt, DateTimeOffset takenAt, DateTimeOffset now)
@@ -75,9 +74,9 @@ public sealed class SettlementArrivals(
                 .OfType<TimeSpan>().DefaultIfEmpty(TimeSpan.Zero).Min();
             if (every == TimeSpan.Zero)
                 continue;
-            if (_reads.TryGetValue(group.Key, out var last) && now - last < every)
+            if (_reads.TryGet(group.Key, out var last) && now - last < every)
                 continue;
-            _reads[group.Key] = now;
+            _reads.Note(group.Key, now, now);
             try
             {
                 await MatchAsync(group.Key.MainAccountId, group.Key.Asset, group.ToList(), now, cancellationToken);
@@ -96,8 +95,10 @@ public sealed class SettlementArrivals(
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var now = await db.NowAsync(cancellationToken);
+        // Asked by the column that says "a transfer nobody awaits yet", which an index holds: by the
+        // kind and the arrival state, PostgreSQL expects thousands of such runs and reads every run.
         await db.SettlementRuns
-            .Where(r => r.Kind == SettlementRunKind.Forward && r.ArrivalState == ArrivalState.None &&
+            .Where(r => r.NotAwaited &&
                         db.SettlementSteps.Any(s => s.RunId == r.Id && s.Kind == SettlementStepKind.Withdraw && s.RequestedAt != null && Leaving.Contains(s.State)))
             .ExecuteUpdateAsync(set => set.SetProperty(r => r.ArrivalState, ArrivalState.Waiting).SetProperty(r => r.UpdatedAt, now), cancellationToken);
         await db.SettlementRuns

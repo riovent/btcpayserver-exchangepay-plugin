@@ -80,9 +80,11 @@ public sealed partial class PayoutWithdrawalTests(TestDatabase database) : IClas
         await database.ExecuteAsync(
             $"UPDATE \"{S}\".\"PayoutWithdrawals\" SET \"CreatedAt\" = \"CreatedAt\" - interval '{seconds} seconds', " +
             $"\"RequestedAt\" = \"RequestedAt\" - interval '{seconds} seconds', \"LookupUntil\" = \"LookupUntil\" - interval '{seconds} seconds', " +
+            $"\"BalanceBeforeAt\" = \"BalanceBeforeAt\" - interval '{seconds} seconds', " +
             $"\"AbsentSeenAt\" = \"AbsentSeenAt\" - interval '{seconds} seconds', \"LastLookupAt\" = \"LastLookupAt\" - interval '{seconds} seconds', " +
             $"\"NextLookupAt\" = \"NextLookupAt\" - interval '{seconds} seconds', \"AnsweredAt\" = \"AnsweredAt\" - interval '{seconds} seconds'; " +
-            $"UPDATE \"{S}\".\"ExchangeAccountLimits\" SET \"WithdrawalLookupNotBefore\" = \"WithdrawalLookupNotBefore\" - interval '{seconds} seconds'");
+            $"UPDATE \"{S}\".\"ExchangeAccountLimits\" SET \"WithdrawalLookupNotBefore\" = \"WithdrawalLookupNotBefore\" - interval '{seconds} seconds'; " +
+            $"UPDATE \"{S}\".\"Deposits\" SET \"CreditedSeenAt\" = \"CreditedSeenAt\" - interval '{seconds} seconds'");
     }
 
     private static PayoutSendRequest Seen(Setup setup, string payoutId, decimal amount, decimal fee = 1m, bool looked = false, string? accountId = null) => new()
@@ -445,6 +447,21 @@ public sealed partial class PayoutWithdrawalTests(TestDatabase database) : IClas
         await using var db = database.CreateContext();
         var pause = await db.SettlementPauses.AsNoTracking().SingleAsync();
         Assert.Equal((SettlementPauseData.AccountScope(setup.Account.AccountKey), SettlementPauseReason.BalanceLowerThanLedger), (pause.Scope, pause.Reason));
+
+        // The store whose payout found it reads the figures and is pointed to the payout. Another store on
+        // the same exchange account is stopped as well and told why, without that store's row or figures.
+        const string other = "store-payout-other";
+        await setup.Host.AddAccountAsync(other, setup.Account.View.Exchange, uid: setup.Account.Exchange.Uid);
+        var overview = setup.Host.Get<BTCPayServer.Plugins.ExchangePay.Presenters.SettlementOverview>();
+        var mine = Assert.Single((await overview.ReadPageAsync(Store)).Pauses);
+        Assert.Equal(row.Id, mine.PayoutWithdrawalId);
+        Assert.Contains("shows 20 USDT, the ledger expects at least", mine.Sentence);
+        var theirs = Assert.Single((await overview.ReadPageAsync(other)).Pauses);
+        Assert.Equal(pause.Id, theirs.Id);
+        Assert.Null(theirs.PayoutWithdrawalId);
+        Assert.StartsWith($"{setup.Account.View.ExchangeName} shows less USDT than the ledger expects for another store that uses this exchange account.",
+            theirs.Sentence);
+        Assert.DoesNotContain("20", theirs.Sentence);
 
         // Merely lacking free funds pauses nothing.
         await database.ExecuteAsync($"DELETE FROM \"{S}\".\"SettlementPauses\"");

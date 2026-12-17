@@ -106,8 +106,11 @@ public sealed class UIExchangePaySettingsController(
             .ToList();
         var perNetwork = ExchangeRegistry.All.Where(d => d.NetworkKnownForEveryDeposit).ToList();
         var waiting = await reservations.CountWaitingInvoicesAsync(StoreId, HttpContext.RequestAborted);
+        var own = (await storeSettings.GetAsync(StoreId, HttpContext.RequestAborted)).Overrides;
         return new StoreSettingsViewModel
         {
+            ExchangesWithOwnValues = ExchangeRegistry.All.Count(d => own.UsedBy(SettingLayer.Exchange, d.Id) > 0),
+            AccountsWithOwnValues = all.Count(a => own.UsedFor(SettingLayer.Account, a.Id, a.Role == AccountRole.Main) > 0),
             StoreId = StoreId,
             Input = input,
             NetworkLockExchanges = perNetwork.Select(d => d.DisplayName).ToList(),

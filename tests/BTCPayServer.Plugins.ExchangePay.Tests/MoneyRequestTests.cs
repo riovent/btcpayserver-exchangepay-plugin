@@ -17,7 +17,7 @@ namespace BTCPayServer.Plugins.ExchangePay.Tests;
 /// absent settle it, and the hold, the leases, the two clocks, the back-off and the mark of a refused key
 /// stop what must not leave. Time passes by moving the rows' times back, never by waiting.
 /// </summary>
-public sealed class MoneyRequestTests(TestDatabase database) : IClassFixture<TestDatabase>
+public sealed partial class MoneyRequestTests(TestDatabase database) : IClassFixture<TestDatabase>
 {
     private const string Store = "store-money";
     private const string S = ExchangePayConstants.DatabaseSchema;
@@ -123,8 +123,11 @@ public sealed class MoneyRequestTests(TestDatabase database) : IClassFixture<Tes
     private Task PassAsync(string stepId, TimeSpan by) =>
         database.ExecuteAsync(
             $"UPDATE \"{S}\".\"SettlementSteps\" SET \"RequestedAt\" = \"RequestedAt\" - interval '{by.TotalSeconds} seconds', " +
+            $"\"BalanceBeforeAt\" = \"BalanceBeforeAt\" - interval '{by.TotalSeconds} seconds', " +
             $"\"LookupUntil\" = \"LookupUntil\" - interval '{by.TotalSeconds} seconds', \"AbsentSeenAt\" = \"AbsentSeenAt\" - interval '{by.TotalSeconds} seconds', " +
-            $"\"LastLookupAt\" = \"LastLookupAt\" - interval '{by.TotalSeconds} seconds' WHERE \"Id\" = '{stepId}'");
+            $"\"LastLookupAt\" = \"LastLookupAt\" - interval '{by.TotalSeconds} seconds' WHERE \"Id\" = '{stepId}'; " +
+            // What was credited to the account by now was credited that much longer ago as well.
+            $"UPDATE \"{S}\".\"Deposits\" SET \"CreditedSeenAt\" = \"CreditedSeenAt\" - interval '{by.TotalSeconds} seconds'");
 
     private async Task<SettlementStepData> StepAsync(string stepId)
     {
@@ -198,6 +201,7 @@ public sealed class MoneyRequestTests(TestDatabase database) : IClassFixture<Tes
     {
         var setup = await SetupAsync();
         var step = await AddAsync(setup, Sale(0.4m));
+        var before = await DbNowAsync();
 
         var progress = await SendAsync(setup, step.Id);
 
@@ -207,6 +211,8 @@ public sealed class MoneyRequestTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal(0.8m, stored.Received);
         Assert.Equal(1m, stored.BalanceBefore);
         Assert.NotNull(stored.RequestedAt);
+        // The time of that balance is the database's, taken before the exchange was asked for it.
+        Assert.InRange(stored.BalanceBeforeAt!.Value, before, stored.RequestedAt!.Value);
         Assert.Equal(stored.RequestedAt + MoneyRequests.LookupSpan, stored.LookupUntil);
         Assert.Equal([(step.Id, SettlementStepState.Done, (decimal?)0.4m)], setup.Booking.Booked);
         Assert.Single(setup.Money.Calls);
@@ -325,6 +331,57 @@ public sealed class MoneyRequestTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal(0, setup.Money.LookupCalls);
     }
 
+    // ---- What is kept of an error ------------------------------------------------------
+
+    private const string NamesTheRequest = "POST https://exchange.invalid/api/v3/order?apiKey=key-4f1c9a77&signature=5f2b8d1c9e failed";
+
+    public static TheoryData<Exception, string> ErrorsThatLeaveTheOutcomeOpen() => new()
+    {
+        // Of what a framework throws only its kind is told: its words can name the request it failed on.
+        { new HttpRequestException(NamesTheRequest), "The exchange could not be reached." },
+        { new TaskCanceledException(NamesTheRequest), "The exchange did not answer in time." },
+        { new InvalidOperationException(NamesTheRequest), "Unexpected error (InvalidOperationException)." },
+        { new IOException(NamesTheRequest), "Unexpected error (IOException)." },
+        { new System.Text.Json.JsonException(NamesTheRequest), "Unexpected error (JsonException)." },
+        // What an exchange said is told as it said it, with its code and the status of its answer.
+        {
+            new ExchangeApiException(ExchangeKind.Binance, HttpStatusCode.BadGateway, "-1001", "Internal error; unable to process your request.", outcomeUnknown: true),
+            "Binance: Internal error; unable to process your request. (code -1001) [HTTP 502]"
+        }
+    };
+
+    [Theory]
+    [MemberData(nameof(ErrorsThatLeaveTheOutcomeOpen))]
+    public async Task Of_an_error_that_leaves_the_outcome_open_the_step_keeps_what_every_other_place_keeps(Exception thrown, string kept)
+    {
+        var setup = await SetupAsync();
+        var step = await AddAsync(setup, Sale());
+
+        var progress = await MakeUnknownAsync(setup, step.Id, MoneyScript.NotHappened with { Error = thrown });
+
+        Assert.Equal(SettlementStepState.Unknown, progress.State);
+        var stored = await StepAsync(step.Id);
+        Assert.Equal(kept, stored.Error);
+        Assert.DoesNotContain("exchange.invalid", stored.Error);
+        Assert.DoesNotContain("5f2b8d1c9e", stored.Error);
+    }
+
+    [Fact]
+    public void An_error_becomes_the_same_answer_for_a_step_and_for_a_payout()
+    {
+        // Both senders go through this one place.
+        var open = MoneyRequests.FromException(new InvalidOperationException(NamesTheRequest));
+        Assert.Equal((SettlementStepState.Unknown, "Unexpected error (InvalidOperationException)."), (open.State, open.Error));
+
+        // A refusal keeps the exchange's own words, on one line and no longer than any other error text.
+        var refused = MoneyRequests.FromException(new ExchangeApiException(ExchangeKind.Okx, HttpStatusCode.BadRequest, "51008",
+            "Order failed.\r\nInsufficient balance. " + new string('x', 2 * ErrorText.MaxLength)));
+        Assert.Equal(SettlementStepState.Refused, refused.State);
+        Assert.StartsWith("Order failed. Insufficient balance. xxx", refused.Error);
+        Assert.Equal(ErrorText.MaxLength + 3, refused.Error!.Length);
+        Assert.Equal("51008", refused.RawStatus);
+    }
+
     // ---- The proof of absence ------------------------------------------------------
 
     [Fact]
@@ -441,6 +498,7 @@ public sealed class MoneyRequestTests(TestDatabase database) : IClassFixture<Tes
         var stored = await StepAsync(step.Id);
         Assert.Null(stored.RequestedAt);
         Assert.Null(stored.BalanceBefore);
+        Assert.Null(stored.BalanceBeforeAt);
 
         // Planned again, it is sent the next time, under the same client id.
         Assert.Equal(SettlementStepState.Done, (await SendAsync(setup, step.Id)).State);

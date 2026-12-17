@@ -133,6 +133,8 @@ public sealed class KuCoinClient(HttpClient http, ExchangeConnectionOptions opti
             var asset = coin.Str("currency")?.ToUpperInvariant();
             if (string.IsNullOrEmpty(asset) || Fiat.Contains(asset))
                 continue;
+            // "fullName" is the asset's name as KuCoin shows it; "name" is a second code.
+            var assetName = DisplayText(coin.Str("fullName"));
             // A code that can also be withdrawn on first, so it wins when two codes mean one network (btc and bech32).
             foreach (var c in coin.Arr("chains").OrderByDescending(c => c.Bool("isWithdrawEnabled") == true))
             {
@@ -148,7 +150,8 @@ public sealed class KuCoinClient(HttpClient http, ExchangeConnectionOptions opti
                     Asset = asset,
                     Chain = chain,
                     NetworkId = networkId,
-                    ChainName = NullIfEmpty(c.Str("chainName")),
+                    ChainName = DisplayText(c.Str("chainName")),
+                    AssetName = assetName,
                     DepositEnabled = c.Bool("isDepositEnabled") ?? false,
                     WithdrawEnabled = c.Bool("isWithdrawEnabled") ?? false,
                     MinDeposit = Positive(c.Dec("depositMinSize")),
@@ -156,6 +159,7 @@ public sealed class KuCoinClient(HttpClient http, ExchangeConnectionOptions opti
                     Confirmations = (int?)(c.Long("preConfirms") ?? c.Long("confirms")),
                     WithdrawFee = WithdrawFee(c),
                     WithdrawMin = c.Dec("withdrawalMinSize"),
+                    WithdrawMax = Positive(c.Dec("maxWithdraw")),
                     WithdrawPrecision = (int?)c.Long("withdrawPrecision"),
                     MemoRequired = c.Bool("needTag"),
                     ContractAddress = NullIfEmpty(c.Str("contractAddress"))
@@ -293,8 +297,10 @@ public sealed class KuCoinClient(HttpClient http, ExchangeConnectionOptions opti
     private async IAsyncEnumerable<JsonElement> PagesAsync(string path, KeyValuePair<string, string?>[] filter,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        var pages = Pages(PageSize);
         for (var page = 1; ; page++)
         {
+            pages.Next();
             var r = await SignedAsync(HttpMethod.Get, path,
                 [.. filter, new("currentPage", page.Inv()), new("pageSize", PageSize.Inv())], null, cancellationToken).ConfigureAwait(false);
             var data = Data(r);
@@ -580,7 +586,11 @@ public sealed class KuCoinClient(HttpClient http, ExchangeConnectionOptions opti
             TxId = walletTxId?.Split('@')[0] is { Length: > 0 } txId ? txId : null,
             Fee = item.Dec("fee"),
             Amount = item.Dec("amount"),
-            RawStatus = returning is null ? rawStatus : $"{rawStatus}/return:{returning}"
+            RawStatus = returning is null ? rawStatus : $"{rawStatus}/return:{returning}",
+            // The entries carry no id of the request that made them.
+            Asset = NullIfEmpty(item.Str("currency"))?.ToUpperInvariant(),
+            Address = NullIfEmpty(item.Str("address")),
+            Memo = NullIfEmpty(item.Str("memo"))
         };
     }
 
@@ -837,29 +847,6 @@ public sealed class KuCoinClient(HttpClient http, ExchangeConnectionOptions opti
     }
 
     /// <summary>
-    /// Runs a read that has to go before a request that moves money. When the read fails the request is not
-    /// sent, so nothing can have moved: whatever the read failed with, a dropped connection and a timeout
-    /// included, is reported as a refusal and not as an open outcome. A caller that cancels gets its
-    /// cancellation back.
-    /// </summary>
-    private async Task<T> BeforeSendingAsync<T>(Func<Task<T>> read, CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await read().ConfigureAwait(false);
-        }
-        catch (ExchangeApiException ex)
-        {
-            throw new ExchangeApiException(Exchange, ex.HttpStatus, ex.Code, $"Nothing was sent, a read before the request failed: {ex.ExchangeMessage}");
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            // The type and nothing else: a transport error's text is not written for the merchant.
-            throw new ExchangeApiException(Exchange, null, null, $"Nothing was sent, a read before the request failed ({ex.GetType().Name}).");
-        }
-    }
-
-    /// <summary>
     /// Whether an error answer to a lookup says nothing the caller could act on. Rate limits and rejected
     /// keys do: they stay what they are. An answer that already leaves the outcome open stays as well.
     /// </summary>
@@ -929,14 +916,13 @@ public sealed class KuCoinClient(HttpClient http, ExchangeConnectionOptions opti
     {
         // A key that cannot travel in a header is turned down before anything is built from it, in words
         // that do not repeat it. Nothing was sent, so this is a refusal.
-        if (!IsHeaderValue(Credentials.ApiKey))
-            throw KeyCannotBeSent();
+        RequireKeyThatCanBeSent();
         var timestamp = NowMs();
         using var request = new HttpRequestMessage(method, MakeUri(endpoint));
         if (body is not null)
             request.Content = JsonBody(body);
         if (!request.Headers.TryAddWithoutValidation("KC-API-KEY", Credentials.ApiKey))
-            throw KeyCannotBeSent();
+            throw CannotBeSent("API key");
         request.Headers.Add("KC-API-SIGN", RequestSigner.KuCoin(Credentials.ApiSecret, timestamp, method.Method, endpoint, body ?? ""));
         request.Headers.Add("KC-API-TIMESTAMP", timestamp.Inv());
         // The passphrase never travels in the clear: it is sent as an HMAC of itself.
@@ -945,18 +931,12 @@ public sealed class KuCoinClient(HttpClient http, ExchangeConnectionOptions opti
         return await SendAsync(request, cancellationToken).ConfigureAwait(false);
     }
 
-    private ExchangeApiException KeyCannotBeSent() =>
-        new(Exchange, null, null, "The API key holds characters that cannot be sent to KuCoin. Nothing was sent.");
-
-    /// <summary>Printable ASCII without spaces: what a key is made of, and all a header value may safely carry.</summary>
-    private static bool IsHeaderValue(string value) => value.Length > 0 && value.All(c => c is > ' ' and < (char)127);
-
     /// <summary>400004 and 400005: KuCoin could not verify the passphrase or the signature.</summary>
     private static bool IsCredentialRefusal(ExchangeApiException ex) =>
         ex.Code is "400004" or "400005" || ex.ExchangeMessage.Contains("KC-API-KEY-VERSION", StringComparison.OrdinalIgnoreCase);
 
     protected override (string? Code, string Message) ReadError(JsonElement root) =>
-        (root.Str("code"), root.Str("msg") ?? "Request failed");
+        (root.Str("code"), NullIfEmpty(root.Str("msg")) ?? ExchangeWords.NoMessage);
 
     protected override (string? Code, string Message, HttpStatusCode? Status)? ReadBodyError(JsonElement root)
     {
@@ -964,14 +944,9 @@ public sealed class KuCoinClient(HttpClient http, ExchangeConnectionOptions opti
         if (code is null || code == SuccessCode)
             return null;
         // 429000: too many requests, also seen with HTTP 200.
-        return (code, root.Str("msg") ?? "Request failed", code == "429000" ? HttpStatusCode.TooManyRequests : null);
+        return (code, NullIfEmpty(root.Str("msg")) ?? ExchangeWords.NoMessage, code == "429000" ? HttpStatusCode.TooManyRequests : null);
     }
 
     /// <summary>The answer's payload. Every answer wraps it in "data".</summary>
     internal static JsonElement Data(JsonElement root) => root.Obj("data") ?? default;
-
-    /// <summary>Rate limits and server faults pass; the same call may well work a moment later.</summary>
-    private static bool IsTransient(ExchangeApiException ex) => ex.IsRateLimited || (int?)ex.HttpStatus >= 500;
-
-    private static decimal? Positive(decimal? value) => value is > 0 ? value : null;
 }

@@ -65,6 +65,7 @@ public sealed class MoneyRequests(
     SettlementClock clock,
     TimeProvider time,
     PayoutLateResults payoutLateResults,
+    CreditedSince credited,
     ILogger<MoneyRequests> logger)
 {
     /// <summary>How long a lease lasts from its last renewal.</summary>
@@ -98,6 +99,9 @@ public sealed class MoneyRequests(
     public const string AnswerNotStoredText = "The answer to this request could not be stored. It is looked up by its client id.";
     public const string BalanceObjectsText =
         "Two lookups did not find this request, but the balance of the wallet it takes from is lower than before it was sent.";
+    public const string DepositsHideText =
+        "Two lookups did not find this request, and the balance of the wallet it takes from is not lower than before it was sent, " +
+        "but what was credited to the account since then may hide what left it.";
     public const string ProvenAbsentText = "Two lookups, five minutes apart, did not find this request at the exchange.";
     public const string UnknownNeedsPersonText = "The exchange has not shown whether this request happened.";
     public const string LookupsEndedText = "The exchange has not shown whether this request happened, and it is no longer looked up.";
@@ -372,14 +376,18 @@ public sealed class MoneyRequests(
             return await WaitAsync(step, run, "An earlier request of this exchange account could not be looked up.", cancellationToken);
 
         decimal balance;
+        DateTimeOffset balanceAt;
         try
         {
+            // What was credited to the account before this time is in the balance read next.
+            await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
+                balanceAt = await db.NowAsync(cancellationToken);
             balance = await ReadBalanceAsync(client, step, cancellationToken);
-            await NoteAnsweredAsync(run.HoldKey);
+            await AccountBackoff.NoteAnsweredAsync(dbFactory, logger, run.HoldKey);
         }
         catch (Exception e)
         {
-            await NoteFailureAsync(run.HoldKey, e);
+            await AccountBackoff.NoteFailureAsync(dbFactory, logger, run.HoldKey, e);
             logger.LogWarning(e, "Step {StepId}: the balance of {Asset} could not be read before sending. Tried again in a minute.", step.Id, step.Asset);
             return await WaitAsync(step, run, "The balance could not be read.", cancellationToken);
         }
@@ -431,6 +439,7 @@ public sealed class MoneyRequests(
             locked.RequestedAt = renewed[0];
             locked.LookupUntil = renewed[0] + LookupSpan;
             locked.BalanceBefore = balance;
+            locked.BalanceBeforeAt = balanceAt;
             locked.PriceBeforeSend = price;
             locked.NextLookupAt = null;
             locked.UpdatedAt = renewed[0];
@@ -528,6 +537,7 @@ public sealed class MoneyRequests(
             locked.RequestedAt = null;
             locked.LookupUntil = null;
             locked.BalanceBefore = null;
+            locked.BalanceBeforeAt = null;
             locked.PriceBeforeSend = null;
             locked.NextLookupAt = now;
             locked.UpdatedAt = now;
@@ -657,12 +667,12 @@ public sealed class MoneyRequests(
         try
         {
             found = await LookUpAsync(client, step, run, cancellationToken);
-            await NoteAnsweredAsync(run.HoldKey);
+            await AccountBackoff.NoteAnsweredAsync(dbFactory, logger, run.HoldKey);
         }
         catch (Exception e)
         {
             // A lookup that throws settles nothing, whatever it throws.
-            await NoteFailureAsync(run.HoldKey, e);
+            await AccountBackoff.NoteFailureAsync(dbFactory, logger, run.HoldKey, e);
             logger.LogWarning(e, "Step {StepId} (client id {ClientId}): the lookup failed. It settles nothing.", step.Id, step.ClientId);
             await ScheduleAsync(step, NextLookup(step, before, step.LookupCount + 1), countLookup: true, cancellationToken);
             return await AgainAsync(step.Id, cancellationToken);
@@ -706,7 +716,7 @@ public sealed class MoneyRequests(
     {
         var next = NextLookup(step, before, step.LookupCount + 1);
         var counts = clocksAgree &&
-                     step.Error != BalanceObjectsText &&
+                     !BalanceObjected(step) &&
                      step.ExternalId is null &&
                      step.RequestedAt is { } requestedAt &&
                      before >= requestedAt + ExchangeLookup.AbsenceWait &&
@@ -734,20 +744,34 @@ public sealed class MoneyRequests(
         try
         {
             balance = await ReadBalanceAsync(client, step, cancellationToken);
-            await NoteAnsweredAsync(run.HoldKey);
+            await AccountBackoff.NoteAnsweredAsync(dbFactory, logger, run.HoldKey);
         }
         catch (Exception e)
         {
-            await NoteFailureAsync(run.HoldKey, e);
+            await AccountBackoff.NoteFailureAsync(dbFactory, logger, run.HoldKey, e);
             logger.LogWarning(e, "Step {StepId}: the balance could not be read after the second lookup that did not find it.", step.Id);
             await ScheduleAsync(step, next, countLookup: true, cancellationToken);
             return await AgainAsync(step.Id, cancellationToken);
         }
-        if (step.BalanceBefore is not { } balanceBefore || balance < balanceBefore)
+        // What arrived since the request can hide what left: the balance is held against both.
+        BalanceReading reading;
+        try
         {
-            logger.LogWarning("Step {StepId} (client id {ClientId}): two lookups did not find it, but {Asset} is {Balance} now and was {Before} before sending. A person decides.",
-                step.Id, step.ClientId, step.Asset, balance, step.BalanceBefore);
-            await ScheduleAsync(step, next, countLookup: true, cancellationToken, error: BalanceObjectsText);
+            reading = await credited.JudgeAsync(run.AccountKey, step.Asset, step.BalanceBefore, step.BalanceBeforeAt, balance,
+                DepositsReachWallet(client, step), cancellationToken);
+        }
+        catch (Exception e)
+        {
+            await AccountBackoff.NoteFailureAsync(dbFactory, logger, run.HoldKey, e);
+            logger.LogWarning(e, "Step {StepId}: the deposits credited since the request could not be read after the second lookup that did not find it.", step.Id);
+            await ScheduleAsync(step, next, countLookup: true, cancellationToken);
+            return await AgainAsync(step.Id, cancellationToken);
+        }
+        if (reading.Objects)
+        {
+            logger.LogWarning("Step {StepId} (client id {ClientId}): two lookups did not find it, but {Asset} is {Balance} now and was {Before} before sending, and {Credited} was credited since. A person decides.",
+                step.Id, step.ClientId, step.Asset, balance, step.BalanceBefore, reading.Credited);
+            await ScheduleAsync(step, next, countLookup: true, cancellationToken, error: reading.Lower ? BalanceObjectsText : DepositsHideText);
             return await AgainAsync(step.Id, cancellationToken);
         }
 
@@ -828,17 +852,19 @@ public sealed class MoneyRequests(
                 if (account is null)
                     throw new AccountUnavailableException("The exchange account of this request no longer exists.");
                 answer = await LookUpAsync(clients.GetClient(account), step, run, cancellationToken);
-                await NoteAnsweredAsync(holdKey);
+                await AccountBackoff.NoteAnsweredAsync(dbFactory, logger, holdKey);
             }
             catch (Exception e)
             {
-                await NoteFailureAsync(holdKey, e);
+                await AccountBackoff.NoteFailureAsync(dbFactory, logger, holdKey, e);
                 logger.LogWarning(e, "Step {StepId} (client id {ClientId}), settled as not sent: the lookup failed.", step.Id, step.ClientId);
                 failed = true;
                 continue;
             }
 
-            if (answer is null)
+            // Asked by its own id, an exchange answers "not listed" for a request its list does not show,
+            // and not nothing. Either way it does not show the request: nothing turned up.
+            if (answer is null || SaysNotListed(answer))
             {
                 await using var db = await dbFactory.CreateDbContextAsync(CancellationToken.None);
                 var now = await db.NowAsync(CancellationToken.None);
@@ -1148,11 +1174,14 @@ public sealed class MoneyRequests(
         CancellationToken cancellationToken)
     {
         var json = (await db.Database.SqlQueryRaw<string>(ShareStoreSettings, run.StoreId).ToListAsync(cancellationToken)).FirstOrDefault();
-        var settings = json is null ? new SettlementSettings() : ExchangePayStoreSettings.Parse(json).Settlement;
+        // What holds for the run's account: the store's switches, its exchange's or its own.
+        var settings = SettlementSql.For(ExchangePayStoreSettings.Parse(json), run);
         if (!settings.Enabled)
             return "Settlement is switched off for this store.";
         if (kind == SettlementStepKind.Withdraw ? !settings.Forward : !settings.Convert)
-            return kind == SettlementStepKind.Withdraw ? "Transfers to the main account are switched off for this store." : "Conversion is switched off for this store.";
+            return kind == SettlementStepKind.Withdraw
+                ? SettlementForwarding.ForwardingOffText(settings.SourceOf(SettingCatalog.Forward))
+                : SettlementPlanner.ConversionOffText(settings.SourceOf(SettingCatalog.Convert));
 
         var account = (await db.Accounts.FromSqlRaw(ShareAccountRow, run.AccountId).AsNoTracking().ToListAsync(cancellationToken)).FirstOrDefault();
         if (account is null)
@@ -1224,7 +1253,7 @@ public sealed class MoneyRequests(
             return null;
         return step.State switch
         {
-            SettlementStepState.Unknown when step.Error == BalanceObjectsText => BalanceObjectsText,
+            SettlementStepState.Unknown when BalanceObjected(step) => step.Error,
             SettlementStepState.Unknown when now > step.LookupUntil => LookupsEndedText,
             SettlementStepState.Unknown when now >= requestedAt + UnknownNeedsPersonAfter => UnknownNeedsPersonText,
             SettlementStepState.Accepted when step.Kind == SettlementStepKind.Sell && now >= requestedAt + TimeSpan.FromMinutes(30) => SaleOpenText,
@@ -1276,11 +1305,22 @@ public sealed class MoneyRequests(
 
     // ---- The exchange --------------------------------------------------------------------------
 
+    /// <summary>True for an <c>Unknown</c> step two lookups did not find and the balance spoke against: a person decides, and no lookup counts again.</summary>
+    public static bool BalanceObjected(SettlementStepData step) => step.Error is BalanceObjectsText or DepositsHideText;
+
+    /// <summary>True for a step that takes from the wallet deposits arrive in and withdrawals leave from.</summary>
+    private static bool TakesFromFunding(SettlementStepData step) =>
+        step.Kind is SettlementStepKind.Withdraw or SettlementStepKind.TransferToTrading;
+
+    /// <summary>Whether a deposit credited to the account raises the balance <see cref="ReadBalanceAsync"/> reads for the step.</summary>
+    internal static bool DepositsReachWallet(ISpotTrading client, SettlementStepData step) =>
+        TakesFromFunding(step) || !client.HasSeparateTradingWallet;
+
     /// <summary>The balance of the wallet the step takes from.</summary>
     internal static async Task<decimal> ReadBalanceAsync(IExchangeClient client, SettlementStepData step, CancellationToken cancellationToken)
     {
         IReadOnlyCollection<string> assets = [step.Asset];
-        var balances = step.Kind is SettlementStepKind.Withdraw or SettlementStepKind.TransferToTrading
+        var balances = TakesFromFunding(step)
             ? await client.GetBalancesAsync(assets, cancellationToken)
             : await client.GetTradingBalancesAsync(assets, cancellationToken);
         return balances.Where(b => string.Equals(b.Asset, step.Asset, StringComparison.OrdinalIgnoreCase)).Sum(b => b.Available);
@@ -1313,35 +1353,6 @@ public sealed class MoneyRequests(
         Quote = run.TargetAsset ?? throw new InvalidOperationException("A sale run has no target asset.")
     };
 
-    private async Task NoteAnsweredAsync(string holdKey)
-    {
-        try
-        {
-            await using var db = await dbFactory.CreateDbContextAsync(CancellationToken.None);
-            await AccountLimits.NoteAnsweredAsync(db, holdKey, CancellationToken.None);
-        }
-        catch (Exception e)
-        {
-            logger.LogWarning(e, "The back-off of {HoldKey} could not be reset.", holdKey);
-        }
-    }
-
-    /// <summary>An answer that says "too many requests" starts the back-off of the hold key.</summary>
-    private async Task NoteFailureAsync(string holdKey, Exception exception)
-    {
-        if (exception is not ExchangeApiException { IsRateLimited: true })
-            return;
-        try
-        {
-            await using var db = await dbFactory.CreateDbContextAsync(CancellationToken.None);
-            await AccountLimits.NoteRateLimitedAsync(db, holdKey, CancellationToken.None);
-        }
-        catch (Exception e)
-        {
-            logger.LogWarning(e, "The back-off of {HoldKey} could not be written.", holdKey);
-        }
-    }
-
     // ---- Answers -------------------------------------------------------------------------------
 
     /// <summary>What the move to <c>Sending</c> came to.</summary>
@@ -1366,6 +1377,15 @@ public sealed class MoneyRequests(
 
         public static Answer Unknown(string why) => new() { State = SettlementStepState.Unknown, Error = why };
     }
+
+    /// <summary>
+    /// True for the answer of a lookup by the exchange's own id that says the exchange's list does not show
+    /// the request (<see cref="ExchangeLookup.NotListed"/>). An adapter gives such an answer in place of
+    /// "no such request", because the id says that the exchange once took it. For a request that is followed
+    /// it means "keep asking"; for one a person settled as not sent it is not the request turning up.
+    /// </summary>
+    internal static bool SaysNotListed(Answer answer) =>
+        answer is { State: SettlementStepState.Unknown or SettlementStepState.Accepted, RawStatus: ExchangeLookup.NotListed };
 
     internal static Answer FromOrder(SpotOrderResult order, bool unknownIsAccepted) => new()
     {
@@ -1435,7 +1455,7 @@ public sealed class MoneyRequests(
             return new Answer
             {
                 State = SettlementStepState.Refused,
-                Error = api!.ExchangeMessage,
+                Error = ErrorText.Redact(api!.ExchangeMessage, null),
                 RawStatus = api.Code,
                 KeyRefused = api.IsAuthenticationError,
                 RateLimited = api.IsRateLimited
@@ -1443,7 +1463,10 @@ public sealed class MoneyRequests(
         return new Answer
         {
             State = SettlementStepState.Unknown,
-            Error = exception is OperationCanceledException ? "The exchange did not answer in time." : exception.Message,
+            // Told as every other error is: an exchange's own words as they are, and of anything else only
+            // its kind. What a framework's exception says can name the request it failed on, and this text is
+            // stored with the step and shown on its page.
+            Error = ErrorText.Describe(exception),
             RateLimited = api?.IsRateLimited == true,
             Exception = exception
         };

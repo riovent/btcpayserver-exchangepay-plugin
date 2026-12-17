@@ -128,6 +128,7 @@ public sealed class WhiteBitClient(HttpClient http, ExchangeConnectionOptions op
             var canWithdraw = a.Bool("can_withdraw") ?? false;
             var limits = a.Obj("limits");
             var tradingConfirmations = a.Obj("confirmations_for_trading");
+            var assetName = DisplayText(a.Str("name"));
             foreach (var code in codes)
             {
                 var fee = FindFee(feeByNetwork, asset, code, single: codes.Length == 1);
@@ -137,6 +138,7 @@ public sealed class WhiteBitClient(HttpClient http, ExchangeConnectionOptions op
                     Asset = asset,
                     Chain = code,
                     NetworkId = chains.Resolve(asset, code),
+                    AssetName = assetName,
                     // The fee list also says when a direction is open on the site but closed to the API,
                     // which is the only way in here: the address is asked for and the withdrawal sent by API.
                     DepositEnabled = canDeposit && deposits.Contains(code, StringComparer.OrdinalIgnoreCase) &&
@@ -151,6 +153,9 @@ public sealed class WhiteBitClient(HttpClient http, ExchangeConnectionOptions op
                     // A percentage fee is not a flat fee, so it is left unknown rather than understated.
                     WithdrawFee = withdrawFee is { } w && w.Obj("flex") is null ? w.Dec("fixed") : null,
                     WithdrawMin = Positive(limits?.Obj("withdraw")?.Obj(code)?.Dec("min")) ?? Positive(withdrawFee?.Dec("min_amount")) ?? Positive(a.Dec("min_withdraw")),
+                    // Zero stands for "no limit". The figures are read in the order of the minimum: the
+                    // network's own first, the asset's last.
+                    WithdrawMax = Positive(limits?.Obj("withdraw")?.Obj(code)?.Dec("max")) ?? Positive(withdrawFee?.Dec("max_amount")) ?? Positive(a.Dec("max_withdraw")),
                     WithdrawPrecision = (int?)a.Long("currency_precision"),
                     // The memo flags are per asset, not per network: only an asset with one network can be answered.
                     MemoRequired = codes.Length == 1 ? a.Obj("memo")?.Bool("deposit") ?? a.Bool("is_memo") : null
@@ -501,7 +506,12 @@ public sealed class WhiteBitClient(HttpClient http, ExchangeConnectionOptions op
             TxId = NullIfEmpty(item.Str("transactionHash")),
             Fee = item.Dec("fee"),
             Amount = item.Dec("amount"),
-            RawStatus = status?.Inv()
+            RawStatus = status?.Inv(),
+            Asset = NullIfEmpty(item.Str("ticker"))?.ToUpperInvariant(),
+            Address = NullIfEmpty(item.Str("address")),
+            Memo = NullIfEmpty(item.Str("memo")),
+            // WhiteBIT's only id of a withdrawal is the one its request carried.
+            ClientId = NullIfEmpty(item.Str("unique_id"))
         };
     }
 
@@ -515,6 +525,141 @@ public sealed class WhiteBitClient(HttpClient http, ExchangeConnectionOptions op
         // 18 is "partially successful": part was sent and part was not, which is neither of the above.
         _ => WithdrawalState.Unknown
     };
+
+    private const string ApplyCodePath = "/api/v4/main-account/codes/apply";
+    private const string CodesHistoryPath = "/api/v4/main-account/codes/history";
+
+    /// <summary>
+    /// How far before the moment a caller names the list of codes is still read: the clock of this server
+    /// and WhiteBIT's need not agree, and a record carries WhiteBIT's time.
+    /// </summary>
+    internal static readonly TimeSpan CodeListMargin = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// Applies a WhiteBIT Code. WhiteBIT has no read of a code before it is applied: its asset and amount
+    /// are known from this answer, when the funds are already in the Main balance. The request has no id of
+    /// its own; a lost answer is looked up by the code, see <see cref="GetGiftCardRedemptionAsync"/>.
+    /// </summary>
+    public override async Task<GiftCardRedemption> RedeemGiftCardAsync(GiftCardRedemptionRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.Code);
+        var code = request.Code.Trim();
+        var passphrase = NullIfEmpty(request.Passphrase);
+        return await WithoutRepeatingAsync(async () =>
+        {
+            var answer = await SignedAsync(ApplyCodePath, w =>
+            {
+                w.WriteString("code", code);
+                if (passphrase is not null)
+                    w.WriteString("passphrase", passphrase);
+            }, cancellationToken).ConfigureAwait(false);
+            var asset = NullIfEmpty(answer.Str("ticker"))?.ToUpperInvariant();
+            // A success that does not say what was credited is no refusal: the code may be spent.
+            if (asset is null || answer.Number("amount") is not { } amount || amount <= 0)
+                throw UnknownOutcome("WhiteBIT answered the code without saying what was credited.");
+            return new GiftCardRedemption { Asset = asset, Amount = amount, Reference = NullIfEmpty(answer.Str("external_id")) };
+        }, code, passphrase).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Looks a code up in the account's list of codes, which is read newest first and has no filter. A
+    /// record with an amount above zero is a code this account applied; one below zero is a code it made.
+    /// Null is only said when the list was read to its end, or to a whole page that is older than
+    /// <paramref name="since"/> by more than <see cref="CodeListMargin"/>, without the code among the applied.
+    /// </summary>
+    public override async Task<GiftCardRedemption?> GetGiftCardRedemptionAsync(string code, DateTimeOffset since, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(code);
+        code = code.Trim();
+        var oldest = since.Subtract(CodeListMargin).ToUnixTimeSeconds();
+        for (var offset = 0; ; offset += PageSize)
+        {
+            if (offset + PageSize > MaxOffset)
+                throw UnknownOutcome($"WhiteBIT's list of codes cannot be read past its newest {MaxOffset} records, and the code is not among them.");
+            var pageOffset = offset;
+            var page = await SignedAsync(CodesHistoryPath, w =>
+            {
+                w.WriteNumber("limit", PageSize);
+                w.WriteNumber("offset", pageOffset);
+            }, cancellationToken).ConfigureAwait(false);
+            // An answer without the list is no empty list: read as one, a code that was applied would pass for unused.
+            if (page.Obj("data") is not { ValueKind: JsonValueKind.Array } records)
+                throw UnknownOutcome("WhiteBIT's answer carries no list of codes.");
+            var count = 0;
+            var dated = 0;
+            var older = 0;
+            foreach (var item in records.EnumerateArray())
+            {
+                count++;
+                if (item.ValueKind != JsonValueKind.Object)
+                    throw UnknownOutcome("WhiteBIT's list of codes holds a record that cannot be read.");
+                // The letter case is not compared: a code the exchange took in another case than it lists must still be found.
+                if (string.Equals(item.Str("code")?.Trim(), code, StringComparison.OrdinalIgnoreCase))
+                {
+                    var applied = ReadListed(() => ParseAppliedCode(item), "code");
+                    if (applied is not null)
+                        return applied;
+                }
+                if (item.Number("date") is > 0 and var date)
+                {
+                    dated++;
+                    if (date < oldest)
+                        older++;
+                }
+            }
+            // One old record proves little about an order that is only documented as "newest first": a
+            // whole page of them does.
+            if (count < PageSize || (dated > 0 && older == dated))
+                return null;
+            if (page.Long("total") is { } total && offset + count >= total)
+                return null;
+        }
+    }
+
+    /// <summary>The redemption a record of the list of codes stands for, or null for a code this account made.</summary>
+    internal static GiftCardRedemption? ParseAppliedCode(JsonElement item)
+    {
+        // "+0.002" for a code that was applied, "-0.002" for one that was made.
+        if (item.Dec("amount") is not { } amount || amount == 0)
+            throw new FormatException("The record carries no amount.");
+        if (amount < 0)
+            return null;
+        return new GiftCardRedemption
+        {
+            Asset = item.RequiredStr("ticker").ToUpperInvariant(),
+            Amount = amount,
+            Reference = NullIfEmpty(item.Str("external_id")),
+            RedeemedAt = item.Long("date") is > 0 and var date ? Json.FromSeconds(date) : null
+        };
+    }
+
+    /// <summary>
+    /// WhiteBIT tells two cases apart from every other wrong entry: a code that was applied before and a
+    /// code the account made itself. A wrong, an expired and an unknown code and a wrong passphrase all get
+    /// one answer on the field "code". The words of a 422 are localized, so the field decides there:
+    /// "code" is about the code's currency, anything else about the account.
+    /// </summary>
+    public override GiftCardRefusal ReadGiftCardRefusal(ExchangeApiException refusal)
+    {
+        ArgumentNullException.ThrowIfNull(refusal);
+        var words = refusal.ExchangeMessage;
+        var aboutTheEntry = NamesField(words, "code") || NamesField(words, "passphrase");
+        if (words.Contains("already applied", StringComparison.OrdinalIgnoreCase))
+            return GiftCardRefusal.AlreadyRedeemed;
+        if (words.Contains("created by you", StringComparison.OrdinalIgnoreCase))
+            return GiftCardRefusal.AccountCannot;
+        return refusal.HttpStatus switch
+        {
+            HttpStatusCode.UnprocessableEntity => aboutTheEntry ? GiftCardRefusal.NotAccepted : GiftCardRefusal.AccountCannot,
+            HttpStatusCode.BadRequest when aboutTheEntry => GiftCardRefusal.WrongEntry,
+            _ => base.ReadGiftCardRefusal(refusal)
+        };
+    }
+
+    // ReadError writes what WhiteBIT says about a field as "(field: words; field: words)".
+    private static bool NamesField(string words, string field) =>
+        words.Contains($"({field}: ", StringComparison.Ordinal) || words.Contains($"; {field}: ", StringComparison.Ordinal);
 
     // Spot orders are documented for every site, but what a sale brings in has to leave again: on the sites
     // that are not swept a sale would only strand its proceeds, so none is made there. Which markets a
@@ -616,7 +761,7 @@ public sealed class WhiteBitClient(HttpClient http, ExchangeConnectionOptions op
         RequireTrading();
         var from = BalanceName(request.From);
         var to = BalanceName(request.To);
-        var amount = Plain(request.Amount);
+        var amount = Digits.Plain(request.Amount);
 
         var newestBefore = await BeforeSendingAsync(() => NewestTransferAsync(from, to, cancellationToken), cancellationToken).ConfigureAwait(false);
 
@@ -722,29 +867,6 @@ public sealed class WhiteBitClient(HttpClient http, ExchangeConnectionOptions op
             return NoTransferBefore;
         return NullIfEmpty(data[0].Str("id"))
                ?? throw new ExchangeApiException(Exchange, null, null, "The newest record of WhiteBIT's transfer history has no id.");
-    }
-
-    /// <summary>
-    /// Runs a read that has to go before a request that moves money. When the read fails the request is not
-    /// sent, so nothing can have moved: whatever the read failed with, a dropped connection and a timeout
-    /// included, is reported as a refusal and not as an open outcome. A caller that cancels gets its
-    /// cancellation back.
-    /// </summary>
-    private async Task<T> BeforeSendingAsync<T>(Func<Task<T>> read, CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await read().ConfigureAwait(false);
-        }
-        catch (ExchangeApiException ex)
-        {
-            throw new ExchangeApiException(Exchange, ex.HttpStatus, ex.Code, $"Nothing was sent, a read before the request failed: {ex.ExchangeMessage}");
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            // The type and nothing else: a transport error's text is not written for the merchant.
-            throw new ExchangeApiException(Exchange, null, null, $"Nothing was sent, a read before the request failed ({ex.GetType().Name}).");
-        }
     }
 
     // Newest first, in the order the transfers were carried out. Every record is a finished transfer.
@@ -1092,13 +1214,6 @@ public sealed class WhiteBitClient(HttpClient http, ExchangeConnectionOptions op
         };
     }
 
-    // A success without a body, or with one that is not JSON: it does not say what WhiteBIT did.
-    private static bool IsUnreadableSuccess(ExchangeApiException ex) =>
-        ex.Code is null && ex.HttpStatus is >= HttpStatusCode.OK and < HttpStatusCode.MultipleChoices;
-
-    // Without trailing zeros and never in exponent form: 0.9000 is sent, and compared, as 0.9.
-    private static string Plain(decimal value) => value.ToString("0.############################", CultureInfo.InvariantCulture);
-
     private async Task<JsonElement> PublicAsync(string path, CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, MakeUri(path));
@@ -1120,14 +1235,13 @@ public sealed class WhiteBitClient(HttpClient http, ExchangeConnectionOptions op
     {
         // A key with characters a header cannot carry is turned down here, before anything is built from
         // it and in words that do not repeat it. Nothing was sent, so this is a refusal.
-        if (!IsHeaderValue(Credentials.ApiKey))
-            throw KeyCannotBeSent();
+        RequireKeyThatCanBeSent();
         var body = BuildBody(path, NextNonce(), parameters);
         var payload = WhiteBitSigner.Payload(body);
         using var request = new HttpRequestMessage(HttpMethod.Post, MakeUri(path));
         // Without validation, so a malformed value can never end up in an exception message.
         if (!request.Headers.TryAddWithoutValidation("X-TXC-APIKEY", Credentials.ApiKey))
-            throw KeyCannotBeSent();
+            throw CannotBeSent("API key");
         request.Headers.TryAddWithoutValidation("X-TXC-PAYLOAD", payload);
         request.Headers.TryAddWithoutValidation("X-TXC-SIGNATURE", WhiteBitSigner.Sign(Credentials.ApiSecret, payload));
         request.Content = JsonBody(body);
@@ -1141,15 +1255,9 @@ public sealed class WhiteBitClient(HttpClient http, ExchangeConnectionOptions op
             // WhiteBIT answers a refused nonce with the status of a rate limit, and the status is passed on
             // as it came. Slowing down does not help: the nonce is this server's time, and WhiteBIT accepts
             // five seconds of difference, which the text says. The request was turned down, nothing happened.
-            throw new ExchangeApiException(Exchange, ex.HttpStatus, ex.Code, $"{ex.ExchangeMessage} Check this server's clock.");
+            throw ex.WithMessage($"{ex.ExchangeMessage} Check this server's clock.", outcomeUnknown: false);
         }
     }
-
-    private ExchangeApiException KeyCannotBeSent() =>
-        new(Exchange, null, null, "The API key holds characters that cannot be sent to WhiteBIT. Nothing was sent.");
-
-    /// <summary>Printable ASCII without spaces: what a key is made of, and all a header value may safely carry.</summary>
-    private static bool IsHeaderValue(string value) => value.Length > 0 && value.All(c => c is > ' ' and < (char)127);
 
     internal static string BuildBody(string path, long nonce, Action<Utf8JsonWriter>? parameters)
     {
@@ -1185,29 +1293,25 @@ public sealed class WhiteBitClient(HttpClient http, ExchangeConnectionOptions op
 
     protected override (string? Code, string Message) ReadError(JsonElement root)
     {
-        var message = NullIfEmpty(root.Str("message")) ?? "Request failed";
+        var message = NullIfEmpty(root.Str("message")) ?? ExchangeWords.NoMessage;
         // Validation answers name the field: {"code":0,"message":"Validation failed","errors":{"ticker":["..."]}}.
         if (root.Obj("errors") is { ValueKind: JsonValueKind.Object } errors)
         {
             var details = errors.EnumerateObject()
-                .Select(p => (Field: p.Name, Text: p.Value.Items().Select(v => v.ValueKind == JsonValueKind.String ? v.GetString() : null).FirstOrDefault(t => !string.IsNullOrEmpty(t))))
+                // Every sentence WhiteBIT gives for a field, not only the first.
+                .Select(p => (Field: p.Name, Text: ExchangeWords.List(p.Value.Items().Select(v => v.ValueKind == JsonValueKind.String ? v.GetString() : null))))
                 .Where(d => d.Text is not null)
                 .Select(d => $"{d.Field}: {d.Text}")
                 .ToArray();
             if (details.Length > 0)
                 message = $"{message} ({string.Join("; ", details)})";
         }
-        return (root.Str("code"), Redact(message));
+        // An error text is shown to people and logged; it must never carry any part of the key.
+        return (root.Str("code"), Credentials.Redact(message));
     }
-
-    // An error text is shown to people and logged; it must never carry the secret.
-    private string Redact(string message) =>
-        Credentials.ApiSecret.Length >= 4 ? message.Replace(Credentials.ApiSecret, "***", StringComparison.Ordinal) : message;
 
     private static string[] Strings(JsonElement? parent, string name) =>
         parent is { } p
             ? p.Arr(name).Where(v => v.ValueKind == JsonValueKind.String).Select(v => v.GetString()!).Where(s => s.Length > 0).ToArray()
             : [];
-
-    private static decimal? Positive(decimal? value) => value is > 0 ? value : null;
 }

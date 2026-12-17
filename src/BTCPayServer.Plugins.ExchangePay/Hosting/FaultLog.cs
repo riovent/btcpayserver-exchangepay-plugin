@@ -9,7 +9,26 @@ internal sealed class FaultLog(TimeProvider time)
     /// <summary>How long a fault that lasts stays quiet before it is logged again.</summary>
     public static readonly TimeSpan RemindAfter = TimeSpan.FromHours(1);
 
+    /// <summary>
+    /// How long a fault is remembered that nobody asked about again. A job asks about a fault that lasts
+    /// with every run, and says so when it is over. A fault that was not asked about for this long belongs
+    /// to something the job no longer works on, a payout that a person ended in the meantime for example:
+    /// nobody will ever say that it is over, and its mark would stay for as long as the server runs.
+    /// </summary>
+    public static readonly TimeSpan ForgetAfter = TimeSpan.FromDays(1);
+
     private readonly Dictionary<string, DateTimeOffset> _logged = new(StringComparer.Ordinal);
+    private DateTimeOffset _lookedForOld = DateTimeOffset.MinValue;
+
+    /// <summary>How many faults are remembered.</summary>
+    internal int Count
+    {
+        get
+        {
+            lock (_logged)
+                return _logged.Count;
+        }
+    }
 
     /// <summary>
     /// True when the fault has to be written to the log now: it is new, or it has lasted for another hour.
@@ -20,12 +39,26 @@ internal sealed class FaultLog(TimeProvider time)
         var now = time.GetUtcNow();
         lock (_logged)
         {
+            ForgetOld(now);
             // A clock that was set back must not keep a fault quiet for longer than the hour.
             if (_logged.TryGetValue(key, out var at) && now >= at && now - at < RemindAfter)
                 return false;
             _logged[key] = now;
             return true;
         }
+    }
+
+    /// <summary>
+    /// Takes out what nobody asked about for <see cref="ForgetAfter"/>. Looked for once an hour at most:
+    /// going through every mark with every question would cost more than the marks do.
+    /// </summary>
+    private void ForgetOld(DateTimeOffset now)
+    {
+        if (now >= _lookedForOld && now - _lookedForOld < RemindAfter)
+            return;
+        _lookedForOld = now;
+        foreach (var key in _logged.Where(mark => now - mark.Value >= ForgetAfter).Select(mark => mark.Key).ToArray())
+            _logged.Remove(key);
     }
 
     /// <summary>The fault is over. True when it had been logged, so that its end is worth a line as well.</summary>
@@ -49,6 +82,13 @@ internal sealed class FaultLog(TimeProvider time)
     /// What a line that only counted would pass over, by name: the first <paramref name="max"/> of them,
     /// and how many more there are. A fault that is marked as logged must have been named somewhere.
     /// </summary>
-    public static string Names(IReadOnlyCollection<string> names, int max) =>
-        names.Count <= max ? string.Join(", ", names) : $"{string.Join(", ", names.Take(max))}, and {names.Count - max} more";
+    public static string Names(IReadOnlyCollection<string> names, int max) => Names(names, max, names.Count);
+
+    /// <summary>The same for a run that kept the names of the first of them only and counted the rest.</summary>
+    /// <param name="total">How many there are in all; <paramref name="names"/> holds the first of them.</param>
+    public static string Names(IReadOnlyCollection<string> names, int max, int total)
+    {
+        var shown = names.Take(max).ToArray();
+        return total <= shown.Length ? string.Join(", ", shown) : $"{string.Join(", ", shown)}, and {total - shown.Length} more";
+    }
 }

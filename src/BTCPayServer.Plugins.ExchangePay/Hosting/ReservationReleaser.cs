@@ -91,6 +91,7 @@ public sealed class ReservationReleaser(
     ReservationService reservations,
     StoreSettingsService storeSettings,
     IInvoiceLookup invoices,
+    RemovalState removal,
     TimeProvider time,
     ILogger<ReservationReleaser> logger) : IPeriodicTask
 {
@@ -106,6 +107,11 @@ public sealed class ReservationReleaser(
     /// was named somewhere.
     /// </summary>
     internal const int MaxFaultNames = 20;
+    /// <summary>
+    /// How many due claims a run reads at a time. A run that finds a great many due, after the server was
+    /// down for long, works through them page by page and never holds more than this many of them.
+    /// </summary>
+    internal const int PageSize = 500;
     private const string WholeRun = "run";
     private const string AtOnce = "at once";
 
@@ -116,6 +122,11 @@ public sealed class ReservationReleaser(
 
     public async Task Do(CancellationToken cancellationToken)
     {
+        // The server goes on calling this until it restarts; once the plugin's data is being removed
+        // there is nothing to release, and soon no table to read.
+        using var turn = removal.Enter();
+        if (turn is null)
+            return;
         try
         {
             await RunAsync(cancellationToken);
@@ -133,33 +144,85 @@ public sealed class ReservationReleaser(
     /// Releases what is due. A claim that cannot be dealt with, or whose invoice cannot be read, is left as
     /// it is, written to the log once and tried again in the next run; the other claims are not held up by it.
     /// A claim whose invoice can still not be read when BTCPay Server no longer watches that invoice is
-    /// given back with a warning: see <see cref="ReservationData.LateUntil"/>.
+    /// given back with a warning: see <see cref="ReservationData.LateUntil"/>. What is due is read
+    /// <see cref="PageSize"/> claims at a time, the one that is due for longest first, and a claim that is
+    /// left as it is does not keep the run from the claims behind it.
     /// </summary>
     /// <returns>How many claims were given back.</returns>
     internal async Task<int> RunAsync(CancellationToken cancellationToken = default)
     {
-        var due = await reservations.GetDueAsync(cancellationToken);
         var atFault = new HashSet<string>(StringComparer.Ordinal);
-        if (due.Count == 0)
+        var released = 0;
+        var named = 0;
+        var unnamed = new List<string>();
+        var unnamedInAll = 0;
+        // What asking about invoices at once came to, over every page of the run.
+        var asked = false;
+        Exception? atOnceFailure = null;
+        var askedAlone = 0;
+        var someUnreadable = false;
+        DuePosition? after = null;
+        while (true)
         {
-            _claimFaults.KeepOnly(atFault);
-            return 0;
+            // A claim this run moved or gave back is no longer due, and one it left is behind the place
+            // the next page starts at: no claim is read twice, however many pages there are.
+            var due = await reservations.GetDueAsync(after, PageSize, cancellationToken);
+            if (due.Count == 0)
+                break;
+            var answers = await InvoiceAnswers.AskAsync(invoices, due.Select(r => r.InvoiceId).Distinct(StringComparer.Ordinal).ToArray(), cancellationToken);
+            asked = true;
+            atOnceFailure ??= answers.AtOnceFailure;
+            askedAlone += answers.AskedAlone;
+            someUnreadable |= answers.Unreadable.Count > 0;
+            released += await ReleasePageAsync(due, answers, LevelOfNews, cancellationToken);
+            if (due.Count < PageSize)
+                break;
+            after = new DuePosition(due[^1].ReleaseAt, due[^1].Id);
         }
-        var answers = await InvoiceAnswers.AskAsync(invoices, due.Select(r => r.InvoiceId).Distinct(StringComparer.Ordinal).ToArray(), cancellationToken);
-        if (answers.AtOnceFailure is null)
+        if (asked && atOnceFailure is null)
         {
             if (_runFaults.Clear(AtOnce))
                 logger.LogInformation("BTCPay Server can be asked about invoices at once again");
         }
-        // An invoice that could not be asked about alone either gets its own line below, and that line says
-        // why. When every invoice alone was answered for, this is the only trace of what went wrong: nothing
-        // is held up by it, but every run pays for it with one question for every claim.
-        else if (answers.Unreadable.Count == 0 && _runFaults.IsNews(AtOnce))
-            logger.LogWarning(answers.AtOnceFailure, "BTCPay Server could not be asked about {Count} invoice(s) at once, so each of them was asked about alone. It is tried again with every run and logged again after an hour if it lasts.", answers.AskedAlone);
+        // An invoice that could not be asked about alone either has its own line, and that line says why.
+        // When every invoice alone was answered for, this is the only trace of what went wrong: nothing is
+        // held up by it, but every run pays for it with one question for every claim.
+        else if (asked && !someUnreadable && _runFaults.IsNews(AtOnce))
+            logger.LogWarning(atOnceFailure, "BTCPay Server could not be asked about {Count} invoice(s) at once, so each of them was asked about alone. It is tried again with every run and logged again after an hour if it lasts.", askedAlone);
+        if (unnamedInAll > 0)
+            logger.LogError("{Count} more claim(s) could not be dealt with in this run and stay as they are for now: {Claims}. They are tried again with every run, and what went wrong with each of them is logged at debug level.",
+                unnamedInAll, FaultLog.Names(unnamed, MaxFaultNames, unnamedInAll));
+        _claimFaults.KeepOnly(atFault);
+        return released;
+
+        // Where the fault of a claim is written in this run: as an error for the first few, at debug level
+        // and in the line that counts them for the others, and nowhere when it was written within the hour.
+        LogLevel? LevelOfNews(ReservationData reservation)
+        {
+            atFault.Add(reservation.Id);
+            if (!_claimFaults.IsNews(reservation.Id))
+                return null;
+            if (named < MaxFaultLines)
+            {
+                named++;
+                return LogLevel.Error;
+            }
+            // The line that counts them names the first of them; the names of the others are not kept.
+            unnamedInAll++;
+            if (unnamed.Count < MaxFaultNames)
+                unnamed.Add($"invoice {reservation.InvoiceId} on account {reservation.AccountId} for {reservation.Asset}");
+            return LogLevel.Debug;
+        }
+    }
+
+    /// <summary>Deals with one page of the claims that are due.</summary>
+    /// <param name="levelOfNews">Where the fault of a claim is written in this run; null for nowhere.</param>
+    /// <returns>How many claims of the page were given back.</returns>
+    private async Task<int> ReleasePageAsync(IReadOnlyList<ReservationData> due, InvoiceAnswers answers,
+        Func<ReservationData, LogLevel?> levelOfNews, CancellationToken cancellationToken)
+    {
         var now = time.GetUtcNow();
         var released = 0;
-        var named = 0;
-        var unnamed = new List<string>();
         foreach (var reservation in due)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -169,7 +232,7 @@ public sealed class ReservationReleaser(
             // invoice is still credited to it by the late rule.
             if (unreadable is not null && now <= reservation.LateUntil)
             {
-                if (LevelOfNews(reservation) is { } level)
+                if (levelOfNews(reservation) is { } level)
                     logger.Log(level, unreadable, "Invoice {InvoiceId}: BTCPay Server could not be asked about it, so its claim on account {AccountId} for {Asset} is kept for now. It is tried again with every run and logged again after an hour if it lasts.",
                         reservation.InvoiceId, reservation.AccountId, reservation.Asset);
                 continue;
@@ -201,32 +264,12 @@ public sealed class ReservationReleaser(
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                if (LevelOfNews(reservation) is { } level)
+                if (levelOfNews(reservation) is { } level)
                     logger.Log(level, ex, "Invoice {InvoiceId}: its claim on account {AccountId} for {Asset} could not be given back or moved, so it stays as it is for now. It is tried again with every run and logged again after an hour if it lasts.",
                         reservation.InvoiceId, reservation.AccountId, reservation.Asset);
             }
         }
-        if (unnamed.Count > 0)
-            logger.LogError("{Count} more claim(s) could not be dealt with in this run and stay as they are for now: {Claims}. They are tried again with every run, and what went wrong with each of them is logged at debug level.",
-                unnamed.Count, FaultLog.Names(unnamed, MaxFaultNames));
-        _claimFaults.KeepOnly(atFault);
         return released;
-
-        // Where the fault of a claim is written in this run: as an error for the first few, at debug level
-        // and in the line that counts them for the others, and nowhere when it was written within the hour.
-        LogLevel? LevelOfNews(ReservationData reservation)
-        {
-            atFault.Add(reservation.Id);
-            if (!_claimFaults.IsNews(reservation.Id))
-                return null;
-            if (named < MaxFaultLines)
-            {
-                named++;
-                return LogLevel.Error;
-            }
-            unnamed.Add($"invoice {reservation.InvoiceId} on account {reservation.AccountId} for {reservation.Asset}");
-            return LogLevel.Debug;
-        }
     }
 
     /// <returns>True when the claim was given back.</returns>
@@ -238,7 +281,9 @@ public sealed class ReservationReleaser(
         // time moves as well. Everything else (paid, expired, invalid, deleted) is given back.
         if (known.TryGetValue(reservation.InvoiceId, out var invoice) && invoice.Stage == InvoiceStage.Open)
         {
-            var grace = (await storeSettings.GetAsync(reservation.StoreId, cancellationToken)).ReleaseGrace;
+            // The wait of the account that holds the claim: the store's, its exchange's or its own.
+            var grace = (await storeSettings.GetForAccountAsync(reservation.StoreId, AccountService.ExchangeOfKey(reservation.AccountKey),
+                reservation.AccountId, cancellationToken)).ReleaseGrace;
             var planned = invoice.ExpiresAt + grace;
             if (planned > now)
             {

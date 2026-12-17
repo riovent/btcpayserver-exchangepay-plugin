@@ -174,8 +174,10 @@ public sealed class BitgetClient(HttpClient http, ExchangeConnectionOptions opti
         foreach (var (start, end) in TimeWindows.Split(query.From, query.To, MaxWindow))
         {
             string? cursor = null;
+            var pages = Pages(PageSize);
             while (true)
             {
+                pages.Next();
                 var page = await SignedAsync(HttpMethod.Get, "/api/v2/spot/wallet/deposit-records",
                 [
                     new("startTime", start.ToUnixTimeMilliseconds().Inv()),
@@ -392,22 +394,6 @@ public sealed class BitgetClient(HttpClient http, ExchangeConnectionOptions opti
         throw UnknownOutcome($"Bitget's withdrawal list has more than {MaxLookupPages} pages for {MaxWindow.Days} days, more than a lookup reads.");
     }
 
-    /// <summary>
-    /// Reads the entry a lookup found. An entry that cannot be read does not tell where the request stands.
-    /// That is "cannot tell" as well: the request exists, so it must not pass for missing or refused.
-    /// </summary>
-    private T ReadListed<T>(Func<T> read, string what)
-    {
-        try
-        {
-            return read();
-        }
-        catch (Exception e) when (e is FormatException or OverflowException)
-        {
-            throw UnknownOutcome($"The {what} is listed, but its entry could not be read.");
-        }
-    }
-
     /// <summary>How many different requests the rows stand for, going by Bitget's own id of each.</summary>
     private static int DistinctOrderIds(IReadOnlyList<JsonElement> rows) =>
         rows.Select(row => row.Str("orderId") ?? "").Distinct(StringComparer.Ordinal).Count();
@@ -425,7 +411,11 @@ public sealed class BitgetClient(HttpClient http, ExchangeConnectionOptions opti
             // Listed as a negative amount.
             Fee = row.Dec("fee") is { } fee ? Math.Abs(fee) : null,
             Amount = row.Dec("size"),
-            RawStatus = status
+            RawStatus = status,
+            Asset = NullIfEmpty(row.Str("coin"))?.ToUpperInvariant(),
+            Address = NullIfEmpty(row.Str("toAddress")),
+            Memo = NullIfEmpty(row.Str("tag")),
+            ClientId = NullIfEmpty(row.Str("clientOid"))
         };
     }
 
@@ -527,7 +517,7 @@ public sealed class BitgetClient(HttpClient http, ExchangeConnectionOptions opti
             // Required by the API, though it means nothing for a market order.
             w.WriteString("force", "gtc");
             // For a market sell the size is the amount of the coin that is sold.
-            w.WriteString("size", Plain(request.Amount));
+            w.WriteString("size", Digits.Plain(request.Amount));
             // The id the order is found by when the answer to this request is lost. What Bitget does with
             // a second order under the same id is not documented: its error list has "clientOid duplicate"
             // (45034) and "clientOrderId duplicate" (43118) without saying which request they answer. So
@@ -689,15 +679,14 @@ public sealed class BitgetClient(HttpClient http, ExchangeConnectionOptions opti
         };
     }
 
-    /// <summary>An amount without trailing zeros, so a strict count of its decimals cannot trip over them.</summary>
-    private static string Plain(decimal value) => value.ToString("0.############################", CultureInfo.InvariantCulture);
-
     /// <summary>
     /// Sends a signed request: base64 HMAC-SHA256 of timestamp + METHOD + path + ?query + body, the query
     /// signed exactly as it is sent.
     /// </summary>
     internal async Task<JsonElement> SignedAsync(HttpMethod method, string path, IEnumerable<KeyValuePair<string, string?>> parameters, string? body, CancellationToken cancellationToken)
     {
+        RequireKeyThatCanBeSent();
+        RequirePassphraseThatCanBeSent();
         var query = RequestSigner.BuildQuery(parameters);
         var timestamp = NowMs();
         using var request = NewRequest(method, path, query, body);
@@ -737,7 +726,7 @@ public sealed class BitgetClient(HttpClient http, ExchangeConnectionOptions opti
     // No known message repeats the key, the secret or the passphrase; the redaction makes sure none ever
     // passes one of them on.
     protected override (string? Code, string Message) ReadError(JsonElement root) =>
-        (root.Str("code"), Credentials.Redact(NullIfEmpty(root.Str("msg")) ?? NullIfEmpty(root.Str("message")) ?? "Request failed"));
+        (root.Str("code"), Credentials.Redact(NullIfEmpty(root.Str("msg")) ?? NullIfEmpty(root.Str("message")) ?? ExchangeWords.NoMessage));
 
     /// <summary>
     /// Bitget can answer HTTP 200 with an error code in the body; "00000" is the only success. Every answer
@@ -777,6 +766,4 @@ public sealed class BitgetClient(HttpClient http, ExchangeConnectionOptions opti
         "40014" or "40018" or "40038" => HttpStatusCode.Forbidden,
         _ => null
     };
-
-    private static decimal? Positive(decimal? value) => value is > 0 ? value : null;
 }

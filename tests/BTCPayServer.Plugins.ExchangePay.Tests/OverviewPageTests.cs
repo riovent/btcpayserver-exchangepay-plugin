@@ -49,7 +49,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         ExchangePayDefaultRules.Plan? plan = null, ExchangePayDefaultRules.Others? others = null) =>
         Pages.Arm(new UIExchangePayOverviewController(host.Overview, host.Accounts, host.Settings, host.RateCheck, host.Assets,
             plan ?? ExchangePayDefaultRules.Build(host.Assets.All, []), others ?? ExchangePayDefaultRules.Others.None,
-            host.Logs.For<UIExchangePayOverviewController>(), new PlainLocalizer()), store, data);
+            host.Logs.For<UIExchangePayOverviewController>(), host.Names, new PlainLocalizer()), store, data);
 
     /// <summary>A store that accepts the given assets on every network.</summary>
     private static StoreData Accepting(params string[] assets) => AcceptingIn(Store, assets);
@@ -114,7 +114,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         var deposit = await CreditedAsync(host, account, invoiceId, id, DepositState.Processing);
         host.Payments.Failure = new InvalidOperationException("The database is not available.");
         account.Exchange.Put(host.Deposit(id, 40m, state: end, timestamp: deposit.Timestamp));
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         await host.WatchAsync();
         host.Payments.Failure = null;
         var row = await host.DepositAsync(id);
@@ -173,8 +173,8 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
     /// <summary>The page of one deposit as a browser gets it.</summary>
     private static async Task<RenderedView> RenderDepositAsync(TestHost host, DepositData deposit)
     {
-        var controller = Pages.Arm(new UIExchangePayDepositsController(host.Deposits, host.Accounts, host.Reader, host.Invoices,
-            host.Assets, host.Time, new PlainLocalizer()), Store);
+        var controller = Pages.Arm(new UIExchangePayDepositsController(host.DepositQueries, host.DepositDecisions, host.Accounts, host.Reader, host.Invoices,
+            host.Assets, host.Time, host.Names, new PlainLocalizer()), Store);
         return await ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePayDepositsController.Deposit), await controller.Deposit(deposit.Id));
     }
 
@@ -1075,7 +1075,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         await StrayAsync(host, account, "dep-2");
         await StrayAsync(host, account, "dep-3");
         await StrayAsync(host, other, "dep-other");
-        Assert.True(await host.Deposits.SetAsideAsync(Store, first.Id, true));
+        Assert.True(await host.DepositDecisions.SetAsideAsync(Store, first.Id, true));
 
         var model = await OpenAsync(host, Accepting("USDT"));
 
@@ -1085,8 +1085,8 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal(0, model.Deposits.Unfinished);
         Assert.Empty(model.Deposits.Newest);
         // The number is a link to the list it counts, so the two must agree.
-        var list = await Pages.Arm(new UIExchangePayDepositsController(host.Deposits, host.Accounts, host.Reader, host.Invoices,
-            host.Assets, host.Time, new PlainLocalizer()), Store).Deposits();
+        var list = await Pages.Arm(new UIExchangePayDepositsController(host.DepositQueries, host.DepositDecisions, host.Accounts, host.Reader, host.Invoices,
+            host.Assets, host.Time, host.Names, new PlainLocalizer()), Store).Deposits();
         var deposits = Pages.Model<DepositsViewModel>(list);
         Assert.Equal(DepositLists.Open, deposits.Show);
         Assert.Equal(model.Deposits.Waiting, deposits.OpenCount);
@@ -1117,7 +1117,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
 
         // The exchange finishes it, the watcher brings the payment up to date: nothing is left to say.
         account.Exchange.Put(host.Deposit("dep-1", 40m, state: DepositState.Settled, timestamp: deposit.Timestamp));
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         await host.WatchAsync();
         var after = await OpenAsync(host, Accepting("USDT"));
         Assert.NotNull(after.Deposits);
@@ -1147,7 +1147,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.True((await OpenAsync(host)).Deposits!.Newest.Single().Followed);
 
         // The time the watcher follows a deposit for is over.
-        host.Advance(DepositWatcher.FollowLimit);
+        host.Advance(DepositFollowPolicy.FollowLimit);
 
         var model = await OpenAsync(host);
         Assert.NotNull(model.Deposits);
@@ -1223,8 +1223,8 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         var page = await RenderAsync(host);
         Assert.Equal($"These are the newest {OverviewService.MaxUnfinishedListed}. All of them are in the list \"Waiting for the exchange\"", page.TextOf("#UnfinishedMore"));
         Assert.Equal($"/plugins/{Store}/exchangepay/deposits?show={DepositLists.Unfinished}", page.Attribute("#UnfinishedMore a", "href"));
-        var list = Pages.Model<DepositsViewModel>(await Pages.Arm(new UIExchangePayDepositsController(host.Deposits, host.Accounts, host.Reader,
-            host.Invoices, host.Assets, host.Time, new PlainLocalizer()), Store).Deposits(DepositLists.Unfinished));
+        var list = Pages.Model<DepositsViewModel>(await Pages.Arm(new UIExchangePayDepositsController(host.DepositQueries, host.DepositDecisions, host.Accounts, host.Reader,
+            host.Invoices, host.Assets, host.Time, host.Names, new PlainLocalizer()), Store).Deposits(DepositLists.Unfinished));
         Assert.Equal(DepositLists.Unfinished, list.Show);
         Assert.Equal(model.Deposits.Unfinished, list.UnfinishedCount);
         Assert.Equal(model.Deposits.Unfinished, list.Total);
@@ -1248,7 +1248,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal("40 USDT", row.TextOf("td:nth-child(3)"));
         Assert.Equal("inv-1", row.TextOf("td:nth-child(5)"));
         // The same words as in the list of the deposits page, and the time the watcher stops at.
-        Assert.Equal("Asks the exchange about it until " + Printed(deposit.FirstSeen + DepositWatcher.FollowLimit), row.TextOf("td:nth-child(6)"));
+        Assert.Equal("Asks the exchange about it until " + Printed(deposit.FirstSeen + DepositFollowPolicy.FollowLimit), row.TextOf("td:nth-child(6)"));
         Assert.Null(row.Attribute("td:nth-child(6)", "class"));
         Assert.Equal($"/plugins/{Store}/exchangepay/deposits/{deposit.Id}", row.Attribute("td:nth-child(7) a", "href"));
         Assert.Empty(page.DeadEnds);
@@ -1273,7 +1273,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal("Final at the exchange; the invoice's payment is being brought up to date",
             StateOf(await RenderAsync(host, Accepting("USDT")), deposit));
 
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         await host.WatchAsync();
 
         Assert.Equal("Settled", (await host.DepositAsync("dep-1")).PaymentStatus);
@@ -1316,13 +1316,13 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         // The invoice is over, and so is the time the watcher follows a deposit for: nothing reads the
         // account for it any more.
         await StopWatchingAsync(host);
-        host.Advance(DepositWatcher.FollowLimit);
+        host.Advance(DepositFollowPolicy.FollowLimit);
 
         var page = await RenderAsync(host, Accepting("USDT"));
 
         Assert.Equal(said, StateOf(page, deposit));
         Assert.DoesNotContain("is being", StateOf(page, deposit));
-        Assert.Equal($"Makes no read for its sake: it first read the deposit {DepositWatcher.FollowLimit.Days} days ago or earlier.", OutlookOf(page, deposit));
+        Assert.Equal($"Makes no read for its sake: it first read the deposit {DepositFollowPolicy.FollowLimit.Days} days ago or earlier.", OutlookOf(page, deposit));
         Assert.Equal("text-warning", page.Attribute($"#UnfinishedRows tr[data-deposit-id='{deposit.Id}'] td:nth-child(6)", "class"));
         Assert.Equal("For 1 of them the server makes no such read any more. A read of the account for an invoice that can be paid there " +
                      "still asks about such a deposit when it reaches back to it. " +
@@ -1351,8 +1351,8 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
                      "what the invoice gets for such a deposit can still change, because the exchange had not finished the deposit when it was " +
                      "last read, or the payment on record is not the one that the exchange's last answer calls for. Only a read of the account " +
                      "that returns the deposit changes what is recorded. The server makes such a read " +
-                     $"about every {(int)DepositWatcher.FollowInterval.TotalMinutes} minutes during the {DepositWatcher.FollowLimit.Days} days " +
-                     $"after it first read the deposit, as long as the exchange dates the deposit within the last {DepositWatcher.FollowReach.Days} days " +
+                     $"about every {(int)DepositFollowPolicy.FollowInterval.TotalMinutes} minutes during the {DepositFollowPolicy.FollowLimit.Days} days " +
+                     $"after it first read the deposit, as long as the exchange dates the deposit within the last {DepositFollowPolicy.FollowReach.Days} days " +
                      "and a key of the account works.",
             page.TextOf("#UnfinishedDeposits"));
         Assert.Equal("#UnfinishedRows", page.Attribute("#UnfinishedDeposits a", "href"));
@@ -1386,9 +1386,9 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         await using (var db = database.CreateContext())
         {
             var (old, far) = (On("Seen too long ago").Id, On("Dated too far back").Id);
-            var seen = host.Now - DepositWatcher.FollowLimit;
+            var seen = host.Now - DepositFollowPolicy.FollowLimit;
             await db.Deposits.Where(d => d.Id == old).ExecuteUpdateAsync(s => s.SetProperty(d => d.FirstSeen, seen));
-            var dated = host.Now - DepositWatcher.FollowReach - TimeSpan.FromSeconds(1);
+            var dated = host.Now - DepositFollowPolicy.FollowReach - TimeSpan.FromSeconds(1);
             await db.Deposits.Where(d => d.Id == far).ExecuteUpdateAsync(s => s.SetProperty(d => d.Timestamp, dated));
         }
         Account("Key refused").Exchange.NetworksError = new ExchangeApiException(ExchangeKind.Binance, HttpStatusCode.Unauthorized, "-2015", "Invalid API-key.");
@@ -1421,9 +1421,9 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal("Binance", page.TextOf($"#UnfinishedRows tr[data-deposit-id='{removed.Id}'] td:nth-child(2)"));
         Assert.All(cases, label => Assert.Equal("Not credited by the exchange yet", StateOf(page, On(label))));
         // Every row gives the reason in the words of the deposits page's list.
-        Assert.Equal("Asks the exchange about it until " + Printed(On("Followed").FirstSeen + DepositWatcher.FollowLimit), OutlookOf(page, On("Followed")));
-        Assert.Equal($"Makes no read for its sake: it first read the deposit {DepositWatcher.FollowLimit.Days} days ago or earlier.", OutlookOf(page, On("Seen too long ago")));
-        Assert.Equal($"Makes no read for its sake: the exchange dates the deposit more than {DepositWatcher.FollowReach.Days} days back.", OutlookOf(page, On("Dated too far back")));
+        Assert.Equal("Asks the exchange about it until " + Printed(On("Followed").FirstSeen + DepositFollowPolicy.FollowLimit), OutlookOf(page, On("Followed")));
+        Assert.Equal($"Makes no read for its sake: it first read the deposit {DepositFollowPolicy.FollowLimit.Days} days ago or earlier.", OutlookOf(page, On("Seen too long ago")));
+        Assert.Equal($"Makes no read for its sake: the exchange dates the deposit more than {DepositFollowPolicy.FollowReach.Days} days back.", OutlookOf(page, On("Dated too far back")));
         Assert.Equal("Makes no read for its sake: no key of the account works.", OutlookOf(page, On("Key refused")));
         Assert.Equal("Makes no read for its sake: no key of the account works.", OutlookOf(page, On("Removed")));
         Assert.StartsWith($"For {cases.Length - 1} of them the server makes no such read any more.", page.TextOf("#NotFollowed"));
@@ -1459,7 +1459,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
             accounts.Single(a => a.AccountKey == credited.AccountKey).Exchange
                 .Put(host.Deposit(credited.DepositId, 40m, state: DepositState.Settled, timestamp: credited.Timestamp));
         }
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         await host.WatchAsync();
         host.Payments.Failure = null;
         var deposits = await host.AllDepositsAsync();
@@ -1473,9 +1473,9 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         await using (var db = database.CreateContext())
         {
             var (old, far) = (On("Seen too long ago").Id, On("Dated too far back").Id);
-            var seen = host.Now - DepositWatcher.FollowLimit;
+            var seen = host.Now - DepositFollowPolicy.FollowLimit;
             await db.Deposits.Where(d => d.Id == old).ExecuteUpdateAsync(s => s.SetProperty(d => d.FirstSeen, seen));
-            var dated = host.Now - DepositWatcher.FollowReach - TimeSpan.FromSeconds(1);
+            var dated = host.Now - DepositFollowPolicy.FollowReach - TimeSpan.FromSeconds(1);
             await db.Deposits.Where(d => d.Id == far).ExecuteUpdateAsync(s => s.SetProperty(d => d.Timestamp, dated));
         }
         Account("Key refused").Exchange.NetworksError = new ExchangeApiException(ExchangeKind.Binance, HttpStatusCode.Unauthorized, "-2015", "Invalid API-key.");
@@ -1508,7 +1508,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.StartsWith($"For {cases.Length - 1} of them the server makes no such read any more.", page.TextOf("#NotFollowed"));
 
         // And so it is: the next pass of the watcher brings up to date the one payment the page said it would.
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         await host.WatchAsync();
 
         var after = await host.AllDepositsAsync();
@@ -1537,19 +1537,17 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
                 copy.Id = "arrived-meanwhile-" + n;
                 copy.DepositId = "dep-" + n;
                 copy.InvoiceId = "inv-" + n;
-                copy.FirstSeen = deposit.FirstSeen - DepositWatcher.FollowLimit;
+                copy.FirstSeen = deposit.FirstSeen - DepositFollowPolicy.FollowLimit;
                 db.Deposits.Add(copy);
             }
             await db.SaveChangesAsync();
         });
-        var deposits = new DepositService(interrupted, host.Get<IPaymentRecorder>(), host.Get<IInvoiceLookup>(), host.Assets, host.Time,
-            host.Get<ILogger<DepositService>>(), host.Get<SettlementLedger>());
-        var overview = new OverviewService(interrupted, deposits, host.PushHub, host.PushState);
+        var overview = new OverviewService(interrupted, new DepositQueries(interrupted, host.Time), host.PushHub);
 
         var result = await overview.DepositsAsync(Store, await host.Accounts.ListAsync(Store));
 
         Assert.Equal(3, (await host.AllDepositsAsync()).Count);
-        Assert.Equal(2, await host.Deposits.CountLeftAloneAsync(Store, DepositNeed.Read));
+        Assert.Equal(2, await host.DepositQueries.CountLeftAloneAsync(Store, DepositNeed.Read));
         // "For 2 of them" would not be true of one.
         Assert.Equal((1, 1), (result.Unfinished, result.NotFollowed));
     }
@@ -1569,7 +1567,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
     private static string UnwrittenSentence(int count) =>
         $"{count} deposit(s) of an invoice wait for their payment: such a deposit is final at the exchange, and this server has no record of " +
         "its payment on the invoice. The payment is written from what is stored: the server tries that by itself during the " +
-        $"{DepositWatcher.FollowLimit.Days} days after it first read the deposit, and the deposit's page offers it at any time.";
+        $"{DepositFollowPolicy.FollowLimit.Days} days after it first read the deposit, and the deposit's page offers it at any time.";
 
     [Theory]
     [InlineData(DepositState.Settled)]
@@ -1593,15 +1591,15 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.False(page.Has("#UnfinishedDeposits, #UnfinishedRows"));
         // The number is a link to the list it counts, so the two must agree.
         Assert.Equal($"/plugins/{Store}/exchangepay/deposits?show={DepositLists.Unwritten}", page.Attribute("#UnwrittenDeposits a", "href"));
-        var list = Pages.Model<DepositsViewModel>(await Pages.Arm(new UIExchangePayDepositsController(host.Deposits, host.Accounts, host.Reader,
-            host.Invoices, host.Assets, host.Time, new PlainLocalizer()), Store).Deposits(DepositLists.Unwritten));
+        var list = Pages.Model<DepositsViewModel>(await Pages.Arm(new UIExchangePayDepositsController(host.DepositQueries, host.DepositDecisions, host.Accounts, host.Reader,
+            host.Invoices, host.Assets, host.Time, host.Names, new PlainLocalizer()), Store).Deposits(DepositLists.Unwritten));
         Assert.Equal(DepositLists.Unwritten, list.Show);
         Assert.Equal(model.Deposits.Unwritten, list.UnwrittenCount);
         Assert.Equal(deposit.Id, Assert.Single(list.Deposits).Id);
         Assert.Empty(page.DeadEnds);
 
         // And the server does try by itself, as the page says.
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         await host.WatchAsync();
 
         Assert.NotNull((await host.DepositAsync("dep-1")).PaymentId);
@@ -1631,7 +1629,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         var deposit = await host.DepositAsync("dep-1");
         await using (var db = database.CreateContext())
         {
-            var seen = host.Now - DepositWatcher.FollowLimit;
+            var seen = host.Now - DepositFollowPolicy.FollowLimit;
             await db.Deposits.Where(d => d.Id == deposit.Id).ExecuteUpdateAsync(s => s.SetProperty(d => d.FirstSeen, seen));
         }
         host.Payments.Failure = null;
@@ -1647,7 +1645,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal("text-warning", page.Attribute("#UnwrittenLeftAlone", "class"));
 
         // And so it is: the watcher writes the payment of the second one and leaves the first.
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         await host.WatchAsync();
 
         Assert.Null((await host.DepositAsync("dep-1")).PaymentId);
@@ -1657,7 +1655,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.Equal((1, 1), (left.Deposits.Unwritten, left.Deposits.UnwrittenLeftAlone));
         // The deposit's page offers what the overview points to, and that ends it.
         Assert.Equal("Write the payment now", (await RenderDepositAsync(host, deposit)).TextOf("#WritePaymentSubmit"));
-        Assert.Equal(PaymentWriteOutcome.Written, (await host.Deposits.WritePaymentAsync(Store, deposit.Id)).Outcome);
+        Assert.Equal(PaymentWriteOutcome.Written, (await host.DepositDecisions.WritePaymentAsync(Store, deposit.Id)).Outcome);
         Assert.False((await RenderAsync(host, Accepting("USDT"))).Has("#UnwrittenDeposits"));
     }
 
@@ -1696,8 +1694,8 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         Assert.InRange(waiting.Length, 2, OverviewService.MaxUnfinishedListed);
 
         var model = await OpenAsync(host, Accepting("USDT"));
-        var list = Pages.Model<DepositsViewModel>(await Pages.Arm(new UIExchangePayDepositsController(host.Deposits, host.Accounts, host.Reader,
-            host.Invoices, host.Assets, host.Time, new PlainLocalizer()), Store).Deposits(DepositLists.Unfinished));
+        var list = Pages.Model<DepositsViewModel>(await Pages.Arm(new UIExchangePayDepositsController(host.DepositQueries, host.DepositDecisions, host.Accounts, host.Reader,
+            host.Invoices, host.Assets, host.Time, host.Names, new PlainLocalizer()), Store).Deposits(DepositLists.Unfinished));
 
         Assert.NotNull(model.Deposits);
         Assert.Equal(waiting, model.Deposits.Newest.Select(d => d.Id));
@@ -1722,7 +1720,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         // credited to is older still and can still be paid on the account.
         await using (var db = database.CreateContext())
         {
-            var seen = host.Now - DepositWatcher.FollowLimit - TimeSpan.FromDays(1);
+            var seen = host.Now - DepositFollowPolicy.FollowLimit - TimeSpan.FromDays(1);
             await db.Deposits.Where(d => d.Id == deposit.Id).ExecuteUpdateAsync(s => s.SetProperty(d => d.FirstSeen, seen).SetProperty(d => d.Timestamp, seen));
             var asked = seen - TimeSpan.FromHours(1);
             await db.Reservations.Where(r => r.InvoiceId == "inv-1").ExecuteUpdateAsync(s => s.SetProperty(r => r.From, asked));
@@ -1736,14 +1734,14 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         var row = Assert.Single(model.Deposits.Newest);
         Assert.Equal(new DepositOutlook(DepositNeed.Read, null, true, DepositLeftAlone.FirstReadTooLongAgo), row.Outlook);
         Assert.Equal("Final at the exchange; the invoice's payment is being brought up to date", StateOf(page, deposit));
-        Assert.Equal($"Makes no read for its sake: it first read the deposit {DepositWatcher.FollowLimit.Days} days ago or earlier. " +
+        Assert.Equal($"Makes no read for its sake: it first read the deposit {DepositFollowPolicy.FollowLimit.Days} days ago or earlier. " +
                      "Its reads of the account for an invoice that can be paid there still ask about it.", OutlookOf(page, deposit));
         Assert.Null(page.Attribute($"#UnfinishedRows tr[data-deposit-id='{deposit.Id}'] td:nth-child(6)", "class"));
         Assert.StartsWith("For 1 of them the server makes no such read any more. A read of the account for an invoice that can be paid there " +
                           "still asks about such a deposit when it reaches back to it.", page.TextOf("#NotFollowed"));
 
         // And so it is: the next read for the invoice brings the payment up to date.
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         await host.WatchAsync();
 
         Assert.Equal("Settled", (await host.DepositAsync("dep-1")).PaymentStatus);
@@ -1885,7 +1883,7 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
         // What is stored is what was read three hours ago.
         Assert.Equal(readAt, status.CatalogueAt);
         Assert.Equal(host.Now, status.LastErrorAt);
-        Assert.StartsWith(AccountService.CatalogueErrorPrefix + "Binance: Internal error for key *** signed with *** and ***.", status.LastError);
+        Assert.StartsWith(CatalogueReader.ErrorPrefix + "Binance: Internal error for key *** signed with *** and ***.", status.LastError);
         var everything = await EverythingAsync(host, store);
         Assert.DoesNotContain(credentials.ApiKey, everything);
         Assert.DoesNotContain(credentials.ApiSecret, everything);
@@ -2691,6 +2689,245 @@ public sealed class OverviewPageTests(TestDatabase database) : IClassFixture<Tes
             Assert.Contains("Payment method unavailable (" + BusyAnswer + ")", opening.Log);
         }
         Assert.True(string.IsNullOrEmpty((await checkout.PromptAsync(third.Id)).Destination));
+    }
+
+    // ---- A rule an exchange or an account has of its own --------------------------------------------
+
+    private const string OwnRulesText =
+        "This is the store's rule. An exchange or an account has one of its own, which holds for it instead.";
+
+    private static async Task OwnAsync(TestHost host, string store, SettingLayer layer, string id, string key, string value) =>
+        Assert.Empty(await host.Settings.ChangeOverridesAsync(store, own => own.Set(layer, id, key, value)));
+
+    [Fact]
+    public async Task Without_a_rule_of_its_own_anywhere_the_page_says_the_store_s_rule_and_nothing_about_others()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var till = await host.AddAccountAsync(Store);
+
+        var bare = await RenderAsync(host, Accepting("USDT"));
+        // Values of their own that are no rule for what an invoice holds, and one that says what the store says.
+        await OwnAsync(host, Store, SettingLayer.Exchange, "binance", SettingCatalog.PollSeconds, "20");
+        await OwnAsync(host, Store, SettingLayer.Account, till.Id, SettingCatalog.ReleaseGraceMinutes, "45");
+        await OwnAsync(host, Store, SettingLayer.Account, till.Id, SettingCatalog.LockScope, "Asset");
+        var model = await OpenAsync(host, Accepting("USDT"));
+        var page = await RenderAsync(host, Accepting("USDT"));
+
+        Assert.False(bare.Has("#OwnRulesLine, #OwnRulesLink"));
+        Assert.False(model.Load!.OwnRules);
+        Assert.False(page.Has("#OwnRulesLine, #OwnRulesLink"));
+        Assert.Equal(bare.TextOf("#ModeLine"), page.TextOf("#ModeLine"));
+    }
+
+    /// <summary>
+    /// The store has a receiving account at Binance ("till") and at OKX ("spare"), a disabled one ("off") and
+    /// a main account ("treasury") at Binance. Binance names the network of every deposit, OKX does not.
+    /// </summary>
+    [Theory]
+    // The rule for what an invoice holds, where it does something else than the store's.
+    [InlineData("till", "LockScope", "Network", false, false, true)]
+    [InlineData("binance", "LockScope", "Network", false, false, true)]
+    [InlineData("till", "LockScope", "Asset", false, true, true)]
+    [InlineData("binance", "LockScope", "Asset", false, true, true)]
+    // Where the exchange does not name the network, both rules hold the whole asset.
+    [InlineData("spare", "LockScope", "Network", false, false, false)]
+    [InlineData("okx", "LockScope", "Network", false, false, false)]
+    [InlineData("spare", "LockScope", "Asset", false, true, false)]
+    // No account receives under the rule.
+    [InlineData("bitget", "LockScope", "Network", false, false, false)]
+    [InlineData("off", "LockScope", "Network", false, false, false)]
+    [InlineData("treasury", "LockScope", "Network", false, false, false)]
+    // The number of amount steps counts where invoices are told apart by the amount, and only there.
+    [InlineData("till", "MaxAmountSlots", "7", true, false, true)]
+    [InlineData("okx", "MaxAmountSlots", "7", true, false, true)]
+    [InlineData("till", "MaxAmountSlots", "7", false, false, false)]
+    [InlineData("till", "MaxAmountSlots", "50", true, false, false)]
+    [InlineData("bitget", "MaxAmountSlots", "7", true, false, false)]
+    [InlineData("treasury", "MaxAmountSlots", "7", true, false, false)]
+    public async Task The_page_says_that_a_rule_of_its_own_holds_somewhere_only_when_it_does_something_else_for_an_account_that_receives(
+        string who, string key, string value, bool exactAmounts, bool storePerNetwork, bool said)
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var accounts = new Dictionary<string, TestAccount>
+        {
+            ["till"] = await host.AddAccountAsync(Store, "binance", "rule-1"),
+            ["spare"] = await host.AddAccountAsync(Store, "okx", "rule-2"),
+            ["off"] = await host.AddAccountAsync(Store, "binance", "rule-3", enabled: false),
+            ["treasury"] = await host.AddAccountAsync(Store, "binance", "rule-4", role: Data.AccountRole.Main)
+        };
+        await host.SaveSettingsAsync(Store, s =>
+        {
+            s.Mode = exactAmounts ? MatchMode.ExactAmount : MatchMode.ReservedAddress;
+            s.LockScope = storePerNetwork ? LockScope.Network : LockScope.Asset;
+        });
+        if (accounts.TryGetValue(who, out var account))
+            await OwnAsync(host, Store, SettingLayer.Account, account.Id, key, value);
+        else
+            await OwnAsync(host, Store, SettingLayer.Exchange, who, key, value);
+
+        var model = await OpenAsync(host, Accepting("USDT"));
+        var page = await RenderAsync(host, Accepting("USDT"));
+
+        Assert.Equal(said, model.Load!.OwnRules);
+        // What the page says of the store is the store's, whoever has a rule of its own.
+        Assert.Equal((storePerNetwork ? LockScope.Network : LockScope.Asset, 50), (model.Load.Scope, model.Load.MaxAmountSlots));
+        Assert.Equal(storePerNetwork ? "Network" : "Asset", page.Attribute("#ModeLine", "data-scope"));
+        if (said)
+        {
+            Assert.Equal(OwnRulesText, page.TextOf("#ModeLine #OwnRulesLine"));
+            Assert.Equal("Settings per exchange and account", page.TextOf("#ModeLine #OwnRulesLink"));
+            Assert.Equal($"/plugins/{Store}/exchangepay/settings/own", page.Attribute("#OwnRulesLink", "href"));
+        }
+        else
+            Assert.False(page.Has("#OwnRulesLine, #OwnRulesLink"));
+        Assert.Empty(page.DeadEnds);
+    }
+
+    [Fact]
+    public async Task Another_store_s_rules_of_their_own_say_nothing_on_this_store_s_page()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await host.AddAccountAsync(Store, "binance", "rule-own");
+        var theirs = await host.AddAccountAsync(Other, "binance", "rule-theirs");
+        await OwnAsync(host, Other, SettingLayer.Exchange, "binance", SettingCatalog.LockScope, "Network");
+        await OwnAsync(host, Other, SettingLayer.Account, theirs.Id, SettingCatalog.LockScope, "Network");
+
+        Assert.False((await OpenAsync(host, Accepting("USDT"))).Load!.OwnRules);
+        Assert.True((await OpenAsync(host, AcceptingIn(Other, "USDT"), Other)).Load!.OwnRules);
+    }
+
+    [Theory]
+    [InlineData(SettingLayer.Exchange)]
+    [InlineData(SettingLayer.Account)]
+    public async Task An_account_whose_own_rule_holds_one_network_stays_free_on_the_others_and_the_page_counts_it_so(SettingLayer layer)
+    {
+        await using var checkout = await Checkout.CreateAsync(database);
+        var store = await checkout.AddStoreAsync(NewStoreId());
+        var till = await checkout.Host.AddAccountAsync(store.Id);
+        // The store's rule holds the whole asset; the one that holds for the account holds one network.
+        await OwnAsync(checkout.Host, store.Id, layer, layer == SettingLayer.Exchange ? "binance" : till.Id, SettingCatalog.LockScope, "Network");
+
+        var first = await checkout.CreateInvoiceAsync(store);
+        Assert.True((await checkout.OpenAsync(first.Id)).Ok);
+        Assert.Equal(SelectNetworkStatus.Selected, (await checkout.PickAsync(first.Id, "tron")).Status);
+
+        var page = await RenderAsync(checkout.Host, store, store.Id);
+
+        Assert.Equal("Asset", page.Attribute("#ModeLine", "data-scope"));
+        Assert.Equal(OwnRulesText, page.TextOf("#OwnRulesLine"));
+        Assert.Equal("1 of 1 account(s) are held for a USDT invoice. No account is free for one more invoice on: " + Tron +
+                     ". Its payer is told that all accounts are busy when picking USDT there.",
+            LoadSentences(page, "USDT"));
+        Assert.False(page.Has("[data-full]"));
+        // And so it is, on the network the page names and on the other one.
+        var second = await checkout.CreateInvoiceAsync(store);
+        Assert.True((await checkout.OpenAsync(second.Id)).Ok);
+        var answer = await checkout.PickAsync(second.Id, "tron");
+        Assert.Equal((SelectNetworkStatus.Unavailable, BusyAnswer), (answer.Status, answer.Message));
+        Assert.Equal(SelectNetworkStatus.Selected, (await checkout.PickAsync(second.Id, "ethereum")).Status);
+    }
+
+    [Theory]
+    [InlineData(SettingLayer.Exchange)]
+    [InlineData(SettingLayer.Account)]
+    public async Task An_account_whose_own_rule_holds_the_whole_asset_is_busy_on_every_network_though_the_store_s_rule_holds_one(SettingLayer layer)
+    {
+        await using var checkout = await Checkout.CreateAsync(database);
+        var store = await checkout.AddStoreAsync(NewStoreId());
+        await checkout.Host.SaveSettingsAsync(store.Id, s => s.LockScope = LockScope.Network);
+        var till = await checkout.Host.AddAccountAsync(store.Id);
+        await OwnAsync(checkout.Host, store.Id, layer, layer == SettingLayer.Exchange ? "binance" : till.Id, SettingCatalog.LockScope, "Asset");
+
+        var first = await checkout.CreateInvoiceAsync(store);
+        Assert.True((await checkout.OpenAsync(first.Id)).Ok);
+        Assert.Equal(SelectNetworkStatus.Selected, (await checkout.PickAsync(first.Id, "tron")).Status);
+
+        var page = await RenderAsync(checkout.Host, store, store.Id);
+
+        Assert.Equal("Network", page.Attribute("#ModeLine", "data-scope"));
+        Assert.Equal(OwnRulesText, page.TextOf("#OwnRulesLine"));
+        Assert.Equal("1 of 1 account(s) are held for a USDT invoice. " + NoneFreeTold, LoadSentences(page, "USDT"));
+        // The payer of the next invoice gets the account on neither network.
+        var second = await checkout.CreateInvoiceAsync(store);
+        Assert.True((await checkout.OpenAsync(second.Id)).Ok);
+        foreach (var network in new[] { "ethereum", "tron" })
+        {
+            var answer = await checkout.PickAsync(second.Id, network);
+            Assert.Equal((SelectNetworkStatus.Unavailable, BusyAnswer), (answer.Status, answer.Message));
+        }
+    }
+
+    [Theory]
+    [InlineData(SettingLayer.Exchange)]
+    [InlineData(SettingLayer.Account)]
+    public async Task The_last_amount_step_the_page_names_is_the_one_of_the_account_that_takes_the_asset(SettingLayer layer)
+    {
+        await using var checkout = await Checkout.CreateAsync(database);
+        var store = await checkout.AddStoreAsync(NewStoreId());
+        await checkout.Host.SaveSettingsAsync(store.Id, s =>
+        {
+            s.Mode = MatchMode.ExactAmount;
+            s.MaxAmountSlots = 2;
+        });
+        var till = await checkout.Host.AddAccountAsync(store.Id, configure: e => e.Offer("USDT", "tron", "TRX"));
+        // One step more than the store gives.
+        await OwnAsync(checkout.Host, store.Id, layer, layer == SettingLayer.Exchange ? "binance" : till.Id, SettingCatalog.MaxAmountSlots, "3");
+
+        async Task<bool> NextAsync()
+        {
+            var invoice = await checkout.CreateInvoiceAsync(store);
+            var opening = await checkout.OpenAsync(invoice.Id);
+            var destination = (await checkout.PromptAsync(invoice.Id)).Destination;
+            Assert.Equal(opening.Ok, !string.IsNullOrEmpty(destination));
+            if (!opening.Ok)
+                Assert.Contains("Payment method unavailable (" + BusyAnswer + ")", opening.Log);
+            return opening.Ok;
+        }
+
+        const string steps = "Invoices that ask for the same amount at the same time are told apart by a slightly higher amount, one step each. " +
+                             "The furthest an invoice that waits now was moved is step {0} of 3. " +
+                             "A payer whose invoice would need a step beyond 3 gets no address to pay to.";
+        Assert.True(await NextAsync());
+        Assert.True(await NextAsync());
+        var model = await OpenAsync(checkout.Host, store, store.Id);
+        var page = await RenderAsync(checkout.Host, store, store.Id);
+
+        Assert.Equal((2, 3, true), (model.Load!.MaxAmountSlots, LoadOf(model, "USDT").MaxAmountSlots, model.Load.OwnRules));
+        Assert.Equal(string.Format(CultureInfo.InvariantCulture, steps, 2), page.TextOf("[data-load-asset='USDT'] [data-step]"));
+        Assert.Equal(OwnRulesText, page.TextOf("#OwnRulesLine"));
+        Assert.False(page.Has("[data-full], [data-busy-networks]"));
+
+        // The step the store would not give is given, and the one after it is the one the sentence is about.
+        Assert.True(await NextAsync());
+        page = await RenderAsync(checkout.Host, store, store.Id);
+        Assert.Equal(string.Format(CultureInfo.InvariantCulture, steps, 3), page.TextOf("[data-load-asset='USDT'] [data-step]"));
+        Assert.False(await NextAsync());
+    }
+
+    [Fact]
+    public async Task Each_asset_counts_to_the_most_steps_an_account_that_takes_it_allows()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await host.SaveSettingsAsync(Store, s =>
+        {
+            s.Mode = MatchMode.ExactAmount;
+            s.MaxAmountSlots = 5;
+        });
+        var wide = await host.AddAccountAsync(Store, "binance", "steps-1");
+        await host.AddAccountAsync(Store, "okx", "steps-2", configure: e => e.Offer("USDT", "tron", "TRX").Offer("USDC", "ethereum", "ETH"));
+        // An account that does not receive counts for nothing, whatever it has of its own.
+        var off = await host.AddAccountAsync(Store, "kraken", "steps-3", enabled: false,
+            configure: e => e.Offer("USDT", "tron", "TRX").Offer("USDC", "ethereum", "ETH").Offer("DAI", "ethereum", "ETH"));
+        await OwnAsync(host, Store, SettingLayer.Account, wide.Id, SettingCatalog.MaxAmountSlots, "9");
+        await OwnAsync(host, Store, SettingLayer.Exchange, "okx", SettingCatalog.MaxAmountSlots, "3");
+        await OwnAsync(host, Store, SettingLayer.Account, off.Id, SettingCatalog.MaxAmountSlots, "40");
+
+        var model = await OpenAsync(host, Accepting("USDT", "USDC", "DAI"));
+
+        Assert.Equal((5, true), (model.Load!.MaxAmountSlots, model.Load.OwnRules));
+        // Both accounts take USDT: the higher number. Only the OKX account takes USDC: its number, which is
+        // lower than the store's. No account that receives takes DAI: the store's.
+        Assert.Equal((9, 3, 5), (LoadOf(model, "USDT").MaxAmountSlots, LoadOf(model, "USDC").MaxAmountSlots, LoadOf(model, "DAI").MaxAmountSlots));
     }
 
     // ---- When a part can't be read ------------------------------------------------------------------

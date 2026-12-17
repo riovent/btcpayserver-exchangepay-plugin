@@ -203,7 +203,8 @@ public sealed class SettlementRuns(
     {
         await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
         {
-            var settings = await SettlementSql.SettingsAsync(db, run.StoreId, share: false, cancellationToken);
+            // What holds for the run's account: the store's values, its exchange's or its own.
+            var settings = await SettlementSql.SettingsAsync(db, run, share: false, cancellationToken);
             if (!settings.Enabled)
                 return SettlementPlanner.SwitchedOffText;
             if (account is null)
@@ -238,12 +239,12 @@ public sealed class SettlementRuns(
         {
             SettlementSettings settings;
             await using (var db = await dbFactory.CreateDbContextAsync(cancellationToken))
-                settings = await SettlementSql.SettingsAsync(db, run.StoreId, share: false, cancellationToken);
+                settings = await SettlementSql.SettingsAsync(db, run, share: false, cancellationToken);
             var bid = await prices.BidAsync(account.Exchange, run.Asset, run.TargetAsset!, cancellationToken);
             if (bid is not > 0m)
                 return new SendCheckResult(NoPriceBeforeSaleText, null);
             if (run.PlannedPrice is > 0m and var planned && bid.Value < planned * (1m - settings.MaxPriceGapPercent / 100m))
-                return new SendCheckResult(string.Format(PriceFellText, SettlementPlanner.Plain(planned), SettlementPlanner.Plain(bid.Value), SettlementPlanner.Plain(settings.MaxPriceGapPercent)), null);
+                return new SendCheckResult(string.Format(PriceFellText, Digits.Plain(planned), Digits.Plain(bid.Value), Digits.Plain(settings.MaxPriceGapPercent)), null);
             return new SendCheckResult(null, bid.Value);
         };
 
@@ -336,12 +337,12 @@ public sealed class SettlementRuns(
         Math.Max(run.Amount - SoldBy(sell) - (string.Equals(sell.FeeAsset, run.Asset, StringComparison.OrdinalIgnoreCase) ? sell.Fee ?? 0m : 0m), 0m);
 
     private static string SentText(SettlementRunData run, SettlementStepData withdrawal) =>
-        $"Sent {SettlementPlanner.Plain(withdrawal.Amount)} {run.Asset} to the main account over {withdrawal.NetworkId}" +
-        ((withdrawal.Fee ?? withdrawal.PlannedFee) is > 0m and var fee ? $", fee {SettlementPlanner.Plain(fee)} {run.Asset}." : ".");
+        $"Sent {Digits.Plain(withdrawal.Amount)} {run.Asset} to the main account over {withdrawal.NetworkId}" +
+        ((withdrawal.Fee ?? withdrawal.PlannedFee) is > 0m and var fee ? $", fee {Digits.Plain(fee)} {run.Asset}." : ".");
 
     private static string SoldText(SettlementRunData run, SettlementStepData sell) =>
-        $"Sold {SettlementPlanner.Plain(SoldBy(sell))} {run.Asset} for {SettlementPlanner.Plain(sell.Received ?? 0m)} {run.TargetAsset}" +
-        (sell.Fee is > 0m and var fee ? $", fee {SettlementPlanner.Plain(fee)} {sell.FeeAsset}." : ".");
+        $"Sold {Digits.Plain(SoldBy(sell))} {run.Asset} for {Digits.Plain(sell.Received ?? 0m)} {run.TargetAsset}" +
+        (sell.Fee is > 0m and var fee ? $", fee {Digits.Plain(fee)} {sell.FeeAsset}." : ".");
 
     private async Task<bool> AddSellAsync(SettlementRunData run, AccountData account, int seq, bool wallet, CancellationToken cancellationToken)
     {

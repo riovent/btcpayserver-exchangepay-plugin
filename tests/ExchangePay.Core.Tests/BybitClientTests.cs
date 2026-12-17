@@ -249,6 +249,28 @@ public class BybitClientTests
     }
 
     [Fact]
+    public async Task A_deposit_list_that_does_not_end_is_given_up()
+    {
+        string Row(int i) =>
+            $$"""{"coin":"USDT","chain":"TRX","amount":"1","txID":"tx{{i}}","status":3,"toAddress":"TXabc","successAt":"{{Ms(Now.AddMinutes(-1))}}","depositType":"0","id":"{{i}}"}""";
+        // Full pages, each with a cursor that is not the one it was asked with.
+        var rows = Enumerable.Range(0, BybitClient.PageSize).Select(Row).ToArray();
+        var http = new FakeHttp()
+            .On(InternalPath, Rows([]))
+            .On(r => Rows(rows, r.RequestUri!.Query.Contains("cursor=first") ? "second" : "first"));
+        var (client, _) = Create(http);
+
+        var ex = await Assert.ThrowsAsync<ExchangeApiException>(() => client.GetDepositsAsync(new DepositQuery { From = Now.AddHours(-1), To = Now }));
+
+        var most = Exchanges.ExchangeClientBase.MaxPagesOf(BybitClient.PageSize);
+        Assert.Equal(ExchangeKind.Bybit, ex.Exchange);
+        Assert.EndsWith($": The list did not end within {most} pages, so it could not be read to its end.", ex.Message);
+        // What was read so far is not handed out as the history, and a list cut short proves nothing.
+        Assert.True(ex.OutcomeUnknown);
+        Assert.Equal(most, http.Requests.Count(r => r.Uri.AbsolutePath == OnChainPath));
+    }
+
+    [Fact]
     public async Task Follows_the_cursor_until_a_short_page()
     {
         const string cursor = "eyJtaW5JRCI6MTYwMjM3MjMxLCJtYXhJRCI6MTYwMjM3MjMxfQ==";
@@ -328,6 +350,34 @@ public class BybitClientTests
         """);
 
     [Fact]
+    public async Task The_most_one_withdrawal_takes_is_the_figure_of_the_chain()
+    {
+        var (documented, _) = Create(new FakeHttp().On("/v5/asset/coin/query-info", CoinInfo));
+        var networks = await documented.GetAssetNetworksAsync();
+        Assert.All(networks.Where(n => n.Asset == "MNT"), n => Assert.Equal(10000000m, n.WithdrawMax));
+        // A chain that names no figure has no limit, whatever the row of its coin says.
+        Assert.All(networks.Where(n => n.Asset is "USDT" or "BTC"), n => Assert.Null(n.WithdrawMax));
+
+        var (client, _) = Create(new FakeHttp().On("/v5/asset/coin/query-info", Ok("""
+            {"rows":[{"name":"USDT","coin":"USDT","remainAmount":"777","chains":[
+              {"chainType":"TRC20","confirmation":"20","withdrawFee":"1","depositMin":"0.01","withdrawMin":"2","chain":"TRX",
+               "chainDeposit":"1","chainWithdraw":"1","minAccuracy":"6","withdrawPercentageFee":"0","withdrawMax":"50000"},
+              {"chainType":"Arbitrum One","confirmation":"12","withdrawFee":"0.1","depositMin":"0.01","withdrawMin":"1","chain":"ARBI",
+               "chainDeposit":"1","chainWithdraw":"1","minAccuracy":"6","withdrawPercentageFee":"0","withdrawMax":"-1"},
+              {"chainType":"BSC (BEP20)","confirmation":"15","withdrawFee":"0.3","depositMin":"0.01","withdrawMin":"1","chain":"BSC",
+               "chainDeposit":"1","chainWithdraw":"1","minAccuracy":"8","withdrawPercentageFee":"0"}
+            ]}]}
+            """)));
+        var usdt = (await client.GetAssetNetworksAsync()).ToDictionary(n => n.NetworkId);
+
+        Assert.Equal(50000m, usdt["tron"].WithdrawMax);
+        // -1 is Bybit's word for "no limit".
+        Assert.Null(usdt["arbitrum"].WithdrawMax);
+        // The figure of the coin is one Bybit asks to ignore: it is not taken where the chain has none.
+        Assert.Null(usdt["bsc"].WithdrawMax);
+    }
+
+    [Fact]
     public async Task Lists_every_asset_and_network_with_limits()
     {
         var (client, http) = Create(new FakeHttp().On("/v5/asset/coin/query-info", CoinInfo));
@@ -376,6 +426,28 @@ public class BybitClientTests
         var req = Assert.Single(http.Requests);
         Assert.Equal("/v5/asset/coin/query-info", req.Uri.PathAndQuery);
         AssertSigned(req);
+    }
+
+    [Fact]
+    public async Task Every_network_of_an_asset_carries_what_the_exchange_puts_in_the_assets_name()
+    {
+        var (client, _) = Create(new FakeHttp().On("/v5/asset/coin/query-info", CoinInfo));
+        var networks = await client.GetAssetNetworksAsync();
+
+        // Bybit's examples repeat the code there. It is passed on as it is, and whoever shows names
+        // does not take a code for a name.
+        Assert.NotEmpty(networks);
+        Assert.All(networks, n => Assert.Equal(n.Asset, n.AssetName));
+        Assert.All(networks, n => Assert.Null(ExchangePay.Core.Catalog.NameBook.AssetNameOf(n)));
+
+        var (named, _) = Create(new FakeHttp().On("/v5/asset/coin/query-info", Ok("""
+            {"rows":[{"name":"Mantle  Token","coin":"MNT","chains":[
+              {"chainType":"Mantle Network","chain":"MANTLE","chainDeposit":"1","chainWithdraw":"1","withdrawFee":"0","withdrawPercentageFee":"0"}]}]}
+            """)));
+        var mnt = Assert.Single(await named.GetAssetNetworksAsync());
+        Assert.Equal("Mantle Token", mnt.AssetName);
+        Assert.Equal("Mantle Token", ExchangePay.Core.Catalog.NameBook.AssetNameOf(mnt));
+        Assert.Equal("Mantle Network", mnt.ChainName);
     }
 
     [Fact]

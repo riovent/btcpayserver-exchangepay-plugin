@@ -38,8 +38,10 @@ public class AccountData
     public string? WebhookToken { get; set; }
     /// <summary>The secret the merchant set for webhooks at the exchange, protected.</summary>
     public string? WebhookSecret { get; set; }
-    /// <summary>JSON list of <see cref="AssetNetwork"/>: what the account can be paid on.</summary>
-    public string? Catalogue { get; set; }
+    /// <summary>
+    /// When the account's assets and networks were last read whole from the exchange. The list itself is a
+    /// row of its own (<see cref="AccountCatalogueData"/>), so that reading an account does not read it.
+    /// </summary>
     public DateTimeOffset? CatalogueAt { get; set; }
     /// <summary>When the deposit history was last read successfully.</summary>
     public DateTimeOffset? LastReadAt { get; set; }
@@ -56,6 +58,8 @@ public class AccountData
     public bool MayWithdraw { get; set; }
     /// <summary>The merchant allowed this account to pay BTCPay payouts.</summary>
     public bool PayPayouts { get; set; }
+    /// <summary>The merchant lets payers pay with the exchange's gift cards, redeemed into this account. Off unless switched on.</summary>
+    public bool TakeGiftCards { get; set; }
     /// <summary>The asset this account sells for, when it differs from the store's. Null means the store's.</summary>
     public string? SettlementTarget { get; set; }
     /// <summary>
@@ -80,6 +84,23 @@ public class AccountData
     /// <see cref="AuthFailedAt"/> it never stops the account from receiving payments.
     /// </summary>
     public DateTimeOffset? MoneyKeyRefusedAt { get; set; }
+}
+
+/// <summary>
+/// What an exchange account can be paid on and can send on, as last read from the exchange: one row per
+/// account, in a table of its own. The list is long and is needed by few of those who read an account, so
+/// it is not a column of the account. The row goes with its account.
+/// </summary>
+public class AccountCatalogueData
+{
+    public string AccountId { get; set; } = null!;
+    /// <summary>JSON list of <see cref="AssetNetwork"/>.</summary>
+    public string Networks { get; set; } = null!;
+    /// <summary>
+    /// One higher with every write. Who keeps the read list in memory asks for this number only, and reads
+    /// the list again when it is no longer the one the kept list was read with.
+    /// </summary>
+    public long Stamp { get; set; }
 }
 
 /// <summary>A claim an invoice holds on an exchange account.</summary>
@@ -168,7 +189,19 @@ public class DepositData
     public DateTimeOffset Timestamp { get; set; }
     /// <summary>When this server first read the deposit. Set once.</summary>
     public DateTimeOffset FirstSeen { get; set; }
+    /// <summary>
+    /// When the exchange last returned the deposit. Exact while the deposit is new, changes or is not
+    /// finished; for a finished deposit nothing changes about, written once in a while only.
+    /// </summary>
     public DateTimeOffset LastSeen { get; set; }
+    /// <summary>
+    /// Since when this server knows the deposit in the credited state it has now (credited, or final) with
+    /// the amount it has now: the database's time, taken after the exchange's answer that first showed it
+    /// so. A balance the exchange was asked for after that time held whatever the deposit puts into it; of
+    /// a balance asked for before, nobody can say. Null while the exchange has not credited the deposit,
+    /// and for a deposit that was stored as it is before this time was kept.
+    /// </summary>
+    public DateTimeOffset? CreditedSeenAt { get; set; }
     /// <summary>Null until the attributor has looked at the deposit.</summary>
     public AttributionKind? Attribution { get; set; }
     public string? Reason { get; set; }
@@ -193,8 +226,25 @@ public class DepositData
     /// the ledger entry, so a deposit is never in a pool twice.
     /// </summary>
     public decimal? SettlementCounted { get; set; }
+    /// <summary>
+    /// True for money that is not known to be in the wallet deposits are credited to: a redeemed gift
+    /// card at an exchange that does not document that wallet. The settlement ledger never counts it,
+    /// because the ledger is held against the balance of that wallet; the merchant moves it on by hand.
+    /// </summary>
+    public bool OutsideLedger { get; set; }
 
     public bool HasOwner => InvoiceId is not null;
+
+    /// <summary>What the rules that decide whose a deposit is go by.</summary>
+    public DepositFacts ToFacts() => new()
+    {
+        AccountKey = AccountKey,
+        Asset = Asset,
+        NetworkId = NetworkId,
+        Amount = Amount,
+        Timestamp = Timestamp,
+        FirstSeen = FirstSeen
+    };
 }
 
 /// <summary>A deposit address read from an exchange, kept for a while to save API calls.</summary>

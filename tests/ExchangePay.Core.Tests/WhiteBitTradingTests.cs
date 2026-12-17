@@ -348,7 +348,9 @@ public class WhiteBitTradingTests
     [Theory]
     [InlineData("0.123456789012", "0.123456789012")]
     [InlineData("1250", "1250")]
-    [InlineData("0.10", "0.10")]
+    // Zeros at the end that change nothing are not part of the amount.
+    [InlineData("0.10", "0.1")]
+    [InlineData("1250.000000", "1250")]
     public async Task The_amount_of_a_sale_is_sent_as_given(string amount, string sent)
     {
         var (client, http) = Create(new FakeHttp().On(SellPath, Order("FILLED", "1", "1", "0", clientOrderId: "bpx7c2")));
@@ -1389,7 +1391,8 @@ public class WhiteBitTradingTests
         {
             WithdrawalId = "bpx1abc", State = WithdrawalState.Completed,
             TxId = "a275a514013e4e0f927fd0d1bed215e7f6f2c4c6ce762836fe135ec22529d886",
-            Fee = 1.5m, Amount = 150.5m, RawStatus = "3"
+            Fee = 1.5m, Amount = 150.5m, RawStatus = "3",
+            Asset = "USDT", Address = "TXdest", ClientId = "bpx1abc"
         }, status);
         var body = AssertSigned(Assert.Single(http.Requests), HistoryPath);
         Assert.Equal(["transactionMethod", "unique_id", "limit", "offset"], Parameters(body));

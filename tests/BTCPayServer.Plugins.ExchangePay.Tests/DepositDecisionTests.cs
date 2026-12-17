@@ -54,7 +54,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         await AssertWaitsAsync(host, "dep-1", "No invoice that is open or still watched has used this account for this asset.");
         Assert.Empty(host.Payments.Added);
 
-        var result = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1");
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1");
 
         Assert.True(result.Ok, result.Error);
         Assert.Equal("inv-1", result.Deposit!.InvoiceId);
@@ -87,7 +87,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         Assert.Contains("by hand", log.Message);
         Assert.False(log.Warning);
 
-        Assert.Empty(await host.Deposits.ListUnmatchedAsync(Store));
+        Assert.Empty(await host.DepositQueries.ListUnmatchedAsync(Store));
     }
 
     [Theory]
@@ -102,11 +102,11 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         host.OpenInvoice(Store, "inv-1");
         var deposit = await StrayAsync(host, account, state: state);
 
-        var result = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1");
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1");
 
         Assert.False(result.Ok);
         Assert.Contains(why, result.Error);
-        Assert.Equal(DepositService.WhyNotAssignable(deposit), result.Error);
+        Assert.Equal(DepositDecisions.WhyNotAssignable(deposit), result.Error);
         Assert.Equal(0, host.Payments.AddCalls);
         Assert.Empty(host.Payments.Logs);
         await AssertWaitsAsync(host, "dep-1");
@@ -119,13 +119,37 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         var account = await host.AddAccountAsync(Store);
         host.OpenInvoice(Store, "inv-1");
         var deposit = await StrayAsync(host, account, state: DepositState.Processing);
-        Assert.False((await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1")).Ok);
+        Assert.False((await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1")).Ok);
 
         await StrayAsync(host, account, state: DepositState.Settled);
-        var result = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1");
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1");
 
         Assert.True(result.Ok, result.Error);
         Assert.Equal(RecordedPaymentStatus.Settled, Assert.Single(host.Payments.Added).Status);
+    }
+
+    [Fact]
+    public async Task A_deposit_whose_amount_is_not_the_one_the_person_was_shown_is_not_credited()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await host.AddAccountAsync(Store);
+        host.OpenInvoice(Store, "inv-1");
+        var deposit = await StrayAsync(host, account);
+        // The exchange corrects the amount between the page that asked and the confirmation.
+        await using (var db = database.CreateContext())
+            Assert.Equal(1, await db.Deposits.Where(d => d.Id == deposit.Id).ExecuteUpdateAsync(s => s.SetProperty(d => d.Amount, 2500m)));
+
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1", 25m);
+
+        Assert.False(result.Ok);
+        Assert.Equal(DepositDecisions.AmountChangedText, result.Error);
+        Assert.Equal(0, host.Payments.AddCalls);
+        await AssertWaitsAsync(host, "dep-1");
+
+        // Decided on the amount as it is now, the deposit is credited with that amount.
+        var now = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1", 2500m);
+        Assert.True(now.Ok, now.Error);
+        Assert.Equal(2500m, Assert.Single(host.Payments.Added).Amount);
     }
 
     [Fact]
@@ -136,7 +160,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         host.OpenInvoice(Store, "inv-1");
         var deposit = await StrayAsync(host, account, amount: 0m);
 
-        var result = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1");
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1");
 
         Assert.False(result.Ok);
         Assert.Equal("The deposit has no amount.", result.Error);
@@ -152,9 +176,9 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         host.OpenInvoice(Store, "inv-eth", "ETH");
         var deposit = await StrayAsync(host, account);
 
-        var unknown = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-none");
-        var foreign = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-other");
-        var wrongAsset = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-eth");
+        var unknown = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-none");
+        var foreign = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-other");
+        var wrongAsset = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-eth");
 
         Assert.Equal("The invoice was not found in this store.", unknown.Error);
         Assert.Equal("The invoice was not found in this store.", foreign.Error);
@@ -172,12 +196,12 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         host.OpenInvoice(Store, "inv-1");
         var deposit = await StrayAsync(host, theirs);
 
-        var result = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1");
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1");
 
         Assert.Equal("The deposit was not found.", result.Error);
-        Assert.False(await host.Deposits.SetAsideAsync(Store, deposit.Id, true));
-        Assert.Null(await host.Deposits.GetAsync(Store, deposit.Id));
-        Assert.Empty(await host.Deposits.FindCandidatesAsync(Store, deposit));
+        Assert.False(await host.DepositDecisions.SetAsideAsync(Store, deposit.Id, true));
+        Assert.Null(await host.DepositQueries.GetAsync(Store, deposit.Id));
+        Assert.Empty(await host.DepositQueries.FindCandidatesAsync(Store, deposit));
         Assert.Equal(0, host.Payments.AddCalls);
         Assert.Null((await host.DepositAsync("dep-1")).SetAsideAt);
         await AssertWaitsAsync(host, "dep-1");
@@ -191,10 +215,10 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         host.OpenInvoice(Store, "inv-1");
         host.OpenInvoice(Store, "inv-2");
         var deposit = await StrayAsync(host, account);
-        Assert.True((await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1")).Ok);
+        Assert.True((await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1")).Ok);
 
-        var again = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-2");
-        var same = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1");
+        var again = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-2");
+        var same = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1");
 
         Assert.Equal("The deposit already belongs to invoice inv-1.", again.Error);
         Assert.Equal("The deposit already belongs to invoice inv-1.", same.Error);
@@ -218,7 +242,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         var deposit = await StrayAsync(host, account);
 
         var results = await Task.WhenAll(Enumerable.Range(1, 6)
-            .Select(i => Task.Run(() => host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-" + i))));
+            .Select(i => Task.Run(() => host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-" + i))));
 
         var won = Assert.Single(results, r => r.Ok);
         var payment = Assert.Single(host.Payments.Added);
@@ -236,7 +260,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         var deposit = await StrayAsync(host, account);
         host.Payments.UnavailableInvoices.Add("inv-1");
 
-        var result = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1");
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1");
 
         Assert.False(result.Ok);
         Assert.False(result.PaymentOwed);
@@ -244,11 +268,11 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         Assert.Empty(host.Payments.Added);
         Assert.Empty(host.Payments.Logs);
         await AssertWaitsAsync(host, "dep-1", WaitsAgain);
-        Assert.Single(await host.Deposits.ListUnmatchedAsync(Store));
+        Assert.Single(await host.DepositQueries.ListUnmatchedAsync(Store));
 
         // Nothing is left behind that would stop a second try.
         host.Payments.UnavailableInvoices.Clear();
-        Assert.True((await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1")).Ok);
+        Assert.True((await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1")).Ok);
         Assert.Equal("inv-1", Assert.Single(host.Payments.Added).InvoiceId);
     }
 
@@ -261,7 +285,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         var deposit = await StrayAsync(host, account);
         host.Payments.Failure = new InvalidOperationException("The database is not reachable.");
 
-        var result = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1");
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1");
 
         // An error is no answer: the invoice may have the payment. The deposit is the invoice's, and
         // its payment is owed.
@@ -275,7 +299,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         Assert.Equal(ByHand, row.Reason);
         Assert.Null(row.PaymentId);
         Assert.Empty(host.Payments.Payments);
-        Assert.Empty(await host.Deposits.ListUnmatchedAsync(Store));
+        Assert.Empty(await host.DepositQueries.ListUnmatchedAsync(Store));
         Assert.Equal(row.Id, Assert.Single(await host.Deposits.ListOwedAsync(host.Now.AddDays(-1))).Id);
 
         // Made up for like every payment that was never written, without a person and without the exchange.
@@ -310,7 +334,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         // BTCPay Server stores the payment, and the answer never arrives.
         host.Get<SteppedRecorder>().AfterAdd = (_, _) => throw new TimeoutException("The connection was lost.");
 
-        var result = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1");
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1");
 
         host.Get<SteppedRecorder>().AfterAdd = null;
         Assert.True(result.Ok, result.Error);
@@ -320,11 +344,11 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         Assert.Equal("inv-1", row.InvoiceId);
         Assert.Null(row.PaymentId);
         // The invoice has been paid with this deposit, so nobody credits it a second time or sets it aside.
-        Assert.Empty(await host.Deposits.ListUnmatchedAsync(Store));
-        var again = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-2");
+        Assert.Empty(await host.DepositQueries.ListUnmatchedAsync(Store));
+        var again = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-2");
         Assert.False(again.Ok);
         Assert.Equal("The deposit already belongs to invoice inv-1.", again.Error);
-        Assert.False(await host.Deposits.SetAsideAsync(Store, deposit.Id, true));
+        Assert.False(await host.DepositDecisions.SetAsideAsync(Store, deposit.Id, true));
 
         // The next try finds the payment under its id and notes it. Nothing is written twice.
         await host.WatchAsync();
@@ -350,7 +374,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         // The person closes the page at the moment the deposit has become the invoice's.
         stepped.AfterNextStatement(text => text.Contains("\"AssignedManually\"", StringComparison.Ordinal), () => request.CancelAsync());
 
-        var result = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1", request.Token);
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1", request.Token);
 
         Assert.True(request.IsCancellationRequested);
         Assert.True(result.Ok, result.Error);
@@ -382,7 +406,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
             Details = new ExchangePayPaymentDetails { DepositId = "dep-1" }
         });
 
-        var result = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1");
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1");
 
         Assert.False(result.Ok);
         Assert.Equal("A payment for this deposit already exists on another invoice.", result.Error);
@@ -404,7 +428,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         var deposit = await StrayAsync(host, account);
         await AssertWaitsAsync(host, "dep-1", "No invoice that is open or still watched has used this account for this asset.");
 
-        var result = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1");
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1");
 
         Assert.True(result.Ok, result.Error);
         var payment = Assert.Single(host.Payments.Added);
@@ -430,7 +454,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         await host.WatchAsync();
         await AssertWaitsAsync(host, "dep-1", "No open or recent invoice fits this deposit.");
 
-        var result = await host.Deposits.AssignDepositAsync(Store, (await host.DepositAsync("dep-1")).Id, "inv-2");
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, (await host.DepositAsync("dep-1")).Id, "inv-2");
 
         Assert.True(result.Ok, result.Error);
         var payment = Assert.Single(host.Payments.Added);
@@ -451,25 +475,25 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         var asideList = new DepositFilter { Owned = false, SetAside = true };
         var setAsideAt = host.Now;
 
-        Assert.True(await host.Deposits.SetAsideAsync(Store, deposit.Id, true));
+        Assert.True(await host.DepositDecisions.SetAsideAsync(Store, deposit.Id, true));
 
         Assert.Equal(setAsideAt, (await host.DepositAsync("dep-1")).SetAsideAt);
-        Assert.Empty(await host.Deposits.ListUnmatchedAsync(Store));
-        Assert.Equal(deposit.Id, Assert.Single(await host.Deposits.ListAsync(Store, asideList)).Id);
-        Assert.Equal(1, await host.Deposits.CountAsync(Store, asideList));
-        Assert.Equal(0, await host.Deposits.CountAsync(Store, new DepositFilter { Owned = false, SetAside = false }));
+        Assert.Empty(await host.DepositQueries.ListUnmatchedAsync(Store));
+        Assert.Equal(deposit.Id, Assert.Single(await host.DepositQueries.ListAsync(Store, asideList)).Id);
+        Assert.Equal(1, await host.DepositQueries.CountAsync(Store, asideList));
+        Assert.Equal(0, await host.DepositQueries.CountAsync(Store, new DepositFilter { Owned = false, SetAside = false }));
         Assert.Empty(host.Payments.Added);
 
         // Saying it twice keeps the first time.
         host.Advance(TimeSpan.FromHours(2));
-        Assert.True(await host.Deposits.SetAsideAsync(Store, deposit.Id, true));
+        Assert.True(await host.DepositDecisions.SetAsideAsync(Store, deposit.Id, true));
         Assert.Equal(setAsideAt, (await host.DepositAsync("dep-1")).SetAsideAt);
 
-        Assert.True(await host.Deposits.SetAsideAsync(Store, deposit.Id, false));
+        Assert.True(await host.DepositDecisions.SetAsideAsync(Store, deposit.Id, false));
 
         Assert.Null((await host.DepositAsync("dep-1")).SetAsideAt);
-        Assert.Equal(deposit.Id, Assert.Single(await host.Deposits.ListUnmatchedAsync(Store)).Id);
-        Assert.Empty(await host.Deposits.ListAsync(Store, asideList));
+        Assert.Equal(deposit.Id, Assert.Single(await host.DepositQueries.ListUnmatchedAsync(Store)).Id);
+        Assert.Empty(await host.DepositQueries.ListAsync(Store, asideList));
         await AssertWaitsAsync(host, "dep-1");
     }
 
@@ -485,10 +509,10 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         var deposit = await host.DepositAsync("dep-1");
         Assert.Equal("inv-1", deposit.InvoiceId);
 
-        Assert.False(await host.Deposits.SetAsideAsync(Store, deposit.Id, true));
+        Assert.False(await host.DepositDecisions.SetAsideAsync(Store, deposit.Id, true));
 
         Assert.Null((await host.DepositAsync("dep-1")).SetAsideAt);
-        Assert.False(await host.Deposits.SetAsideAsync(Store, "no-such-deposit", true));
+        Assert.False(await host.DepositDecisions.SetAsideAsync(Store, "no-such-deposit", true));
     }
 
     [Fact]
@@ -507,7 +531,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         Assert.Equal(AttributionKind.Ambiguous, deposit.Attribution);
         Assert.Null(deposit.InvoiceId);
 
-        Assert.True(await host.Deposits.SetAsideAsync(Store, deposit.Id, true));
+        Assert.True(await host.DepositDecisions.SetAsideAsync(Store, deposit.Id, true));
         // Now the exchange names the network. Without the person's word the deposit would go to the invoice on Tron.
         account.Exchange.Put(host.Deposit("dep-1", 25m, networkId: "tron", timestamp: deposit.Timestamp));
         host.Advance(TimeSpan.FromSeconds(15));
@@ -520,7 +544,7 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         Assert.Equal(AttributionKind.Ambiguous, aside.Attribution);
         Assert.Empty(host.Payments.Added);
 
-        Assert.True(await host.Deposits.SetAsideAsync(Store, deposit.Id, false));
+        Assert.True(await host.DepositDecisions.SetAsideAsync(Store, deposit.Id, false));
         host.Advance(TimeSpan.FromSeconds(15));
         await host.WatchAsync();
 
@@ -537,16 +561,16 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         var account = await host.AddAccountAsync(Store);
         host.OpenInvoice(Store, "inv-1");
         var deposit = await StrayAsync(host, account);
-        Assert.True(await host.Deposits.SetAsideAsync(Store, deposit.Id, true));
+        Assert.True(await host.DepositDecisions.SetAsideAsync(Store, deposit.Id, true));
 
-        var result = await host.Deposits.AssignDepositAsync(Store, deposit.Id, "inv-1");
+        var result = await host.DepositDecisions.AssignDepositAsync(Store, deposit.Id, "inv-1");
 
         Assert.True(result.Ok, result.Error);
         var row = await host.DepositAsync("dep-1");
         Assert.Null(row.SetAsideAt);
         Assert.Equal("inv-1", row.InvoiceId);
-        Assert.Equal(0, await host.Deposits.CountAsync(Store, new DepositFilter { Owned = false, SetAside = true }));
-        Assert.Equal(1, await host.Deposits.CountAsync(Store, new DepositFilter { Owned = true }));
+        Assert.Equal(0, await host.DepositQueries.CountAsync(Store, new DepositFilter { Owned = false, SetAside = true }));
+        Assert.Equal(1, await host.DepositQueries.CountAsync(Store, new DepositFilter { Owned = true }));
     }
 
     // ---- The invoices that are suggested ------------------------------------------------------------
@@ -582,14 +606,14 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         var deposit = await StrayAsync(host, account);
         Assert.Null(deposit.InvoiceId);
 
-        var candidates = await host.Deposits.FindCandidatesAsync(Store, deposit);
+        var candidates = await host.DepositQueries.FindCandidatesAsync(Store, deposit);
 
         Assert.Equal(["inv-b", "inv-a"], candidates.Select(r => r.InvoiceId).ToArray());
         Assert.All(candidates, r => Assert.Equal(account.AccountKey, r.AccountKey));
-        Assert.Equal("inv-b", Assert.Single(await host.Deposits.FindCandidatesAsync(Store, deposit, take: 1)).InvoiceId);
-        Assert.Equal(["USDC", "USDT"], (await host.Deposits.ReservedAssetsAsync(Store)).ToArray());
-        Assert.Equal(["USDT"], (await host.Deposits.ReservedAssetsAsync(Other)).ToArray());
-        Assert.Empty(await host.Deposits.ReservedAssetsAsync("store-without-invoices"));
+        Assert.Equal("inv-b", Assert.Single(await host.DepositQueries.FindCandidatesAsync(Store, deposit, take: 1)).InvoiceId);
+        Assert.Equal(["USDC", "USDT"], (await host.DepositQueries.ReservedAssetsAsync(Store)).ToArray());
+        Assert.Equal(["USDT"], (await host.DepositQueries.ReservedAssetsAsync(Other)).ToArray());
+        Assert.Empty(await host.DepositQueries.ReservedAssetsAsync("store-without-invoices"));
     }
 
     [Fact]
@@ -601,6 +625,6 @@ public sealed class DepositDecisionTests(TestDatabase database) : IClassFixture<
         host.Advance(TimeSpan.FromMinutes(10));
         await host.ReserveAsync(Store, "inv-later");
 
-        Assert.Empty(await host.Deposits.FindCandidatesAsync(Store, deposit));
+        Assert.Empty(await host.DepositQueries.FindCandidatesAsync(Store, deposit));
     }
 }

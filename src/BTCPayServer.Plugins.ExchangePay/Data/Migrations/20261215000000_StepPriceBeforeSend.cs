@@ -1,4 +1,3 @@
-using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 
 #nullable disable
@@ -10,8 +9,6 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
     /// the sale got can be compared with it afterwards. It only adds a column that
     /// may be empty.
     /// </summary>
-    [DbContext(typeof(ExchangePayDbContext))]
-    [Migration("20261215000000_StepPriceBeforeSend")]
     public partial class StepPriceBeforeSend : Migration
     {
         /// <inheritdoc />
@@ -23,6 +20,15 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
                 table: "SettlementSteps",
                 type: "numeric",
                 nullable: true);
+        }
+
+        /// <inheritdoc />
+        protected override void Down(MigrationBuilder migrationBuilder)
+        {
+            migrationBuilder.DropColumn(
+                name: "PriceBeforeSend",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "SettlementSteps");
         }
     }
 }

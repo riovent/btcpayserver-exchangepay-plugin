@@ -1,5 +1,6 @@
 using System.Globalization;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
+using ExchangePay.Core;
 using ExchangePay.Core.Reservations;
 
 namespace BTCPayServer.Plugins.ExchangePay.Models;
@@ -18,6 +19,11 @@ public sealed class StoreSettingsInput
     public string? MaxReservationsPerInvoice { get; set; }
     public string? MaxAmountSlots { get; set; }
     public string? PollSeconds { get; set; }
+    // The four below came later. A form that does not send one keeps what is stored for it.
+    public string? PushedPollSeconds { get; set; }
+    public string? LatePollSeconds { get; set; }
+    public string? CatalogueMaxAgeMinutes { get; set; }
+    public string? AddressMaxAgeMinutes { get; set; }
 
     public static StoreSettingsInput From(ExchangePayStoreSettings settings) => new()
     {
@@ -28,7 +34,11 @@ public sealed class StoreSettingsInput
         PaidCooldownMinutes = Text(settings.PaidCooldownMinutes),
         MaxReservationsPerInvoice = Text(settings.MaxReservationsPerInvoice),
         MaxAmountSlots = Text(settings.MaxAmountSlots),
-        PollSeconds = Text(settings.PollSeconds)
+        PollSeconds = Text(settings.PollSeconds),
+        PushedPollSeconds = Text(settings.PushedPollSeconds),
+        LatePollSeconds = Text(settings.LatePollSeconds),
+        CatalogueMaxAgeMinutes = Text(settings.CatalogueMaxAgeMinutes),
+        AddressMaxAgeMinutes = Text(settings.AddressMaxAgeMinutes)
     };
 
     /// <summary>
@@ -56,6 +66,14 @@ public sealed class StoreSettingsInput
         settings.MaxReservationsPerInvoice = Number(MaxReservationsPerInvoice, "the number of choices per invoice", errors) ?? settings.MaxReservationsPerInvoice;
         settings.MaxAmountSlots = Number(MaxAmountSlots, "the number of invoices per account", errors) ?? settings.MaxAmountSlots;
         settings.PollSeconds = Number(PollSeconds, "the time between two reads", errors) ?? settings.PollSeconds;
+        if (PushedPollSeconds is not null)
+            settings.PushedPollSeconds = Number(PushedPollSeconds, "the time between two reads while the exchange reports deposits by itself", errors) ?? settings.PushedPollSeconds;
+        if (LatePollSeconds is not null)
+            settings.LatePollSeconds = Number(LatePollSeconds, "the time between two reads for late payments", errors) ?? settings.LatePollSeconds;
+        if (CatalogueMaxAgeMinutes is not null)
+            settings.CatalogueMaxAgeMinutes = Number(CatalogueMaxAgeMinutes, "the time after which assets and networks are read again", errors) ?? settings.CatalogueMaxAgeMinutes;
+        if (AddressMaxAgeMinutes is not null)
+            settings.AddressMaxAgeMinutes = Number(AddressMaxAgeMinutes, "the time after which a deposit address is asked for again", errors) ?? settings.AddressMaxAgeMinutes;
         return errors;
     }
 
@@ -98,6 +116,18 @@ public sealed class StoreSettingsViewModel
     public int MaxSlotLimit => ExchangePayStoreSettings.MaxSlotLimit;
     public int MinPollSeconds => ExchangePayStoreSettings.MinPollSeconds;
     public int MaxPollSeconds => ExchangePayStoreSettings.MaxPollSeconds;
+    public int MinPushedPollSeconds => ExchangePayStoreSettings.MinPushedPollSeconds;
+    public int MaxPushedPollSeconds => ExchangePayStoreSettings.MaxPushedPollSeconds;
+    public int MinLatePollSeconds => ExchangePayStoreSettings.MinLatePollSeconds;
+    public int MaxLatePollSeconds => ExchangePayStoreSettings.MaxLatePollSeconds;
+    public int MinCatalogueMaxAgeMinutes => ExchangePayStoreSettings.MinCatalogueMaxAgeMinutes;
+    public int MaxCatalogueMaxAgeMinutes => ExchangePayStoreSettings.MaxCatalogueMaxAgeMinutes;
+    public int MaxAddressMaxAgeMinutes => ExchangePayStoreSettings.MaxAddressMaxAgeMinutes;
+
+    /// <summary>How many exchanges have values of their own in this store.</summary>
+    public int ExchangesWithOwnValues { get; init; }
+    /// <summary>How many of the store's accounts have values of their own.</summary>
+    public int AccountsWithOwnValues { get; init; }
 }
 
 /// <summary>
@@ -135,15 +165,15 @@ public sealed class SettlementSettingsInput
         TargetAsset = settings.TargetAsset,
         Trigger = settings.Trigger.ToString(),
         IntervalMinutes = settings.IntervalMinutes.ToString(CultureInfo.InvariantCulture),
-        MinSaleValue = Plain(settings.MinSaleValue),
-        MaxSaleValue = Plain(settings.MaxSaleValue),
-        MaxSaleValuePerDay = Plain(settings.MaxSaleValuePerDay),
-        MaxPriceGapPercent = Plain(settings.MaxPriceGapPercent),
+        MinSaleValue = Digits.Plain(settings.MinSaleValue),
+        MaxSaleValue = Digits.Plain(settings.MaxSaleValue),
+        MaxSaleValuePerDay = Digits.Plain(settings.MaxSaleValuePerDay),
+        MaxPriceGapPercent = Digits.Plain(settings.MaxPriceGapPercent),
         ForwardingShown = true,
         Forward = settings.Forward,
         MainAccountId = settings.MainAccountId,
-        ForwardMinAmount = Plain(settings.ForwardMinAmount),
-        ForwardMaxFeePercent = Plain(settings.ForwardMaxFeePercent),
+        ForwardMinAmount = Digits.Plain(settings.ForwardMinAmount),
+        ForwardMaxFeePercent = Digits.Plain(settings.ForwardMaxFeePercent),
         ForwardApproval = settings.ForwardApproval == global::BTCPayServer.Plugins.ExchangePay.Configuration.ForwardApproval.Manual,
         ConfirmAddresses = settings.ConfirmsAddresses,
         ForwardUnconverted = settings.ForwardUnconverted
@@ -217,8 +247,6 @@ public sealed class SettlementSettingsInput
             return nameof(Trigger);
         return nameof(Enabled);
     }
-
-    private static string Plain(decimal value) => value.ToString("0.############################", CultureInfo.InvariantCulture);
 
     private static decimal? Amount(string? text, string field, string what, List<(string, string)> errors)
     {

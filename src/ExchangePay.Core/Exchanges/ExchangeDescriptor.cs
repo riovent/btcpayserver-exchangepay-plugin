@@ -31,6 +31,45 @@ public enum WithdrawFeeMode
     FromAmount
 }
 
+/// <summary>How many wrong entries within how long make the exchange stop taking entries from the account.</summary>
+public sealed record GiftCardLockOut(int WrongEntries, TimeSpan Within);
+
+/// <summary>What an exchange calls its prepaid codes and what its API tells about one.</summary>
+public sealed record GiftCardSupport
+{
+    /// <summary>The exchange's own name for the product, as a person who holds one knows it.</summary>
+    public required string ProductName { get; init; }
+    /// <summary>What the exchange calls the secret that redeems.</summary>
+    public required string CodeLabel { get; init; }
+    /// <summary>
+    /// What the exchange calls the number of a card, where its API reads by that number what the card
+    /// holds without redeeming it. Null where there is no such read: what a code holds is then known only
+    /// once it was redeemed.
+    /// </summary>
+    public string? NumberLabel { get; init; }
+    /// <summary>True when whoever made a code can have put a passphrase on it, which then has to come with the code.</summary>
+    public bool TakesPassphrase { get; init; }
+    /// <summary>True when the API lists what the account redeemed, so that a redemption whose answer was lost can be looked up by its code.</summary>
+    public bool ListsRedemptions { get; init; }
+    /// <summary>
+    /// True only when the exchange documents that what a redeemed code holds is credited to the wallet its
+    /// deposits are credited to. Only then can the money be counted and moved on together with deposits.
+    /// False where the documentation names another wallet, names two, or names none.
+    /// </summary>
+    public bool CreditedWithDeposits { get; init; }
+    /// <summary>After how many wrong codes the exchange stops redeeming for the account. Null where it documents no such stop.</summary>
+    public GiftCardLockOut? WrongCodes { get; init; }
+    /// <summary>After how many wrong numbers the exchange stops reading by number for the account. Null where it documents no such stop.</summary>
+    public GiftCardLockOut? WrongNumbers { get; init; }
+    /// <summary>
+    /// What a merchant has to know before taking these as payment: what the exchange's terms say about it,
+    /// and what the exchange's documentation leaves open. Shown beside the switch, in full.
+    /// </summary>
+    public IReadOnlyList<string> MerchantNotes { get; init; } = [];
+    /// <summary>What the key and the account need for redeeming. Shown where an account is allowed to take these.</summary>
+    public IReadOnlyList<string> KeyHints { get; init; } = [];
+}
+
 /// <summary>Static facts about an exchange and the way to build its clients.</summary>
 public sealed record ExchangeDescriptor
 {
@@ -42,6 +81,19 @@ public sealed record ExchangeDescriptor
     public required IReadOnlyList<ExchangeRegion> Regions { get; init; }
     /// <summary>True when the API needs a passphrase besides key and secret.</summary>
     public bool RequiresPassphrase { get; init; }
+    /// <summary>
+    /// True when the exchange offers an account different markets by the country of its holder and its
+    /// API does not tell the country: whoever sets the account up is then asked for it, and it reaches
+    /// the client as <see cref="ExchangeConnectionOptions.Country"/>. The country stays optional: without
+    /// one the account trades only on the markets every account of the exchange may trade on.
+    /// </summary>
+    public bool WantsCountry { get; init; }
+    /// <summary>
+    /// True when the exchange may ask the holder of an account for a second factor before it carries out
+    /// a sale that was ordered through its API. Such a sale waits for a person, so whoever lets an
+    /// account sell is told before.
+    /// </summary>
+    public bool SecondFactorMayBeAsked { get; init; }
     /// <summary>
     /// True only when every deposit record carries its network, internal transfers included. Only then can
     /// two invoices share one account and asset on different networks.
@@ -57,6 +109,13 @@ public sealed record ExchangeDescriptor
     /// would make a withdrawal wrong by the fee.
     /// </summary>
     public WithdrawFeeMode WithdrawFeeMode { get; init; }
+    /// <summary>
+    /// Says why a withdrawal to an address, with the memo given or with none, cannot be asked of the exchange
+    /// without doubt about where it goes, or null when it can. Not set for an exchange whose API takes the
+    /// address and the memo apart: every pair of them can be asked of it. Whoever plans a withdrawal asks
+    /// this before anything is written; the exchange's client refuses the same pairs before a request leaves.
+    /// </summary>
+    public Func<string, string?, string?>? WithdrawalDestinationProblem { get; init; }
     /// <summary>Name of the id a customer of the same exchange can pay to without a blockchain transfer (UID, e-mail...).</summary>
     public string? InternalTransferIdLabel { get; init; }
     /// <summary>
@@ -91,6 +150,11 @@ public sealed record ExchangeDescriptor
     /// catalogue of such an exchange.
     /// </summary>
     public bool WithdrawPrecisionByAsset { get; init; }
+    /// <summary>
+    /// Set only where the exchange's API redeems a prepaid code into the account of the key: what the
+    /// exchange calls such a code and what its API tells about one. Null for every other exchange.
+    /// </summary>
+    public GiftCardSupport? GiftCards { get; init; }
     /// <summary>Maps the exchange's network codes to canonical network ids.</summary>
     public required ChainMap Chains { get; init; }
 

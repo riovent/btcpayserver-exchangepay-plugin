@@ -21,11 +21,16 @@ public static class NetworkOptions
     /// The networks at least one account takes deposits on for the asset, limited to what the asset's
     /// configuration allows. Well-known networks come first, in the catalog's order.
     /// </summary>
+    /// <param name="names">
+    /// The store's names (<see cref="StoreNames"/>). Without them a network is called what the plugin's own
+    /// list calls it, and what its exchange calls it where the list does not know it.
+    /// </param>
     public static IReadOnlyList<PromptNetwork> List(
-        IEnumerable<IReadOnlyList<AssetNetwork>> catalogues, string asset, ExchangePayAssetConfig config)
+        IEnumerable<IReadOnlyList<AssetNetwork>> catalogues, string asset, ExchangePayAssetConfig config, NameBook? names = null)
     {
         ArgumentNullException.ThrowIfNull(catalogues);
         ArgumentNullException.ThrowIfNull(config);
+        names ??= NameBook.BuiltIn;
         var result = new Dictionary<string, PromptNetwork>(StringComparer.Ordinal);
         var memoKnown = new HashSet<string>(StringComparer.Ordinal);
         foreach (var catalogue in catalogues)
@@ -39,7 +44,7 @@ public static class NetworkOptions
                     option = new PromptNetwork
                     {
                         Id = entry.NetworkId,
-                        Name = NetworkCatalog.DisplayName(entry.NetworkId, entry.ChainName ?? entry.Chain)
+                        Name = names.Network(entry.NetworkId, entry.ChainName ?? entry.Chain)
                     };
                     result.Add(entry.NetworkId, option);
                 }
@@ -53,8 +58,10 @@ public static class NetworkOptions
                 }
             }
         }
+        // An exchange that says whether a memo is needed is believed. Where none says, the store's owner
+        // does, and the plugin's own list where the owner said nothing.
         foreach (var option in result.Values.Where(o => !memoKnown.Contains(o.Id)))
-            option.MemoRequired = NetworkCatalog.Find(option.Id)?.HasMemo ?? false;
+            option.MemoRequired = names.MemoWhenExchangeIsSilent(option.Id);
         return result.Values
             .OrderBy(o => CatalogOrder.GetValueOrDefault(o.Id, int.MaxValue))
             .ThenBy(o => o.Name, StringComparer.OrdinalIgnoreCase)
@@ -66,9 +73,21 @@ public static class NetworkOptions
     public static AssetNetwork? Find(IReadOnlyList<AssetNetwork> catalogue, string asset, string networkId) =>
         catalogue.FirstOrDefault(n => Offers(n, asset) && string.Equals(n.NetworkId, networkId, StringComparison.Ordinal));
 
+    /// <summary>
+    /// True when a payer could be given an address from the entry: the exchange takes deposits on it, it
+    /// names its network, and the network is not Lightning. The one rule for the checkout and for the pages
+    /// that say what the checkout would do.
+    /// </summary>
+    public static bool CanBeOffered(AssetNetwork entry) =>
+        entry.DepositEnabled && NamesItsNetwork(entry) && !IsLightning(entry);
+
+    /// <summary>True when the entry has both the network's id and the exchange's own code for it: without them no address can be asked for.</summary>
+    public static bool NamesItsNetwork(AssetNetwork entry) =>
+        !string.IsNullOrEmpty(entry.NetworkId) && !string.IsNullOrEmpty(entry.Chain);
+
+    public static bool IsLightning(AssetNetwork entry) =>
+        string.Equals(entry.NetworkId, LightningNetworkId, StringComparison.Ordinal);
+
     private static bool Offers(AssetNetwork entry, string asset) =>
-        entry.DepositEnabled &&
-        string.Equals(entry.Asset, asset, StringComparison.OrdinalIgnoreCase) &&
-        !string.IsNullOrEmpty(entry.NetworkId) && !string.IsNullOrEmpty(entry.Chain) &&
-        !string.Equals(entry.NetworkId, LightningNetworkId, StringComparison.Ordinal);
+        CanBeOffered(entry) && string.Equals(entry.Asset, asset, StringComparison.OrdinalIgnoreCase);
 }

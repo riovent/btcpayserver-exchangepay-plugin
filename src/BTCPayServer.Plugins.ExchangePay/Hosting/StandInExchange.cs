@@ -37,7 +37,7 @@ public sealed record StandInExchange(ExchangeDescriptor Exchange, Uri RestBase)
         ArgumentNullException.ThrowIfNull(value);
         var parts = value.Split('=', 2, StringSplitOptions.TrimEntries);
         if (parts.Length != 2 || parts[0].Length == 0 || parts[1].Length == 0)
-            throw new FormatException("It has to name an exchange and an address, as in bitstamp=https://127.0.0.1:23443/api/v2/.");
+            throw new FormatException($"It has to name an exchange and an address, as in {ExchangeRegistry.All[0].Id}=https://127.0.0.1:23443/.");
         var exchange = ExchangeRegistry.Find(parts[0])
                        ?? throw new FormatException($"'{parts[0]}' is not an exchange this version knows.");
         if (!Uri.TryCreate(parts[1], UriKind.Absolute, out var address))

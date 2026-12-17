@@ -80,6 +80,40 @@ public sealed class QueryPlanTests(QueryPlanTests.Database database) : IClassFix
     }
 
     [Fact]
+    public async Task Whose_reading_times_hold_for_an_account_is_asked_of_the_claims_that_are_held_or_can_still_be_paid_late()
+    {
+        var plans = (await RecordedAsync()).Periodic;
+
+        // Each store, exchange and account can have reading times of its own, so the watcher asks which
+        // stores and accounts stand behind an exchange account: every two seconds, like its look for claims.
+        var holders = Assert.Single(plans, p => p.Touches("Reservations") && p.Statement.Text.Contains("SELECT DISTINCT") &&
+                                                p.Statement.Text.Contains("\"AccountId\""));
+        Assert.False(holders.ReadsAllOf("Reservations"), holders.ToString());
+        // The claims whose late window is open come from the index over the windows; the held ones from
+        // an index that holds only those.
+        Assert.True(holders.Uses("IX_Reservations_LateUntil"), holders.ToString());
+        Assert.Contains(holders.Steps, step => step.Index is { } index && index != "IX_Reservations_LateUntil");
+    }
+
+    [Fact]
+    public async Task The_claims_that_are_due_come_from_the_index_over_the_release_times_of_held_claims_page_after_page()
+    {
+        var plans = (await RecordedAsync()).Periodic;
+
+        var pages = plans.Where(p => p.Touches("Reservations") && p.Statement.Text.Contains("\"ReleaseAt\" <=") &&
+                                     p.Statement.Text.Contains("LIMIT")).ToArray();
+        // The first page of the releaser's run, the first page of the run that ends the start-up check,
+        // and a page that follows another.
+        Assert.Equal(3, pages.Length);
+        Assert.Single(pages, p => p.Statement.Text.Contains("\"ReleaseAt\" >="));
+        Assert.All(pages, page =>
+        {
+            Assert.True(page.Uses("IX_Reservations_ReleaseAt"), page.ToString());
+            Assert.False(page.ReadsAllOf("Reservations"), page.ToString());
+        });
+    }
+
+    [Fact]
     public async Task The_list_of_unfinished_deposits_comes_from_the_index_that_holds_only_those()
     {
         var plans = (await RecordedAsync()).Periodic;
@@ -121,6 +155,18 @@ public sealed class QueryPlanTests(QueryPlanTests.Database database) : IClassFix
 
         var candidates = Assert.Single(plans, p => p.Touches("Reservations") && p.Statement.Text.Contains("\"ReleasedAt\" IS NULL"));
         Assert.True(candidates.Uses("IX_Reservations_AccountKey_ReleasedAt"), candidates.ToString());
+    }
+
+    [Fact]
+    public async Task Whether_another_key_of_the_account_credited_a_deposit_is_a_look_into_the_index_of_the_exchanges_ids()
+    {
+        var plans = (await RecordedAsync()).Periodic;
+
+        // The read returned a deposit nobody owns: before anything is decided about it, the rows of the
+        // same deposit under other account keys are asked for (DepositService.OwnedTwins).
+        var twins = Assert.Single(plans, p => p.Touches("Deposits") && p.Statement.Text.Contains("\"AccountKey\" <>", StringComparison.Ordinal));
+        Assert.True(twins.Uses("IX_Deposits_DepositId"), twins.ToString());
+        Assert.False(twins.ReadsAllOf("Deposits"), twins.ToString());
     }
 
     [Fact]
@@ -423,7 +469,7 @@ public sealed class QueryPlanTests(QueryPlanTests.Database database) : IClassFix
                 Assert.All(searches, search =>
                 {
                     Assert.True(search.Uses("IX_Deposits_InvoiceId"), $"{list} by {by}: " + search);
-                    Assert.True(search.Uses("IX_Deposits_AccountKey_DepositId"), $"{list} by {by}: " + search);
+                    Assert.True(search.Uses("IX_Deposits_DepositId"), $"{list} by {by}: " + search);
                     Assert.False(search.ReadsAllOf("Deposits"), $"{list} by {by}: " + search);
                     Assert.DoesNotContain(search.Steps, s => s.Index == "IX_Deposits_FirstSeen");
                 });
@@ -485,13 +531,13 @@ public sealed class QueryPlanTests(QueryPlanTests.Database database) : IClassFix
             await work();
             return await recording.PlansAsync();
         }
-        UIExchangePayDepositsController DepositsPage() => Pages.Arm(new UIExchangePayDepositsController(host.Deposits, host.Accounts,
-            host.Reader, host.Invoices, host.Assets, host.Time, new PlainLocalizer()), Store);
+        UIExchangePayDepositsController DepositsPage() => Pages.Arm(new UIExchangePayDepositsController(host.DepositQueries, host.DepositDecisions, host.Accounts,
+            host.Reader, host.Invoices, host.Assets, host.Time, host.Names, new PlainLocalizer()), Store);
 
         var overview = await SentByAsync(async () => Pages.Model<OverviewViewModel>(
             await Pages.Arm(new UIExchangePayOverviewController(host.Overview, host.Accounts, host.Settings, host.RateCheck, host.Assets,
                 ExchangePayDefaultRules.Build(host.Assets.All, []), ExchangePayDefaultRules.Others.None,
-                host.Logs.For<UIExchangePayOverviewController>(), new PlainLocalizer()), Store).Overview()));
+                host.Logs.For<UIExchangePayOverviewController>(), host.Names, new PlainLocalizer()), Store).Overview()));
         var settings = await SentByAsync(async () => Assert.Equal(1, Pages.Model<StoreSettingsViewModel>(
             await Pages.Arm(new UIExchangePaySettingsController(host.Settings, host.Accounts, host.Reservations, host.Get<SettlementLedger>(),
                 host.Assets, new PlainLocalizer()), Store).Settings()).WaitingInvoices));
@@ -539,11 +585,13 @@ public sealed class QueryPlanTests(QueryPlanTests.Database database) : IClassFix
         Assert.Empty(await host.Get<SettlementLedger>().SaveSettingsAsync(Store, new SettlementSettings { Enabled = true }, "user-plans"));
 
         // Long enough that every read and every look is due again; the invoice is still open.
-        host.Advance(DepositWatcher.FollowInterval + TimeSpan.FromSeconds(1));
+        host.Advance(DepositFollowPolicy.FollowInterval + TimeSpan.FromSeconds(1));
         var periodic = await SentByAsync(async () =>
         {
             Assert.Equal(1, await host.WatchAsync());
             await host.Releaser.RunAsync();
+            // A run that finds more due than it reads at a time asks for the page after the last claim it read.
+            await host.Reservations.GetDueAsync(new DuePosition(host.Now.AddDays(-1), "the-claim-before"), ReservationReleaser.PageSize);
             await host.PushHub.SyncAsync();
             await host.Refresher.RunOnceAsync();
             await host.Reconciler.RunAsync();

@@ -343,7 +343,8 @@ public class KrakenTradingTests
         Assert.Equal("https://api.kraken.com/0/private/AddOrder", request.Uri.ToString());
         Assert.Equal("market", Field(request, "ordertype"));
         Assert.Equal("sell", Field(request, "type"));
-        Assert.Equal("0.25000000", Field(request, "volume"));
+        // The amount itself, without the zeros it was written with.
+        Assert.Equal("0.25", Field(request, "volume"));
         Assert.Equal("XBTUSD", Field(request, "pair"));
         // The fee comes out of the proceeds, so the whole amount can be sold.
         Assert.Equal("fciq", Field(request, "oflags"));

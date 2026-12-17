@@ -29,24 +29,6 @@ public sealed class PushClientFactory(IHttpClientFactory httpClientFactory, Time
     }
 }
 
-/// <summary>Where the push connection of an exchange account stands.</summary>
-public enum PushPhase
-{
-    /// <summary>No invoice waits on the account, so no connection is kept.</summary>
-    NotNeeded,
-    /// <summary>A client runs. Whether it is connected right now is <see cref="PushState.IsConnected"/>.</summary>
-    Running,
-    /// <summary>The last client gave up; the next one is started at <see cref="PushSnapshot.NextStart"/> at the earliest.</summary>
-    Paused,
-    /// <summary>An invoice waits on the account, but no client could be built for it.</summary>
-    Unavailable
-}
-
-/// <summary>What a page may know about an account's push connection: no text, no address, no key.</summary>
-/// <param name="EndedInARow">How many clients in a row gave up without a working connection in between.</param>
-/// <param name="NextStart">With <see cref="PushPhase.Paused"/>: when a new client is started at the earliest. Null until that is decided.</param>
-public sealed record PushSnapshot(PushPhase Phase, int EndedInARow, DateTimeOffset? NextStart);
-
 /// <summary>
 /// Keeps a push connection open for every exchange account an invoice is waiting on, where the exchange has
 /// one. A push only makes the watcher read sooner: the deposit history stays the source of truth.
@@ -56,13 +38,11 @@ public sealed class PushHub(
     ExchangeClientProvider clients,
     IPushClientFactory factory,
     PushState state,
-    DepositWatcher watcher,
+    IDepositReadRequests reads,
     TimeProvider time,
-    ILogger<PushHub> logger) : BackgroundService
+    ILogger<PushHub> logger) : BackgroundService, IPushConnections
 {
     public static readonly TimeSpan SyncInterval = TimeSpan.FromSeconds(5);
-    /// <summary>The history can lag the push, so a second read follows the first.</summary>
-    public static readonly TimeSpan FollowUpDelay = TimeSpan.FromSeconds(5);
     /// <summary>
     /// How long a client that gave up stays away before a new one is started. A client reconnects by itself,
     /// so one that ends has a fault a fresh start may not cure: every further end in a row doubles the wait,
@@ -107,6 +87,10 @@ public sealed class PushHub(
                 return _running.Where(r => r.Value.Client is not null).Select(r => r.Key).ToArray();
         }
     }
+
+    public bool IsConnected(string accountKey) => state.IsConnected(accountKey);
+
+    public string? LastError(string accountKey) => state.LastError(accountKey);
 
     /// <summary>Where the push connection of an account stands right now. Read-only: asking changes nothing.</summary>
     public PushSnapshot Snapshot(string accountKey)
@@ -376,10 +360,10 @@ public sealed class PushHub(
             _gaveUp.Remove(accountKey);
             state.Working(accountKey);
         }
-        watcher.RequestRead(accountKey, TimeSpan.Zero);
+        reads.RequestRead(accountKey, TimeSpan.Zero);
         // After a reconnect one read catches up; after a message the history may not show the deposit yet.
         if (!hint.Resync)
-            watcher.RequestRead(accountKey, FollowUpDelay);
+            reads.RequestRead(accountKey, DepositFollowPolicy.FollowUpDelay);
         return ValueTask.CompletedTask;
     }
 

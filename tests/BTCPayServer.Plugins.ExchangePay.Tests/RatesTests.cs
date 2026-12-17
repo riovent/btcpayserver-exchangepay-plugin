@@ -897,6 +897,48 @@ public sealed class RatesTests
     }
 
     [Fact]
+    public async Task An_exchange_whose_answer_is_too_large_is_left_out_and_the_log_says_that_it_was()
+    {
+        var logs = new CapturedLogs();
+        var big = new FakeTickers("big")
+        {
+            // What the HTTP client makes of an answer above its limit.
+            Error = new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded,
+                "Cannot write more bytes to the buffer than the configured maximum buffer size: 16777216.")
+        };
+        var provider = Median(NewCache(), logs, big, new FakeTickers("one", new Ticker("ETH", "USDT", 2000m, 2001m)));
+
+        var rates = await provider.GetRatesAsync(Cancel);
+
+        Assert.Equal(2000m, Assert.Single(rates).BidAsk.Bid);
+        // The exchange was reached, so the line does not say that it could not be.
+        var line = Assert.Single(logs.Of<CombinedRateProvider>());
+        Assert.Equal(LogLevel.Debug, line.Level);
+        Assert.Equal("Prices of Big are left out of the median: Big's answer to the price request is larger than " +
+                     "this server takes, so it was not read.", line.Message);
+    }
+
+    [Fact]
+    public async Task An_answer_above_the_limit_is_a_failed_download_that_says_so_and_is_not_kept()
+    {
+        var cache = NewCache();
+        var source = new FakeTickers("binance", new Ticker("ETH", "USDT", 2000m, 2000m))
+        {
+            Error = new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded,
+                "Cannot write more bytes to the buffer than the configured maximum buffer size: 16777216.")
+        };
+
+        var failure = await Assert.ThrowsAsync<PriceAnswerTooLargeException>(() => cache.GetAsync(source, Cancel));
+
+        Assert.Equal("Binance's answer to the price request is larger than this server takes, so it was not read.", failure.Message);
+        Assert.Same(source.Error, failure.InnerException);
+        // Like any failure it is not kept: the exchange is asked again the next time.
+        source.Error = null;
+        Assert.Equal(2000m, (await cache.GetAsync(source, Cancel)).Single().Bid);
+        Assert.Equal(2, source.Calls);
+    }
+
+    [Fact]
     public async Task An_exchange_that_failed_is_asked_again_the_next_time()
     {
         var time = new FixedTime(Start);

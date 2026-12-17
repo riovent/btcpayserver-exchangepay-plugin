@@ -46,6 +46,7 @@ public static class KrakenExchange
         CatalogueAssets = KrakenClient.DefaultCatalogueAssets,
         Chains = KrakenChains.Map,
         // The country of the account holder decides which markets the account is offered.
+        WantsCountry = true,
         CreateClient = (http, options, time) => new KrakenClient(http, options, time, options.Assets, options.Country),
         CreatePushClient = context => new KrakenPushClient(context),
         Tickers = new KrakenTickerSource()

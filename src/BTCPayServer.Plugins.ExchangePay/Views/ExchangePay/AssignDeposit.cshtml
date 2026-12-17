@@ -79,7 +79,13 @@
             {
                 <tr>
                     <th class="fw-semibold" text-translate="true">Transaction</th>
-                    <td class="text-break font-monospace"><span data-sensitive>@deposit.TxId</span></td>
+                    <td class="text-break">
+                        <span class="font-monospace" data-sensitive>@deposit.TxId</span>
+                        @if (deposit.TxLink is { } txLink)
+                        {
+                            <div><a href="@txLink" class="exchangepay-tx-link" target="_blank" rel="noreferrer noopener" text-translate="true">Open in the block explorer</a></div>
+                        }
+                    </td>
                 </tr>
             }
             </tbody>
@@ -123,6 +129,7 @@
         <form method="post" asp-action="Assign" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" id="ConfirmAssignForm" class="d-flex flex-wrap gap-3 align-items-center">
             <input type="hidden" name="invoiceId" value="@Model.InvoiceId" />
             <input type="hidden" name="confirmed" value="true" />
+            <input type="hidden" name="shown" value="@Model.Shown" />
             <button type="submit" id="ConfirmAssign" class="btn btn-primary" text-translate="true">Credit the deposit to this invoice</button>
             <a asp-action="Deposit" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" id="CancelAssign" class="btn btn-secondary" text-translate="true">Back, without crediting</a>
         </form>

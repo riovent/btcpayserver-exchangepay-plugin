@@ -98,6 +98,7 @@ public sealed class CryptoComClient(HttpClient http, ExchangeConnectionOptions o
             if (asset.Length == 0 || Fiat.Contains(asset))
                 continue;
             var defaultNetwork = currency.Value.Str("default_network");
+            var assetName = DisplayText(currency.Value.Str("full_name"));
             // The default network first, so it wins should two codes ever mean the same network.
             foreach (var n in currency.Value.Arr("network_list")
                          .OrderByDescending(n => string.Equals(n.Str("network_id"), defaultNetwork, StringComparison.OrdinalIgnoreCase)))
@@ -114,6 +115,7 @@ public sealed class CryptoComClient(HttpClient http, ExchangeConnectionOptions o
                     Asset = asset,
                     Chain = chain,
                     NetworkId = networkId,
+                    AssetName = assetName,
                     // Older answers did not carry the two switches; a listed network then counts as open.
                     DepositEnabled = n.Bool("deposit_enabled") ?? true,
                     WithdrawEnabled = n.Bool("withdraw_enabled") ?? true,
@@ -193,8 +195,10 @@ public sealed class CryptoComClient(HttpClient http, ExchangeConnectionOptions o
         var result = new Dictionary<string, DepositRecord>();
         foreach (var (start, end) in TimeWindows.Split(query.From, query.To, MaxWindow))
         {
+            var pages = Pages(PageSize);
             for (var page = 0; ; page++)
             {
+                pages.Next();
                 var answer = await PrivateAsync("private/get-deposit-history",
                 [
                     new("start_ts", start.ToUnixTimeMilliseconds().Inv()),
@@ -455,7 +459,11 @@ public sealed class CryptoComClient(HttpClient http, ExchangeConnectionOptions o
             TxId = CleanTxId(item.Str("txid")),
             Fee = item.Dec("fee"),
             Amount = item.Dec("amount"),
-            RawStatus = NullIfEmpty(status)
+            RawStatus = NullIfEmpty(status),
+            Asset = NullIfEmpty(item.Str("currency"))?.ToUpperInvariant(),
+            // A memo is written behind the address, after a question mark.
+            Address = NullIfEmpty(item.Str("address")),
+            ClientId = NullIfEmpty(item.Str("client_wid"))
         };
     }
 
@@ -694,10 +702,6 @@ public sealed class CryptoComClient(HttpClient http, ExchangeConnectionOptions o
         };
     }
 
-    /// <summary>A success status whose body could not be read: the request may have been carried out.</summary>
-    private static bool IsUnreadableSuccess(ExchangeApiException ex) =>
-        ex.Code is null && ex.HttpStatus is >= HttpStatusCode.OK and < HttpStatusCode.MultipleChoices;
-
     /// <summary>
     /// Refusals that say the request, or one with its client id, was seen before: DUPLICATE_CLORDID,
     /// DUPLICATE_ORDERID and DUPLICATE_REQUEST. The first request may have been carried out.
@@ -746,7 +750,18 @@ public sealed class CryptoComClient(HttpClient http, ExchangeConnectionOptions o
         new(baseUri.AbsoluteUri.TrimEnd('/') + "/" + method);
 
     protected override (string? Code, string Message) ReadError(JsonElement root) =>
-        (root.Str("code"), root.Str("message") ?? "Request failed");
+        (root.Str("code"), Words(root));
+
+    /// <summary>
+    /// What a failed call says: "message", and where the answer goes into detail, "detail_message" with its
+    /// "detail_code". The code the adapter's rules go by stays the answer's "code".
+    /// </summary>
+    internal static string Words(JsonElement root)
+    {
+        var detailCode = NullIfEmpty(root.Str("detail_code"));
+        return ExchangeWords.WithDetail(root.Str("message"), root.Str("detail_message"), detailCode is null ? null : $"detail code {detailCode}")
+               ?? ExchangeWords.NoMessage;
+    }
 
     /// <summary>
     /// Crypto.com's list of reason codes gives every code an HTTP status of its own, and for some of them
@@ -776,6 +791,6 @@ public sealed class CryptoComClient(HttpClient http, ExchangeConnectionOptions o
             "42901" => HttpStatusCode.TooManyRequests,
             _ => null
         };
-        return (code, root.Str("message") ?? "Request failed", status);
+        return (code, Words(root), status);
     }
 }

@@ -1,0 +1,175 @@
+@using BTCPayServer.Plugins.ExchangePay.Presenters
+@using ExchangePay.Core
+@model GiftCardPageViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Gift cards"]).SetCategory(WellKnownCategories.Store));
+    Dictionary<string, string> OfStore(Dictionary<string, string> values)
+    {
+        values["storeId"] = Model.StoreId;
+        return values;
+    }
+    string StateClass(GiftCardRedemptionState state) => state switch
+    {
+        GiftCardRedemptionState.Redeemed => "bg-success",
+        GiftCardRedemptionState.Refused => "bg-danger",
+        GiftCardRedemptionState.Undecided => "bg-warning",
+        _ => "bg-secondary"
+    };
+    var filter = Model.Filter;
+}
+
+<div class="sticky-header">
+    <h2 class="my-1">@ViewData["Title"]</h2>
+</div>
+<partial name="/Views/ExchangePay/_Nav.cshtml" model="@("GiftCards")" />
+<partial name="_StatusMessage" />
+
+<div class="row">
+    <div class="col-xxl-constrain">
+        <p class="text-secondary" text-translate="true">The gift cards payers entered at the checkouts of this store's invoices, and what became of each. A card is entered at an invoice's checkout, never here.</p>
+        @if (!Model.Any)
+        {
+            <p class="text-secondary" id="NoGiftCards">
+                <span text-translate="true">No gift card has been entered at a checkout of this store yet.</span>
+                <span text-translate="true">Whether payers may pay with one is switched on for each exchange account, on the account's form.</span>
+                <a asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@Model.StoreId" text-translate="true">Accounts</a>
+            </p>
+        }
+        @if (Model.Waiting.Count > 0)
+        {
+            <h3 class="mt-4 mb-3" text-translate="true">Needs you</h3>
+            <ul class="list-group mb-2" id="NeedsYou">
+                @foreach (var row in Model.Waiting)
+                {
+                    <li class="list-group-item d-flex justify-content-between align-items-start gap-3">
+                        <span data-sensitive>
+                            @if (row.CodeHint.Length > 0)
+                            {
+                                @StringLocalizer["A {0} ending in {1} was entered for invoice {2} on {3}. Whether it was redeemed is for you to say.", row.ProductName, row.CodeHint, row.InvoiceId, row.AccountLabel]
+                            }
+                            else
+                            {
+                                @StringLocalizer["A {0} was entered for invoice {1} on {2}. Whether it was redeemed is for you to say.", row.ProductName, row.InvoiceId, row.AccountLabel]
+                            }
+                        </span>
+                        <a asp-action="GiftCard" asp-route-storeId="@Model.StoreId" asp-route-entryId="@row.Id" class="btn btn-sm btn-primary text-nowrap" text-translate="true">Look at it</a>
+                    </li>
+                }
+            </ul>
+            @if (Model.WaitingMore > 0)
+            {
+                <p class="text-secondary" id="NeedsYouMore">
+                    @StringLocalizer["{0} more wait for you. These are the oldest.", Model.WaitingMore]
+                    <a asp-action="GiftCards" asp-route-storeId="@Model.StoreId" asp-route-state="@GiftCardRedemptionState.Undecided" asp-fragment="@GiftCardPages.EntriesFragment" text-translate="true">Page through all of them</a>
+                </p>
+            }
+        }
+        @if (Model.Any && Model.Pager is { } pager)
+        {
+            <div id="@GiftCardPages.EntriesFragment">
+                <h3 class="mt-4 mb-3" text-translate="true">Entered cards</h3>
+                <form method="get" asp-controller="UIExchangePayGiftCards" asp-action="GiftCards" asp-route-storeId="@Model.StoreId" asp-fragment="@GiftCardPages.EntriesFragment" id="GiftCardsFilter" class="d-flex flex-wrap align-items-end gap-3 mb-3">
+                    <div>
+                        <label for="GiftCardsState" class="form-label" text-translate="true">State</label>
+                        <select id="GiftCardsState" name="state" class="form-select w-auto">
+                            <option value="" text-translate="true">Every state</option>
+                            @foreach (var state in GiftCardPages.States)
+                            {
+                                <option value="@state" selected="@(filter.State == state)">@StringLocalizer[GiftCardPages.StateText(state)]</option>
+                            }
+                        </select>
+                    </div>
+                    @if (filter.Accounts.Count > 0)
+                    {
+                        <div>
+                            <label for="GiftCardsAccount" class="form-label" text-translate="true">Account</label>
+                            <select id="GiftCardsAccount" name="account" class="form-select w-auto">
+                                <option value="" text-translate="true">Every account</option>
+                                @foreach (var account in filter.Accounts)
+                                {
+                                    <option value="@account.Id" selected="@(account.Id == filter.Account)">@account.Label</option>
+                                }
+                            </select>
+                        </div>
+                    }
+                    <div>
+                        <label for="GiftCardsInvoice" class="form-label" text-translate="true">Invoice id</label>
+                        <input type="text" id="GiftCardsInvoice" name="invoice" value="@filter.Invoice" class="form-control w-auto" maxlength="128" autocomplete="off" />
+                    </div>
+                    @if (pager.Count != ListPagerViewModel.DefaultSize)
+                    {
+                        <input type="hidden" name="count" value="@pager.Count" />
+                    }
+                    <div class="d-flex align-items-center gap-3">
+                        <button type="submit" class="btn btn-secondary" id="GiftCardsFilterSubmit" text-translate="true">Filter</button>
+                        @if (filter.Active)
+                        {
+                            <a asp-controller="UIExchangePayGiftCards" asp-action="GiftCards" asp-all-route-data="@OfStore(pager.Cleared())" asp-fragment="@GiftCardPages.EntriesFragment" id="GiftCardsClear" text-translate="true">Clear filters</a>
+                        }
+                    </div>
+                    <div class="form-text w-100 mt-0" text-translate="true">The invoice id is looked for exactly as it is written. A card's code is not kept, so no card can be looked for by its code.</div>
+                </form>
+                @if (Model.Entries.Count > 0)
+                {
+                    <div class="table-responsive">
+                        <table class="table table-hover" id="GiftCardEntries">
+                            <thead>
+                            <tr>
+                                <vc:date-column column-name="@StringLocalizer["Entered"].Value" />
+                                <th text-translate="true">Invoice</th>
+                                <th text-translate="true">Account</th>
+                                <th text-translate="true">Card</th>
+                                <th class="text-end" text-translate="true">Holds</th>
+                                <th text-translate="true">State</th>
+                            </tr>
+                            </thead>
+                            <tbody>
+                            @foreach (var row in Model.Entries)
+                            {
+                                <tr>
+                                    <td class="date-col text-nowrap">
+                                        <a asp-controller="UIExchangePayGiftCards" asp-action="GiftCard" asp-route-storeId="@Model.StoreId" asp-route-entryId="@row.Id">@row.CreatedAt.ToBrowserDate()</a>
+                                    </td>
+                                    <td class="font-monospace text-break">
+                                        <a asp-controller="UIInvoice" asp-action="Invoice" asp-route-invoiceId="@row.InvoiceId">@row.InvoiceId</a>
+                                    </td>
+                                    <td>@row.AccountLabel</td>
+                                    <td>
+                                        @row.ProductName
+                                        @if (row.CodeHint.Length > 0)
+                                        {
+                                            <span class="text-secondary font-monospace" data-sensitive>…@row.CodeHint</span>
+                                        }
+                                    </td>
+                                    <td class="text-end text-nowrap">
+                                        @if (row.Amount is { } amount && row.Asset is { } asset)
+                                        {
+                                            <span data-sensitive>@Digits.Plain(amount) @asset</span>
+                                        }
+                                    </td>
+                                    <td><span class="badge @StateClass(row.State)">@StringLocalizer[row.StateText]</span></td>
+                                </tr>
+                            }
+                            </tbody>
+                        </table>
+                    </div>
+                }
+                else if (pager.Skip > 0 && (pager.Total > 0 || !filter.Active))
+                {
+                    <p class="text-secondary" id="GiftCardsBeyond">
+                        <span text-translate="true">There is no gift card this far back.</span>
+                        <a asp-controller="UIExchangePayGiftCards" asp-action="GiftCards" asp-all-route-data="@OfStore(pager.Values(0, pager.Count))" asp-fragment="@GiftCardPages.EntriesFragment" text-translate="true">Back to the first page</a>
+                    </p>
+                }
+                else
+                {
+                    <p class="text-secondary" id="GiftCardsNoMatch">
+                        <span text-translate="true">No gift card matches these filters.</span>
+                        <a asp-controller="UIExchangePayGiftCards" asp-action="GiftCards" asp-all-route-data="@OfStore(pager.Cleared())" asp-fragment="@GiftCardPages.EntriesFragment" text-translate="true">Clear filters</a>
+                    </p>
+                }
+                <partial name="/Views/ExchangePay/_RunsPager.cshtml" model="pager" />
+            </div>
+        }
+    </div>
+</div>

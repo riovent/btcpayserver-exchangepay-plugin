@@ -15,14 +15,8 @@ public sealed class BybitTickerSource : ITickerSource
     public string DisplayName => "Bybit";
     public string Url => "https://api.bybit.com/v5/market/tickers?category=spot";
 
-    public async Task<IReadOnlyList<Ticker>> GetTickersAsync(HttpClient http, CancellationToken cancellationToken = default)
-    {
-        using var response = await http.GetAsync(Url, cancellationToken).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
-        return Parse(doc.RootElement);
-    }
+    public Task<IReadOnlyList<Ticker>> GetTickersAsync(HttpClient http, CancellationToken cancellationToken = default) =>
+        PublicAnswer.ReadAsync(http, Url, Parse, cancellationToken);
 
     internal static IReadOnlyList<Ticker> Parse(JsonElement root)
     {

@@ -1,4 +1,3 @@
-using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 
 #nullable disable
@@ -12,8 +11,6 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
     /// last arrived at an address, and the decisions about one run or one withdrawal. With them a page
     /// reads the rows it shows and not every row the store ever had. It only adds indexes.
     /// </summary>
-    [DbContext(typeof(ExchangePayDbContext))]
-    [Migration("20261216100000_ListPages")]
     public partial class ListPages : Migration
     {
         /// <inheritdoc />
@@ -82,6 +79,60 @@ namespace BTCPayServer.Plugins.ExchangePay.Data.Migrations
                 table: "ExchangePayDecisions",
                 column: "PayoutWithdrawalId",
                 filter: "\"PayoutWithdrawalId\" IS NOT NULL");
+        }
+
+        /// <inheritdoc />
+        protected override void Down(MigrationBuilder migrationBuilder)
+        {
+            migrationBuilder.DropIndex(
+                name: "IX_SettlementRuns_DestinationId_ArrivedAt",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "SettlementRuns");
+
+            migrationBuilder.DropIndex(
+                name: "IX_SettlementRuns_StoreId_AccountId_FinishedAt_Id",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "SettlementRuns");
+
+            migrationBuilder.DropIndex(
+                name: "IX_SettlementRuns_StoreId_FinishedAt_Id",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "SettlementRuns");
+
+            migrationBuilder.DropIndex(
+                name: "IX_SettlementRuns_StoreId_Kind_FinishedAt_Id",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "SettlementRuns");
+
+            migrationBuilder.DropIndex(
+                name: "IX_PayoutWithdrawals_StoreId_Asset_FinishedAt_Id",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "PayoutWithdrawals");
+
+            migrationBuilder.DropIndex(
+                name: "IX_PayoutWithdrawals_StoreId_FinishedAt_Id",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "PayoutWithdrawals");
+
+            migrationBuilder.DropIndex(
+                name: "IX_PayoutWithdrawals_StoreId_PayoutId",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "PayoutWithdrawals");
+
+            migrationBuilder.DropIndex(
+                name: "IX_PayoutWithdrawals_Unnoted",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "PayoutWithdrawals");
+
+            migrationBuilder.DropIndex(
+                name: "IX_ExchangePayDecisions_PayoutWithdrawalId",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "ExchangePayDecisions");
+
+            migrationBuilder.DropIndex(
+                name: "IX_ExchangePayDecisions_RunId",
+                schema: "BTCPayServer.Plugins.ExchangePay",
+                table: "ExchangePayDecisions");
         }
     }
 }

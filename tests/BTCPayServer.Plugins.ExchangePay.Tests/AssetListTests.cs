@@ -21,7 +21,7 @@ public sealed class AssetListTests(TestDatabase database) : IClassFixture<TestDa
     private static StoreData NewStore(TestHost host) => host.Stores.Put(new StoreData { Id = Store, StoreName = "Test store" });
 
     private static UIExchangePayAssetsController Controller(TestHost host, StoreData store) =>
-        Pages.Arm(new UIExchangePayAssetsController(host.Assets, host.Accounts, host.Stores, new PlainLocalizer()), store.Id, store);
+        Pages.Arm(new UIExchangePayAssetsController(host.Assets, host.Accounts, host.Stores, host.Names, new PlainLocalizer()), store.Id, store);
 
     /// <summary>An account that takes every asset of the server, so that the list is longer than a page.</summary>
     private static Task<TestAccount> AddAccountWithEverythingAsync(TestHost host) =>
@@ -229,7 +229,7 @@ public sealed class AssetListTests(TestDatabase database) : IClassFixture<TestDa
         var gone = await host.AddAccountAsync(Store, "okx", configure: e => e.Offer("XRP", "ripple"));
         Pages.Redirect(await Controller(host, store).Assets(["USDT", "BTC", "ETH", "DOGE", "XRP"], ["USDT", "ETH", "XRP"]), "Assets");
         // The only account that took XRP cannot receive any more: XRP stays accepted and nobody can pay with it.
-        await host.Accounts.MarkErrorAsync(gone.Id, "The key was refused.", true);
+        await host.AccountMarks.MarkErrorAsync(gone.Id, "The key was refused.", true);
 
         var (every, _) = await BrowseAsync(host, store);
         Assert.Equal(["USDT", "BTC", "ETH", "XRP", "DOGE"], Codes(every));

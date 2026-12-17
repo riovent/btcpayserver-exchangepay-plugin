@@ -62,6 +62,11 @@ public sealed record AccountUpdate
     /// nothing. An account that may no longer withdraw pays no payouts either.
     /// </summary>
     public bool? PayPayouts { get; init; }
+    /// <summary>
+    /// Whether payers may pay with the exchange's gift cards, redeemed into this account. Null keeps what
+    /// is saved. Only a receiving account at an exchange that redeems through its API can take them.
+    /// </summary>
+    public bool? TakeGiftCards { get; init; }
 
     public override string ToString() => $"AccountUpdate {{ Label = {Label} }}";
 }
@@ -103,6 +108,8 @@ public sealed record AccountView
     public bool MayWithdraw { get; init; }
     /// <summary>The merchant allowed this account to pay BTCPay payouts.</summary>
     public bool PayPayouts { get; init; }
+    /// <summary>The merchant lets payers pay with the exchange's gift cards, redeemed into this account.</summary>
+    public bool TakeGiftCards { get; init; }
     /// <summary>The networks transfers from this account may use, in the order of preference; empty means any.</summary>
     public IReadOnlyList<string> ForwardNetworks { get; init; } = [];
     /// <summary>What the exchange lets this account and key do, as last read; null while nothing was read.</summary>

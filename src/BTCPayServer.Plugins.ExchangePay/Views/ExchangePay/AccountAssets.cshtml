@@ -1,0 +1,339 @@
+@using BTCPayServer.Plugins.ExchangePay.Controllers
+@using BTCPayServer.Plugins.ExchangePay.Data
+@model AccountAssetsViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Assets and networks of {0}", Model.Label]).SetCategory(WellKnownCategories.Store));
+    // The two states about payers say nothing for an account payers are never sent to. One the address
+    // names all the same stays among the choices, so that the field shows what narrows the list.
+    var aboutPayers = Model.Receives || Model.State is AccountAssetStates.Payable or AccountAssetStates.NotPayable;
+}
+
+<div class="sticky-header align-items-start">
+    <div class="d-flex flex-column gap-1 flex-grow-1">
+        <h2 class="mb-0 text-break">@ViewData["Title"]</h2>
+        <p class="text-secondary mb-0">@StringLocalizer["What this {0} account lists at the exchange, as it was last read.", Model.ExchangeName]</p>
+    </div>
+    <div class="d-flex gap-3">
+        <a asp-action="EditAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.AccountId" class="btn btn-secondary" role="button" id="BackToAccount" text-translate="true">Back</a>
+        @* The form says how the list is shown, so that the same list comes back after the read. The values of the list come first in the tag: set after the store, they would take its place. *@
+        <form method="post" asp-action="RefreshAccountAssets" asp-all-route-data="@Model.Route()" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.AccountId" id="RefreshAssetsForm">
+            <button id="page-primary" type="submit" class="btn btn-primary" title="@StringLocalizer["Read the account's assets and networks again"]" text-translate="true">Refresh</button>
+        </form>
+    </div>
+</div>
+<partial name="/Views/ExchangePay/_Nav.cshtml" model="@("Accounts")" />
+<partial name="_StatusMessage" />
+
+@if (Model.KeyRejected)
+{
+    <div class="alert alert-danger text-break" role="alert" id="KeyRefusedNote">
+        <span text-translate="true">The exchange refused this account's key, so the account is not read any more and payers are not sent to it. The list is the one of its last read.</span>
+        <a asp-action="EditAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.AccountId" class="alert-link" text-translate="true">Look at the account</a>
+        @if (!string.IsNullOrEmpty(Model.LastError))
+        {
+            <div class="mt-2">
+                <span text-translate="true">What was found:</span> @Model.LastError
+                @if (Model.LastErrorAt is { } rejectedAt)
+                {
+                    <span class="small">(@rejectedAt.ToBrowserDate())</span>
+                }
+            </div>
+        }
+    </div>
+}
+else
+{
+    @if (!Model.Enabled)
+    {
+        <div class="alert alert-warning" role="alert" id="DisabledNote">
+            <span text-translate="true">This account is switched off, so payers are not sent to it. The list shows what it lists at the exchange all the same.</span>
+            <a asp-action="EditAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.AccountId" class="alert-link" text-translate="true">Look at the account</a>
+        </div>
+    }
+    else if (Model.Role == AccountRole.Main)
+    {
+        <div class="alert alert-info" role="alert" id="MainAccountNote" text-translate="true">This is the store's main account. Payers are never sent to it: it receives what the other accounts send on. A transfer can reach it on a network where its deposits are open.</div>
+    }
+    @if (!string.IsNullOrEmpty(Model.LastError))
+    {
+        <div class="alert alert-warning text-break" role="alert" id="LastError">
+            <span text-translate="true">Last error:</span> @Model.LastError
+            @if (Model.LastErrorAt is { } lastErrorAt)
+            {
+                <span class="small">(@lastErrorAt.ToBrowserDate())</span>
+            }
+        </div>
+    }
+}
+
+<p id="AccountAssetsSummary">
+    @if (Model.CatalogueAt is { } catalogueAt)
+    {
+        <span id="ListedCounts">@StringLocalizer["{0} assets on {1} networks, {2} lines in all.", Model.AssetCount, Model.NetworkCount, Model.All]</span>
+        @if (Model.Receives)
+        {
+            <span id="PayableCount">@StringLocalizer["Payers of this store can pay on {0} of them now.", Model.PayableCount]</span>
+        }
+        <span text-translate="true">Last read:</span> <span id="LastReadAt">@catalogueAt.ToBrowserDate()</span>
+    }
+    else
+    {
+        <span id="NeverRead" text-translate="true">The assets and networks of this account have not been read yet. "Refresh" reads them now.</span>
+    }
+</p>
+
+@if (Model.All == 0)
+{
+    @if (Model.CatalogueAt is not null)
+    {
+        <div class="alert alert-warning" role="alert" id="NothingListed" text-translate="true">When it was last read, the account reported no asset this server has a payment method for.</div>
+    }
+}
+else
+{
+    @* A form that only reads: what it sends is the address of the narrowed list, from its first page. *@
+    <form method="get" asp-action="AccountAssets" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.AccountId" id="AccountAssetFilter" class="row g-3 align-items-end mb-4">
+        @if (Model.Count != AccountAssetsViewModel.CountDefault)
+        {
+            <input type="hidden" name="count" value="@Model.Count" />
+        }
+        <div class="col-12 col-sm-6 col-lg-3">
+            <label for="FilterSearch" class="form-label" text-translate="true">Search</label>
+            <input type="search" id="FilterSearch" name="searchText" value="@Model.SearchText" maxlength="@UIExchangePayAccountsController.MaxSearchLength" class="form-control" placeholder="@StringLocalizer["A part of a code, a name or a contract address"]" />
+        </div>
+        <div class="col-6 col-sm-3 col-lg-2">
+            <label for="FilterAsset" class="form-label" text-translate="true">Asset</label>
+            <select id="FilterAsset" name="asset" class="form-select">
+                <option value="" text-translate="true">Every asset</option>
+                @foreach (var choice in Model.AssetChoices)
+                {
+                    <option value="@choice.Id" selected="@(Model.Asset == choice.Id)">@choice.Name</option>
+                }
+            </select>
+        </div>
+        <div class="col-6 col-sm-3 col-lg-2">
+            <label for="FilterNetwork" class="form-label" text-translate="true">Network</label>
+            <select id="FilterNetwork" name="network" class="form-select">
+                <option value="" text-translate="true">Every network</option>
+                @foreach (var choice in Model.NetworkChoices)
+                {
+                    <option value="@choice.Id" selected="@(Model.Network == choice.Id)">@choice.Name</option>
+                }
+            </select>
+        </div>
+        <div class="col-6 col-sm-6 col-lg-2">
+            <label for="FilterState" class="form-label" text-translate="true">Show</label>
+            <select id="FilterState" name="state" class="form-select">
+                <option value="" text-translate="true">Every line</option>
+                @if (aboutPayers)
+                {
+                    <option value="@AccountAssetStates.Payable" selected="@(Model.State == AccountAssetStates.Payable)" text-translate="true">Payers can pay on it</option>
+                    <option value="@AccountAssetStates.NotPayable" selected="@(Model.State == AccountAssetStates.NotPayable)" text-translate="true">Payers cannot pay on it</option>
+                }
+                <option value="@AccountAssetStates.DepositsOpen" selected="@(Model.State == AccountAssetStates.DepositsOpen)" text-translate="true">Deposits open</option>
+                <option value="@AccountAssetStates.DepositsClosed" selected="@(Model.State == AccountAssetStates.DepositsClosed)" text-translate="true">Deposits closed</option>
+                <option value="@AccountAssetStates.WithdrawalsOpen" selected="@(Model.State == AccountAssetStates.WithdrawalsOpen)" text-translate="true">Withdrawals open</option>
+                <option value="@AccountAssetStates.WithdrawalsClosed" selected="@(Model.State == AccountAssetStates.WithdrawalsClosed)" text-translate="true">Withdrawals closed</option>
+                <option value="@AccountAssetStates.Memo" selected="@(Model.State == AccountAssetStates.Memo)" text-translate="true">Needs a memo or tag</option>
+            </select>
+        </div>
+        <div class="col-6 col-sm-6 col-lg-2">
+            <label for="FilterOrder" class="form-label" text-translate="true">Order</label>
+            <select id="FilterOrder" name="order" class="form-select">
+                <option value="@AccountAssetOrders.Asset" selected="@(Model.Order == AccountAssetOrders.Asset)" text-translate="true">By asset</option>
+                <option value="@AccountAssetOrders.Network" selected="@(Model.Order == AccountAssetOrders.Network)" text-translate="true">By network</option>
+            </select>
+        </div>
+        <div class="col-12 col-lg-auto d-flex flex-wrap align-items-center gap-3">
+            <button type="submit" id="FilterSubmit" class="btn btn-secondary" text-translate="true">Filter</button>
+            @if (Model.Filtered)
+            {
+                <a asp-action="AccountAssets" asp-all-route-data="@Model.Route(filters: false, page: false)" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.AccountId" id="ClearFilters" text-translate="true">Clear filters</a>
+            }
+        </div>
+    </form>
+
+    @if (Model.Rows.Count == 0)
+    {
+        <p class="text-secondary" id="NoAccountAssetMatches">
+            <span text-translate="true">Nothing matches the filters.</span>
+            <a asp-action="AccountAssets" asp-all-route-data="@Model.Route(filters: false, page: false)" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.AccountId" id="ClearFiltersEmpty" text-translate="true">Clear filters</a>
+        </p>
+    }
+    else
+    {
+        @if (Model.Rows.Count < Model.All)
+        {
+            <p class="text-secondary" id="ShownOfAll">@StringLocalizer["Shown here: {0} of {1}.", Model.Rows.Count, Model.All]</p>
+        }
+        <div class="table-responsive">
+            <table class="table table-hover mb-0">
+                <thead>
+                <tr>
+                    <th text-translate="true">Asset</th>
+                    <th text-translate="true">Network</th>
+                    <th text-translate="true">Deposits</th>
+                    <th text-translate="true">Withdrawals</th>
+                    <th text-translate="true">Contract address</th>
+                    @if (Model.Receives)
+                    {
+                        <th text-translate="true">In this store</th>
+                    }
+                </tr>
+                </thead>
+                <tbody id="AccountAssetRows">
+                @foreach (var row in Model.Rows)
+                {
+                    <tr data-key="@row.Key" data-use="@row.Use">
+                        <td class="text-break">
+                            <strong class="font-monospace" data-asset>@row.Asset</strong>
+                            @if (!string.Equals(row.AssetName, row.Asset, StringComparison.OrdinalIgnoreCase))
+                            {
+                                <span data-asset-name>@row.AssetName</span>
+                            }
+                            <div class="small text-secondary">
+                                @if (row.ExchangeAssetName is { } exchangeAssetName && !string.Equals(exchangeAssetName, row.AssetName, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    <div data-exchange-asset-name>@StringLocalizer["At the exchange: {0}", exchangeAssetName]</div>
+                                }
+                                @if (row.ExchangeAsset is { } exchangeAsset)
+                                {
+                                    <div data-exchange-asset>@StringLocalizer["The exchange's code: {0}", exchangeAsset]</div>
+                                }
+                            </div>
+                        </td>
+                        <td class="text-break">
+                            <span data-network-name>@row.NetworkName</span>
+                            <div class="small text-secondary">
+                                <div><span class="font-monospace" data-network-id>@row.NetworkId</span></div>
+                                <div data-chain>@StringLocalizer["The exchange's code: {0}", row.Chain]</div>
+                                @if (row.ChainName is { } chainName)
+                                {
+                                    <div data-chain-name>@StringLocalizer["At the exchange: {0}", chainName]</div>
+                                }
+                            </div>
+                        </td>
+                        <td>
+                            @if (row.DepositEnabled)
+                            {
+                                <span class="badge bg-success" data-deposits="open" text-translate="true">Open</span>
+                            }
+                            else
+                            {
+                                <span class="badge bg-secondary" data-deposits="closed" text-translate="true">Closed</span>
+                            }
+                            <div class="small text-secondary">
+                                @if (row.MinDeposit is { } minDeposit)
+                                {
+                                    <div data-min-deposit>@StringLocalizer["Smallest deposit: {0} {1}", minDeposit, row.Asset]</div>
+                                }
+                                @if (row.Confirmations is { } confirmations)
+                                {
+                                    <div data-confirmations>@StringLocalizer["Confirmations before it is credited: {0}", confirmations]</div>
+                                }
+                                @if (row.MemoRequired)
+                                {
+                                    @if (row.MemoFromExchange)
+                                    {
+                                        <div data-memo="exchange" text-translate="true">Needs a memo or tag.</div>
+                                    }
+                                    else
+                                    {
+                                        <div data-memo="store" text-translate="true">Needs a memo or tag: the exchange does not say, so the store's names do.</div>
+                                    }
+                                }
+                            </div>
+                        </td>
+                        <td>
+                            @if (row.WithdrawEnabled)
+                            {
+                                <span class="badge bg-success" data-withdrawals="open" text-translate="true">Open</span>
+                            }
+                            else
+                            {
+                                <span class="badge bg-secondary" data-withdrawals="closed" text-translate="true">Closed</span>
+                            }
+                            <div class="small text-secondary">
+                                @if (row.WithdrawFee is { } withdrawFee)
+                                {
+                                    <div data-withdraw-fee>@StringLocalizer["Fee: {0} {1}", withdrawFee, row.Asset]</div>
+                                }
+                                @if (row.WithdrawMin is { } withdrawMin)
+                                {
+                                    <div data-withdraw-min>@StringLocalizer["Smallest withdrawal: {0} {1}", withdrawMin, row.Asset]</div>
+                                }
+                                @if (row.WithdrawMax is { } withdrawMax)
+                                {
+                                    <div data-withdraw-max>@StringLocalizer["Largest withdrawal: {0} {1}", withdrawMax, row.Asset]</div>
+                                }
+                                @if (row.WithdrawPrecision is { } withdrawPrecision)
+                                {
+                                    <div data-withdraw-precision>@StringLocalizer["Decimals of an amount: {0}", withdrawPrecision]</div>
+                                }
+                            </div>
+                        </td>
+                        <td class="text-break">
+                            @if (row.ContractAddress is { } contract)
+                            {
+                                <span class="font-monospace small" data-contract>@contract</span>
+                            }
+                        </td>
+                        @if (Model.Receives)
+                        {
+                            <td>
+                                @if (row.Use == AccountAssetUse.Payable)
+                                {
+                                    <span class="badge bg-success" text-translate="true">Payers can pay on it</span>
+                                }
+                                else
+                                {
+                                    <span class="badge bg-secondary" text-translate="true">Not offered</span>
+                                    <div class="small text-secondary" data-why>
+                                        @switch (row.Use)
+                                        {
+                                            case AccountAssetUse.NoNetworkCode:
+                                                <span text-translate="true">The exchange gave no code for this network, so no address can be asked for.</span>
+                                                break;
+                                            case AccountAssetUse.Lightning:
+                                                <span text-translate="true">A Lightning deposit is an invoice that expires, not an address, so it is not offered.</span>
+                                                break;
+                                            case AccountAssetUse.DepositsClosed:
+                                                <span text-translate="true">The exchange takes no deposits on it now.</span>
+                                                break;
+                                            case AccountAssetUse.OtherCodeUsed:
+                                                <span text-translate="true">The account lists this network under another code as well, and payers are sent through that one.</span>
+                                                break;
+                                            case AccountAssetUse.AssetNotAccepted:
+                                                <span>@StringLocalizer["The store does not accept {0}.", row.Asset]</span>
+                                                <a asp-controller="UIExchangePayAssets" asp-action="EditAsset" asp-route-storeId="@Model.StoreId" asp-route-asset="@row.Asset" text-translate="true">Open its page</a>
+                                                break;
+                                            case AccountAssetUse.SettingsUnreadable:
+                                                <span>@StringLocalizer["The store's settings of {0} cannot be read, so no invoice can use it. Saving its page writes them again.", row.Asset]</span>
+                                                <a asp-controller="UIExchangePayAssets" asp-action="EditAsset" asp-route-storeId="@Model.StoreId" asp-route-asset="@row.Asset" text-translate="true">Open its page</a>
+                                                break;
+                                            case AccountAssetUse.NetworkNotChosen:
+                                                <span>@StringLocalizer["The store accepts {0} on other networks only.", row.Asset]</span>
+                                                <a asp-controller="UIExchangePayAssets" asp-action="EditAsset" asp-route-storeId="@Model.StoreId" asp-route-asset="@row.Asset" text-translate="true">Open its page</a>
+                                                break;
+                                        }
+                                    </div>
+                                }
+                            </td>
+                        }
+                    </tr>
+                }
+                </tbody>
+            </table>
+        </div>
+        <div id="AccountAssetPages"><vc:pager view-model="Model" /></div>
+    }
+    <p class="text-secondary mt-3 mb-2" id="FiguresNote" text-translate="true">Every figure here is what the exchange reported when the account was last read; a figure it did not report is left out. The server reads the account again by itself, every half hour unless the settings say another time, and "Refresh" does it at once.</p>
+    <p class="text-secondary @(Model.AskedOneByOne ? "mb-2" : "mb-0")" id="ServerAssetsNote" text-translate="true">The list holds the assets this server has a payment method for. What else the exchange lists is not kept.</p>
+    @if (Model.AskedOneByOne)
+    {
+        <p class="text-secondary mb-0" id="OneByOneNote">
+            <span>@StringLocalizer["{0} describes its assets one at a time, so the list holds the ones it was asked about: its usual ones and the ones the store has settings for.", Model.ExchangeName]</span>
+            <a asp-controller="UIExchangePayAssets" asp-action="Assets" asp-route-storeId="@Model.StoreId" text-translate="true">The page "Assets" asks about another one</a>
+        </p>
+    }
+}

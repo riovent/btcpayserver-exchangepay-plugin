@@ -409,6 +409,35 @@ public class GateClientTests
         """;
 
     [Fact]
+    public async Task The_most_one_withdrawal_takes_is_the_figure_of_the_asset()
+    {
+        var (client, _) = Create(new FakeHttp().On("/spot/currencies", Currencies).On("/wallet/withdraw_status", WithdrawStatus));
+        var networks = await client.GetAssetNetworksAsync();
+
+        // Gate names one figure for an asset, so every network of the asset carries it.
+        var usdt = networks.Where(n => n.Asset == "USDT").ToList();
+        Assert.Equal(6, usdt.Count);
+        Assert.All(usdt, n => Assert.Equal(20000m, n.WithdrawMax));
+        // An asset whose row has no figure has no limit.
+        Assert.Null(Assert.Single(networks, n => n.Asset == "BTC").WithdrawMax);
+    }
+
+    [Fact]
+    public async Task No_limit_is_made_up_where_the_fees_cannot_be_read_or_the_figure_is_zero()
+    {
+        var (unread, _) = Create(new FakeHttp()
+            .On("/spot/currencies", Currencies)
+            .On("/wallet/withdraw_status", """{"label":"FORBIDDEN","message":"Request forbidden"}""", HttpStatusCode.Forbidden));
+        Assert.All(await unread.GetAssetNetworksAsync(), n => Assert.Null(n.WithdrawMax));
+
+        var (zero, _) = Create(new FakeHttp().On("/spot/currencies", Currencies).On("/wallet/withdraw_status", """
+            [{"currency":"USDT","name":"Tether","withdraw_percent":"0%","withdraw_fix":"10","withdraw_amount_mini":"1.5","withdraw_eachtime_limit":"0",
+              "withdraw_fix_on_chains":{"ETH":"5.5","TRX":"1"}}]
+            """));
+        Assert.All((await zero.GetAssetNetworksAsync()).Where(n => n.Asset == "USDT"), n => Assert.Null(n.WithdrawMax));
+    }
+
+    [Fact]
     public async Task Lists_every_asset_and_network_with_limits()
     {
         var (client, http) = Create(new FakeHttp().On("/spot/currencies", Currencies).On("/wallet/withdraw_status", WithdrawStatus));
@@ -475,6 +504,23 @@ public class GateClientTests
         Assert.False(http.Requests[0].Headers.ContainsKey("SIGN"));
         Assert.Equal("/api/v4/wallet/withdraw_status", http.Requests[1].Uri.PathAndQuery);
         Assert.Equal("key123", http.Requests[1].Headers["KEY"]);
+    }
+
+    [Fact]
+    public async Task Every_network_of_an_asset_carries_the_name_the_exchange_gives_the_asset()
+    {
+        var (client, _) = Create(new FakeHttp().On("/spot/currencies", Currencies).On("/wallet/withdraw_status", WithdrawStatus));
+        var networks = await client.GetAssetNetworksAsync();
+
+        // On a currency "name" is the asset's name; on one of its chains the same field is the network's code.
+        Assert.All(networks.Where(n => n.Asset == "USDT"), n => Assert.Equal("Tether", n.AssetName));
+        Assert.Equal(6, networks.Count(n => n.Asset == "USDT"));
+        Assert.Equal("Bitcoin", Assert.Single(networks, n => n.Asset == "BTC").AssetName);
+        Assert.Equal("My Token", Assert.Single(networks, n => n.Asset == "MY_TOKEN").AssetName);
+        // The older one-entry-per-network shape here has no name, and none is made up.
+        Assert.Null(Assert.Single(networks, n => n.Asset == "OLDCOIN").AssetName);
+        // The bulk list has no name of a network: that comes one asset per call, for the assets the caller names.
+        Assert.All(networks, n => Assert.Null(n.ChainName));
     }
 
     [Fact]
@@ -701,6 +747,55 @@ public class GateClientTests
         var btc = Assert.Single(networks, n => n.Asset == "BTC");
         Assert.Null(btc.WithdrawPrecision);
         Assert.Contains(networks, n => n.Asset == "OLDCOIN");
+    }
+
+    [Fact]
+    public async Task The_catalogue_carries_the_exchanges_network_names_and_tag_flags_of_the_assets_the_caller_names()
+    {
+        const string chains = """
+            [
+              {"chain":"TRX","name_en":"Tron/TRC20","decimal":"6","is_tag":0},
+              {"chain":"GRAM","name_en":" The Open\tNetwork ","decimal":"6","is_tag":1},
+              {"chain":"ETH","name_en":"","decimal":"6"},
+              {"chain":"ARBEVM","decimal":"oops","is_tag":"maybe"}
+            ]
+            """;
+        var (client, _) = Create(new FakeHttp()
+            .On("/spot/currencies", Currencies)
+            .On("/wallet/withdraw_status", WithdrawStatus)
+            .On("/wallet/currency_chains?currency=USDT", chains), assets: ["USDT"]);
+        var usdt = (await client.GetAssetNetworksAsync()).Where(n => n.Asset == "USDT").ToDictionary(n => n.NetworkId);
+
+        Assert.Equal("Tron/TRC20", usdt["tron"].ChainName);
+        Assert.False(usdt["tron"].MemoRequired);
+        // Kept as one clean line.
+        Assert.Equal("The Open Network", usdt["ton"].ChainName);
+        Assert.True(usdt["ton"].MemoRequired);
+        // What the list does not say stays unsaid: no name, no flag, no figure.
+        Assert.Null(usdt["ethereum"].ChainName);
+        Assert.Null(usdt["ethereum"].MemoRequired);
+        Assert.Equal(6, usdt["ethereum"].WithdrawPrecision);
+        Assert.Null(usdt["arbitrum"].ChainName);
+        Assert.Null(usdt["arbitrum"].MemoRequired);
+        Assert.Null(usdt["arbitrum"].WithdrawPrecision);
+        // A network the per-asset list does not name is left as the bulk list gave it.
+        Assert.Null(usdt["plasma"].ChainName);
+        Assert.Null(usdt["plasma"].MemoRequired);
+    }
+
+    [Fact]
+    public void The_details_of_an_assets_networks_are_read_by_network_code()
+    {
+        using var doc = JsonDocument.Parse(Chains);
+        var details = GateClient.ParseChainDetails(doc.RootElement);
+        Assert.Equal(["BSC", "ETH", "ODD", "TRX"], details.Keys.Order());
+        Assert.Equal(new GateClient.GateChainDetails(6, "Tron/TRC20", false), details["trx"]);
+        Assert.Equal(new GateClient.GateChainDetails(8, "BSC/BEP20", false), details["BSC"]);
+        // A row whose decimals are no number still gives its name; a flag it does not carry is unknown.
+        Assert.Equal(new GateClient.GateChainDetails(null, "Odd", null), details["ODD"]);
+
+        using var none = JsonDocument.Parse("""{"label":"INVALID_CURRENCY"}""");
+        Assert.Empty(GateClient.ParseChainDetails(none.RootElement));
     }
 
     [Fact]

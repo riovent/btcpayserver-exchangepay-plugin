@@ -59,6 +59,9 @@ public sealed class FakeExchange
     /// <summary>Balances, sales, withdrawals and transfers between wallets.</summary>
     public FakeMoneyDesk Money { get; } = new();
 
+    /// <summary>The exchange's gift cards.</summary>
+    public FakeGiftCardDesk GiftCards { get; } = new();
+
     public IReadOnlyList<DepositQuery> DepositQueries
     {
         get { lock (_gate) return _queries.ToArray(); }
@@ -71,14 +74,21 @@ public sealed class FakeExchange
 
     public FakeExchange Offer(string asset, string networkId, string? chain = null, decimal? minDeposit = null,
         bool? memoRequired = null, bool depositEnabled = true, decimal? withdrawFee = null, decimal? withdrawMin = null,
-        int? withdrawPrecision = null, bool withdrawEnabled = true)
+        int? withdrawPrecision = null, bool withdrawEnabled = true, string? chainName = null, string? assetName = null,
+        string? exchangeAsset = null, int? confirmations = null, string? contractAddress = null, decimal? withdrawMax = null)
     {
         lock (_gate)
         {
             _networks.Add(new AssetNetwork
             {
+                WithdrawMax = withdrawMax,
                 Asset = asset,
+                ExchangeAsset = exchangeAsset,
+                Confirmations = confirmations,
+                ContractAddress = contractAddress,
+                AssetName = assetName,
                 Chain = chain ?? networkId.ToUpperInvariant(),
+                ChainName = chainName,
                 NetworkId = networkId,
                 MinDeposit = minDeposit,
                 MemoRequired = memoRequired,
@@ -222,10 +232,10 @@ public sealed class FakeExchangeClient(ExchangeKind kind, FakeExchange exchange,
     }
 
     public Task<IReadOnlyList<AssetBalance>> GetBalancesAsync(IReadOnlyCollection<string>? assets, CancellationToken cancellationToken = default) =>
-        Task.FromResult(exchange.Money.Balances(WalletKind.Funding, assets));
+        exchange.Money.BalancesAsync(WalletKind.Funding, assets, cancellationToken);
 
     public Task<IReadOnlyList<AssetBalance>> GetTradingBalancesAsync(IReadOnlyCollection<string>? assets, CancellationToken cancellationToken = default) =>
-        Task.FromResult(exchange.Money.Balances(HasSeparateTradingWallet ? WalletKind.Trading : WalletKind.Funding, assets));
+        exchange.Money.BalancesAsync(HasSeparateTradingWallet ? WalletKind.Trading : WalletKind.Funding, assets, cancellationToken);
 
     public async Task<WithdrawalResult> WithdrawAsync(WithdrawalRequest request, CancellationToken cancellationToken = default)
     {
@@ -236,16 +246,28 @@ public sealed class FakeExchangeClient(ExchangeKind kind, FakeExchange exchange,
                 r.WithdrawalState = script.WithdrawalState;
                 desk.Move(WalletKind.Funding, request.Asset, -request.Amount);
             },
-            id => new FakeMoneyRequest { Kind = "withdraw", ClientId = request.ClientId, Id = id, Asset = request.Asset, Amount = request.Amount });
+            id => new FakeMoneyRequest
+            {
+                Kind = "withdraw", ClientId = request.ClientId, Id = id, Asset = request.Asset, Amount = request.Amount,
+                Chain = request.Chain, Address = request.Address, Memo = request.Memo
+            });
         return new WithdrawalResult(taken.Id);
     }
 
     public Task<WithdrawalStatus?> GetWithdrawalAsync(string? withdrawalId, string clientId, string asset, CancellationToken cancellationToken = default) =>
         Task.FromResult(exchange.Money.Find("withdraw", withdrawalId, clientId) is { } r
-            ? new WithdrawalStatus { WithdrawalId = r.Id, State = r.WithdrawalState, TxId = r.TxId, Fee = r.Fee, Amount = r.Amount, RawStatus = r.WithdrawalState.ToString() }
+            ? new WithdrawalStatus
+            {
+                WithdrawalId = r.Id, State = r.WithdrawalState, TxId = r.TxId, Fee = r.Fee, Amount = r.ListedAmount ?? r.Amount, RawStatus = r.WithdrawalState.ToString(),
+                // As an exchange lists a withdrawal: what it is of, where it went and the client id of its request.
+                Asset = Listed(r.ListedAsset ?? r.Asset), Address = Listed(r.ListedAddress ?? r.Address), Memo = Listed(r.ListedMemo ?? r.Memo),
+                ClientId = Listed(r.ListedClientId ?? r.ClientId)
+            }
             : withdrawalId is not null && exchange.Money.NamesUnlistedById
                 ? new WithdrawalStatus { WithdrawalId = withdrawalId, State = WithdrawalState.Unknown, RawStatus = ExchangeLookup.NotListed }
                 : null);
+
+    private static string? Listed(string? value) => string.IsNullOrEmpty(value) ? null : value;
 
     public Task<SpotMarket?> GetSpotMarketAsync(string baseAsset, string quoteAsset, CancellationToken cancellationToken = default)
     {
@@ -275,6 +297,19 @@ public sealed class FakeExchangeClient(ExchangeKind kind, FakeExchange exchange,
 
     public Task<WalletTransferResult?> GetTransferAsync(string? transferId, string clientId, string asset, CancellationToken cancellationToken = default) =>
         Task.FromResult(exchange.Money.Find("transfer", transferId, clientId) is { } r ? new WalletTransferResult(r.Id, r.TransferState) : null);
+
+    // The pretend exchange can do all three, whatever the descriptor of the exchange it stands for says:
+    // what the plugin asks of it is what a test looks at.
+    public Task<GiftCardCheck> CheckGiftCardAsync(string number, CancellationToken cancellationToken = default) =>
+        Task.FromResult(exchange.GiftCards.Check(number));
+
+    public Task<GiftCardRedemption> RedeemGiftCardAsync(GiftCardRedemptionRequest request, CancellationToken cancellationToken = default) =>
+        exchange.GiftCards.RedeemAsync(kind, request, cancellationToken);
+
+    public Task<GiftCardRedemption?> GetGiftCardRedemptionAsync(string code, DateTimeOffset since, CancellationToken cancellationToken = default) =>
+        Task.FromResult(exchange.GiftCards.Find(code, since));
+
+    public GiftCardRefusal ReadGiftCardRefusal(ExchangeApiException refusal) => FakeGiftCardDesk.Read(refusal);
 
     public async Task<SpotOrderResult> SellMarketAsync(SpotSellRequest request, CancellationToken cancellationToken = default)
     {
@@ -547,6 +582,9 @@ public sealed class FakeInvoiceLookup : IInvoiceLookup
             MonitoringUntil = monitoringUntil ?? expiresAt.AddHours(24),
             PaymentMethodIds = paymentMethodIds
         });
+
+    /// <summary>Changes an invoice that is there, as the merchant or the passing of time does.</summary>
+    public void Change(string id, Func<InvoiceSnapshot, InvoiceSnapshot> change) => _invoices[id] = change(_invoices[id]);
 
     public void Remove(string id) => _invoices.TryRemove(id, out _);
 

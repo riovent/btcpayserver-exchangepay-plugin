@@ -14,6 +14,12 @@ public sealed record StoreAsset
 {
     public required AssetDefinition Asset { get; init; }
 
+    /// <summary>
+    /// What the store calls the asset: its owner's name, else what its exchange accounts call it, else the
+    /// name that comes with the plugin.
+    /// </summary>
+    public string Name { get => field ?? Asset.Name; init; }
+
     /// <summary>The store has settings for the asset. They are kept while the asset is merely not accepted.</summary>
     public bool Configured { get; init; }
 
@@ -45,7 +51,9 @@ public static class StoreAssets
     /// an account that can receive offers. In the order of <paramref name="assets"/>.
     /// </summary>
     /// <param name="receiving">The accounts payers can be sent to, as the checkout would see them.</param>
-    public static IReadOnlyList<StoreAsset> Describe(StoreData store, IEnumerable<AssetDefinition> assets, IReadOnlyList<AccountView> receiving)
+    /// <param name="names">The store's names, so that a network is called here what the checkout calls it.</param>
+    public static IReadOnlyList<StoreAsset> Describe(StoreData store, IEnumerable<AssetDefinition> assets, IReadOnlyList<AccountView> receiving,
+        NameBook? names = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(assets);
@@ -58,7 +66,7 @@ public static class StoreAssets
             var paymentMethodId = ExchangePayAssets.GetPaymentMethodId(asset.Code);
             // Any entry counts, as it does for BTCPay Server and the checkout: an empty one means every network.
             var configured = configs.TryGetValue(paymentMethodId, out var token);
-            var offered = Offered(asset.Code, receiving);
+            var offered = Offered(asset.Code, receiving, names);
             if (!configured && offered.Count == 0)
                 continue;
 
@@ -77,6 +85,8 @@ public static class StoreAssets
             result.Add(new StoreAsset
             {
                 Asset = asset,
+                // Without the store's names an asset is called what the server's list calls it.
+                Name = names?.Asset(asset.Code) ?? asset.Name,
                 Configured = configured,
                 Unreadable = configured && config is null,
                 Accepted = config is not null && !blob.IsExcluded(paymentMethodId),
@@ -89,8 +99,9 @@ public static class StoreAssets
     }
 
     /// <summary>One asset, also when the store has no settings for it and no account offers it.</summary>
-    public static StoreAsset DescribeOne(StoreData store, AssetDefinition asset, IReadOnlyList<AccountView> receiving) =>
-        Describe(store, [asset], receiving).FirstOrDefault() ?? new StoreAsset { Asset = asset };
+    public static StoreAsset DescribeOne(StoreData store, AssetDefinition asset, IReadOnlyList<AccountView> receiving, NameBook? names = null) =>
+        Describe(store, [asset], receiving, names).FirstOrDefault()
+        ?? new StoreAsset { Asset = asset, Name = names?.Asset(asset.Code) ?? asset.Name };
 
     /// <summary>The codes of the assets the store has settings for, accepted or not.</summary>
     public static IReadOnlyList<string> Configured(StoreData store, IEnumerable<AssetDefinition> assets)
@@ -166,10 +177,10 @@ public static class StoreAssets
 
     private static readonly ExchangePayAssetConfig EveryNetwork = new();
 
-    private static IReadOnlyList<OfferedNetwork> Offered(string asset, IReadOnlyList<AccountView> receiving)
+    private static IReadOnlyList<OfferedNetwork> Offered(string asset, IReadOnlyList<AccountView> receiving, NameBook? names)
     {
         // The same list the checkout builds, so a page never promises a network a payer would not get.
-        var networks = NetworkOptions.List(receiving.Select(a => a.Catalogue), asset, EveryNetwork);
+        var networks = NetworkOptions.List(receiving.Select(a => a.Catalogue), asset, EveryNetwork, names);
         if (networks.Count == 0)
             return [];
         return networks.Select(n => new OfferedNetwork(n.Id, n.Name,

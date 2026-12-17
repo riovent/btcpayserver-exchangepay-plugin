@@ -115,6 +115,50 @@ public sealed class SettlementSettings
     public IDictionary<string, JToken>? AdditionalData { get; set; }
 
     /// <summary>
+    /// The largest total of one account's own sales in any 24 hours, where the account or its exchange has
+    /// one. Never stored with the store's settings: only the settings as they hold for one account
+    /// (<see cref="ExchangePayStoreSettings.EffectiveFor"/>) carry it. <see cref="MaxSaleValuePerDay"/>
+    /// holds beside it, over all accounts of the store together.
+    /// </summary>
+    [JsonIgnore]
+    public decimal? OwnMaxSaleValuePerDay { get; set; }
+
+    /// <summary>For the settings as they hold for one account: what has a value from an exchange or an account, by key.</summary>
+    [JsonIgnore]
+    internal IReadOnlyDictionary<string, SettingLayer>? Sources { get; set; }
+
+    /// <summary>True for the settings as they hold for one account. Such settings are never saved as the store's.</summary>
+    [JsonIgnore]
+    public bool IsEffective => Sources is not null || OwnMaxSaleValuePerDay is not null || _effective;
+
+    private bool _effective;
+
+    /// <summary>Whose value a setting has in these settings, by its key in <see cref="SettingCatalog"/>.</summary>
+    public SettingLayer SourceOf(string key) => SettingSources.Of(Sources, key);
+
+    /// <summary>
+    /// A copy to lay the values of an exchange and of an account over. Made for every invoice and on every
+    /// pass of the background work, so it copies the values and nothing more: what a newer version wrote
+    /// is the same object in both, and nothing writes it through the copy.
+    /// </summary>
+    internal SettlementSettings CopyForAccount()
+    {
+        var copy = (SettlementSettings)MemberwiseClone();
+        copy._effective = true;
+        return copy;
+    }
+
+    /// <summary>A copy that shares nothing with these settings: whoever has it may change it.</summary>
+    internal SettlementSettings Copy()
+    {
+        var copy = (SettlementSettings)MemberwiseClone();
+        copy.AdditionalData = UnknownSettings.Copy(AdditionalData);
+        if (Sources is not null)
+            copy.Sources = new Dictionary<string, SettingLayer>(Sources, StringComparer.Ordinal);
+        return copy;
+    }
+
+    /// <summary>
     /// What is wrong with the values that can be judged without the store's accounts, in words a merchant
     /// can act on. The rules about the main account and whether the target asset is in the catalog need
     /// more and are checked where the settings are saved. Empty when all is well.

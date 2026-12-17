@@ -167,7 +167,9 @@ public sealed class CombinedRateProvider(
         return ExchangePayRates.ToPairRates(TickerMedian.Combine(answered));
     }
 
-    // The two failures the price cache words itself say more than "could not be reached", and name no address.
+    // The failures the price cache words itself say more than "could not be reached", and name no address.
     private static string DescribeFailure(Exception exception) =>
-        exception is TimeoutException or PriceRequestRedirectedException ? exception.Message : ErrorText.Describe(exception);
+        exception is TimeoutException or PriceRequestRedirectedException or PriceAnswerTooLargeException
+            ? exception.Message
+            : ErrorText.Describe(exception);
 }

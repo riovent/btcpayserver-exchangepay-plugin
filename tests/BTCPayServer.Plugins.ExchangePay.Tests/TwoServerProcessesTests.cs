@@ -67,7 +67,7 @@ public sealed class TwoServerProcessesTests(TestDatabase database) : IClassFixtu
         host.Get<SteppedRecorder>().BeforeAdd = _ => held.HoldAsync();
 
         // The first process has the deposit as settled and is about to write its payment from that.
-        var write = Task.Run(() => host.Deposits.WritePaymentAsync(Store, owed.Id));
+        var write = Task.Run(() => host.DepositDecisions.WritePaymentAsync(Store, owed.Id));
         await held.WaitUntilHeldAsync();
         // The second one learns that the exchange took the deposit back, and writes the payment by that.
         Reject(host, account, owed);
@@ -97,7 +97,7 @@ public sealed class TwoServerProcessesTests(TestDatabase database) : IClassFixtu
         // The first process has written the payment as settled and has not noted it yet.
         host.Get<SteppedRecorder>().AfterAdd = (_, _) => held.HoldAsync();
 
-        var write = Task.Run(() => host.Deposits.WritePaymentAsync(Store, owed.Id));
+        var write = Task.Run(() => host.DepositDecisions.WritePaymentAsync(Store, owed.Id));
         await held.WaitUntilHeldAsync();
         Assert.Equal(RecordedPaymentStatus.Settled, host.Payments.Single().Status);
         Reject(host, account, owed);
@@ -126,8 +126,8 @@ public sealed class TwoServerProcessesTests(TestDatabase database) : IClassFixtu
         var passes = await Task.WhenAll(
             Task.Run(() => host.Watcher.WriteOwedPaymentsAsync()),
             Task.Run(() => other.Watcher.WriteOwedPaymentsAsync()),
-            Task.Run(async () => (await host.Deposits.WritePaymentAsync(Store, owed.Id)).Ok ? 1 : 0),
-            Task.Run(async () => (await other.Deposits.WritePaymentAsync(Store, owed.Id)).Ok ? 1 : 0));
+            Task.Run(async () => (await host.DepositDecisions.WritePaymentAsync(Store, owed.Id)).Ok ? 1 : 0),
+            Task.Run(async () => (await other.DepositDecisions.WritePaymentAsync(Store, owed.Id)).Ok ? 1 : 0));
 
         Assert.Single(host.Payments.Added);
         Assert.Empty(host.Payments.Updated);
@@ -185,9 +185,10 @@ public sealed class TwoServerProcessesTests(TestDatabase database) : IClassFixtu
                 await other.Reader.ReadAsync(ReadOf(other, account, stray)).WaitAsync(TimeSpan.FromSeconds(30));
             }
         };
-        var deposits = new DepositService(database.Factory, host.Get<IPaymentRecorder>(), invoices, host.Assets, host.Time, host.Logs.For<DepositService>(), host.Get<SettlementLedger>());
+        var decisions = new DepositDecisions(database.Factory, host.Deposits, host.Get<DepositLocks>(), invoices,
+            host.Get<IPaymentRecorder>(), host.Time, host.Logs.For<DepositDecisions>());
 
-        var result = await deposits.AssignDepositAsync(Store, stray.Id, "inv-1");
+        var result = await decisions.AssignDepositAsync(Store, stray.Id, "inv-1");
 
         Assert.False(result.Ok);
         Assert.Contains("rejected or returned this deposit", result.Error);
@@ -208,7 +209,7 @@ public sealed class TwoServerProcessesTests(TestDatabase database) : IClassFixtu
         host.Get<SteppedRecorder>().BeforeAdd = _ => held.HoldAsync();
 
         // The deposit is the invoice's; its payment is about to be written from what was stored.
-        var credit = Task.Run(() => host.Deposits.AssignDepositAsync(Store, stray.Id, "inv-1"));
+        var credit = Task.Run(() => host.DepositDecisions.AssignDepositAsync(Store, stray.Id, "inv-1"));
         await held.WaitUntilHeldAsync();
         Reject(host, account, stray);
         await other.Reader.ReadAsync(ReadOf(other, account, stray)).WaitAsync(TimeSpan.FromSeconds(30));
@@ -248,7 +249,7 @@ public sealed class TwoServerProcessesTests(TestDatabase database) : IClassFixtu
         // The other process has loaded the deposit, which nobody owns, and is about to save that the
         // exchange took it back. The person's decision falls in between: it goes by the settled deposit
         // that is still stored, and its payment is written as one that counts.
-        stepped.BeforeNextSave(async () => credit = await host.Deposits.AssignDepositAsync(Store, stray.Id, "inv-1"));
+        stepped.BeforeNextSave(async () => credit = await host.DepositDecisions.AssignDepositAsync(Store, stray.Id, "inv-1"));
 
         await other.Reader.ReadAsync(ReadOf(other, account, stray)).WaitAsync(TimeSpan.FromSeconds(30));
 
@@ -288,7 +289,7 @@ public sealed class TwoServerProcessesTests(TestDatabase database) : IClassFixtu
         var stray = await NotYetCreditedAsync(host, account);
         var other = host.Fork();
         // The other process has loaded the deposit as one to decide on, and has not saved yet.
-        stepped.BeforeNextSave(async () => Assert.True(await host.Deposits.SetAsideAsync(Store, stray.Id, true)));
+        stepped.BeforeNextSave(async () => Assert.True(await host.DepositDecisions.SetAsideAsync(Store, stray.Id, true)));
 
         await other.Reader.ReadAsync(ReadOf(other, account, stray)).WaitAsync(TimeSpan.FromSeconds(30));
 
@@ -309,7 +310,7 @@ public sealed class TwoServerProcessesTests(TestDatabase database) : IClassFixtu
         var other = host.Fork();
         // The other process has decided that the deposit is the invoice's, and is about to write that.
         stepped.BeforeNextStatement(text => text.Contains("\"AssignedManually\"", StringComparison.Ordinal),
-            async () => Assert.True(await host.Deposits.SetAsideAsync(Store, stray.Id, true)));
+            async () => Assert.True(await host.DepositDecisions.SetAsideAsync(Store, stray.Id, true)));
 
         await other.Reader.ReadAsync(ReadOf(other, account, stray)).WaitAsync(TimeSpan.FromSeconds(30));
 

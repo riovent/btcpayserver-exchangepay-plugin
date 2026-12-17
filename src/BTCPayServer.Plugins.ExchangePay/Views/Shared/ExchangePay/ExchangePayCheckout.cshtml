@@ -3,8 +3,10 @@
     // English text goes through the server's translations, the way the checkout page does it for its own.
     var strings = new Dictionary<string, string>
     {
+        ["asset_named"] = StringLocalizer["{0} ({1})"].Value,
         ["pick_title"] = StringLocalizer["Which network will you send {0} on?"].Value,
         ["pick_hint"] = StringLocalizer["The address depends on the network. Pick the network your wallet or exchange will send on."].Value,
+        ["no_networks"] = StringLocalizer["No network is available for this payment right now. Please use another payment method or contact the store."].Value,
         ["search_networks"] = StringLocalizer["Search {0} networks"].Value,
         ["clear_search"] = StringLocalizer["Clear the search"].Value,
         ["match_count"] = StringLocalizer["{0} of {1} networks"].Value,
@@ -15,28 +17,60 @@
         ["withdrawn"] = StringLocalizer["The address and the amount shown before are no longer reserved for this invoice. Do not send to them. Pick the network again to see where to pay."].Value,
         ["preparing"] = StringLocalizer["Preparing the address …"].Value,
         ["select_failed"] = StringLocalizer["The network could not be selected. Please try again."].Value,
+        ["select_slow"] = StringLocalizer["Preparing the address took too long. Please try again."].Value,
+        ["select_stale"] = StringLocalizer["The network is selected, but this page could not be updated. Please try again."].Value,
+        ["try_again"] = StringLocalizer["Try again"].Value,
         ["keep_network"] = StringLocalizer["Keep {0}"].Value,
+        ["summary"] = StringLocalizer["{0} on {1}"].Value,
+        ["change"] = StringLocalizer["Change"].Value,
         ["change_network"] = StringLocalizer["Change network"].Value,
-        ["exact_title"] = StringLocalizer["Send exactly {0} {1}"].Value,
+        ["amount"] = StringLocalizer["Amount ({0})"].Value,
+        ["exact_note"] = StringLocalizer["Exactly this amount must arrive, to the last digit. Add any sending fee on top."].Value,
         ["exact_body"] = StringLocalizer["The payment is recognised by its exact amount, to the last digit. If you send a different amount, or the sending service takes its fee out of it, the payment can't be matched automatically."].Value,
-        ["partial_body"] = StringLocalizer["Send {0} {1}. You can also pay in more than one transfer: every transfer to this address is counted until the invoice expires."].Value,
+        ["partial_body"] = StringLocalizer["You can also pay in more than one transfer: every transfer to this address is counted until the invoice expires."].Value,
         ["any_amount_body"] = StringLocalizer["Send any amount of {0} to this address."].Value,
         ["network_only"] = StringLocalizer["Send only {0} on {1}. Other assets or networks can be lost."].Value,
-        ["amount"] = StringLocalizer["Amount ({0})"].Value,
-        ["address_on"] = StringLocalizer["Address ({0})"].Value,
+        ["address"] = StringLocalizer["Address"].Value,
         ["memo"] = StringLocalizer["Memo / tag"].Value,
+        ["copy_amount"] = StringLocalizer["Copy amount"].Value,
+        ["copy_address"] = StringLocalizer["Copy address"].Value,
+        ["copy_memo"] = StringLocalizer["Copy memo or tag"].Value,
+        ["copied_amount"] = StringLocalizer["Amount copied"].Value,
+        ["copied_address"] = StringLocalizer["Address copied"].Value,
+        ["copied_memo"] = StringLocalizer["Memo or tag copied"].Value,
+        ["qr_caption"] = StringLocalizer["Scan the code, or tap it to copy the address. Enter the amount yourself."].Value,
+        ["full_address"] = StringLocalizer["Show full address"].Value,
         ["memo_required"] = StringLocalizer["Send to this address only together with the memo or tag below it. A transfer without the memo or tag is not credited and can be lost."].Value,
         ["memo_qr"] = StringLocalizer["The QR code holds the address only. Enter the memo or tag yourself."].Value,
         ["memo_missing"] = StringLocalizer["This network needs a memo or tag, but none is available right now. Please choose another network."].Value,
         ["memo_missing_only"] = StringLocalizer["This network needs a memo or tag, but none is available right now. Please use another payment method or contact the store."].Value,
-        ["min_deposit_note"] = StringLocalizer["Transfers below {0} {1} are not credited on this network."].Value
+        ["after_sending"] = StringLocalizer["After you send, this page updates by itself. This can take a few minutes."].Value,
+        ["details"] = StringLocalizer["Details"].Value,
+        ["min_deposit_note"] = StringLocalizer["Transfers below {0} {1} are not credited on this network."].Value,
+        ["card_open"] = StringLocalizer["Pay with a gift card"].Value,
+        ["card_kind"] = StringLocalizer["Gift card"].Value,
+        ["card_passphrase"] = StringLocalizer["Passphrase, if the code has one"].Value,
+        ["card_continue"] = StringLocalizer["Continue"].Value,
+        ["card_unseen"] = StringLocalizer["What this gift card holds is known only once it is redeemed, and redeeming it cannot be undone. If it holds an asset this invoice does not take, the store keeps it and you would have to ask the store for it."].Value,
+        ["card_whole"] = StringLocalizer["A gift card is redeemed whole. The store receives all it holds, also where that is more than this invoice asks for."].Value,
+        ["card_redeem"] = StringLocalizer["Redeem for this invoice"].Value,
+        ["card_change"] = StringLocalizer["Change what I entered"].Value,
+        ["card_another"] = StringLocalizer["Enter another gift card"].Value,
+        ["card_back"] = StringLocalizer["Back"].Value,
+        ["card_busy"] = StringLocalizer["The exchange is being asked about the gift card …"].Value,
+        ["card_unread"] = StringLocalizer["No answer came back, and nothing was redeemed. Please try again."].Value,
+        ["card_no_answer"] = StringLocalizer["No answer came back. If the gift card was redeemed, the payment shows on this invoice shortly. You can enter the card again: it is not redeemed a second time."].Value
     };
 }
 
 @*
-    The picker of the network. Every rule stands under the component's own class, so none of them reaches the
-    checkout page around it, and every colour is the theme's: the light and the dark theme and a store's
-    own colours are followed without a word here. Sides are named by the direction of the text, not by left and right.
+    The steps of the component: the picker of the network, the step that shows where to pay, and the step
+    that takes a gift card where the store takes one. Every rule
+    stands under the class of its step, so none of them reaches the checkout page around it, and every colour
+    is the theme's: the light and the dark theme and a store's own colours are followed without a word here.
+    Sides are named by the direction of the text, not by left and right. There is one layout for every
+    width: BTCPay Server's payment box is 256 to 320px wide on a phone, a tablet and a desktop alike, so
+    nothing here asks for the width of the screen, and what does not fit a line takes another.
 *@
 <style>
     .exchangepay-networks .exchangepay-search {
@@ -170,14 +204,186 @@
     .exchangepay-networks .exchangepay-search-clear:focus-visible {
         outline-offset: -2px;
     }
+    /* The sign that a pick is on its way stands where the mark of the network in use stands, so the row keeps its height. */
+    .exchangepay-networks .exchangepay-network-busy {
+        display: flex;
+        flex: 0 0 auto;
+    }
+    /* A finger needs 44px to hit a button. */
+    .exchangepay-networks .exchangepay-keep,
+    .exchangepay-networks .exchangepay-retry {
+        min-height: 2.75rem;
+    }
+    .exchangepay-networks .exchangepay-hint,
+    .exchangepay-networks .exchangepay-none {
+        color: var(--btcpay-body-text);
+        overflow-wrap: break-word;
+    }
+
+    /* The network that was picked, and beside it the way back. A long name takes the line and the button the next. */
+    .exchangepay-pay .exchangepay-summary {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        column-gap: .75rem;
+        margin-bottom: .5rem;
+    }
+    .exchangepay-pay .exchangepay-summary-text {
+        flex: 1 1 auto;
+        min-width: 0;
+        margin: 0;
+        overflow-wrap: anywhere;
+        text-align: start;
+    }
+    .exchangepay-pay .exchangepay-change {
+        flex: 0 0 auto;
+        min-width: 2.75rem;
+        min-height: 2.75rem;
+    }
+    /* What the payer has to read is as large as the page's text and has its colour. */
+    .exchangepay-pay .exchangepay-note,
+    .exchangepay-pay .exchangepay-caption,
+    .exchangepay-pay .exchangepay-only {
+        margin: .5rem 0 0;
+        color: var(--btcpay-body-text);
+        overflow-wrap: break-word;
+    }
+    .exchangepay-pay .exchangepay-caption {
+        text-align: center;
+    }
+    .exchangepay-pay .exchangepay-only {
+        display: flex;
+        align-items: flex-start;
+        gap: .5rem;
+        margin-top: 1rem;
+    }
+    .exchangepay-pay .exchangepay-only-icon {
+        display: flex;
+        flex: 0 0 auto;
+    }
+    .exchangepay-pay .exchangepay-only-icon .icon {
+        --icon-size: 1.25rem;
+    }
+    .exchangepay-pay .exchangepay-only-text {
+        flex: 1 1 auto;
+        min-width: 0;
+    }
+    /*
+        Copying is what the payer does on this step. BTCPay Server's component draws its copy button as small
+        as its icon; here the button is as large as a finger and stands at the end of its row, the same
+        place in every row. The text beside it gets what is left of the row and is shortened with a sign
+        where it is longer.
+    */
+    .exchangepay-pay .exchangepay-field .clipboard-button {
+        display: inline-flex;
+        flex: 0 0 auto;
+        align-items: center;
+        justify-content: center;
+        min-width: 2.75rem;
+        min-height: 2.75rem;
+        margin-inline-start: auto;
+    }
+    .exchangepay-pay .exchangepay-field .clipboard-button .icon {
+        --icon-size: 1.25rem;
+    }
+    .exchangepay-pay .exchangepay-field .truncate-center .truncate-center-truncated {
+        flex: 0 1 auto;
+        min-width: 0;
+        max-width: calc(100% - 3.25rem);
+    }
+    .exchangepay-pay .exchangepay-field .truncate-center .truncate-center-start {
+        flex: 0 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    /* What is rarely needed stands one step away, in the page: the box is too narrow for a window over it. */
+    .exchangepay-pay .exchangepay-more-title {
+        min-height: 2.75rem;
+        padding-top: .75rem;
+        padding-bottom: .75rem;
+        color: var(--btcpay-body-text);
+        font-weight: var(--btcpay-font-weight-semibold);
+        text-align: start;
+    }
+    .exchangepay-pay .exchangepay-more-title:focus-visible {
+        outline: 2px solid var(--btcpay-primary);
+        outline-offset: 2px;
+    }
+    .exchangepay-pay .exchangepay-more-text {
+        margin: 0 0 .5rem;
+        color: var(--btcpay-body-text);
+        overflow-wrap: break-word;
+        text-align: start;
+    }
+    /* The whole address, to compare with what the wallet shows: in groups of four, on as many lines as it needs. */
+    .exchangepay-pay .exchangepay-whole {
+        margin: 0 0 .5rem;
+        color: var(--btcpay-body-text);
+        font-family: var(--btcpay-font-monospace);
+        overflow-wrap: anywhere;
+        text-align: start;
+    }
+    .exchangepay-pay .exchangepay-group {
+        display: inline-block;
+        margin-inline-end: .5em;
+    }
+
+    /* The gift card: the way into the step under the other two, and the step itself. A finger needs 44px to hit a button. */
+    .exchangepay-card .exchangepay-card-open,
+    .exchangepay-card .exchangepay-card-go,
+    .exchangepay-card .exchangepay-card-back {
+        min-height: 2.75rem;
+    }
+    .exchangepay-card .exchangepay-card-open {
+        margin-top: .5rem;
+    }
+    .exchangepay-card .exchangepay-card-row {
+        margin-bottom: .75rem;
+    }
+    .exchangepay-card .exchangepay-card-label {
+        color: var(--btcpay-body-text);
+        overflow-wrap: break-word;
+    }
+    .exchangepay-card .exchangepay-card-field {
+        /* A phone zooms the page into a field whose text is smaller than 16px. */
+        font-size: 1rem;
+        font-size: max(1rem, 16px);
+        min-height: 2.75rem;
+        text-align: start;
+    }
+    /* What is typed from a card is compared letter by letter with the card. */
+    .exchangepay-card .exchangepay-card-typed {
+        font-family: var(--btcpay-font-monospace);
+    }
+    /* What the payer has to read before the card is gone is as large as the page's text and has its colour. */
+    .exchangepay-card .exchangepay-card-name,
+    .exchangepay-card .exchangepay-card-holds,
+    .exchangepay-card .exchangepay-card-note {
+        margin: 0 0 .75rem;
+        color: var(--btcpay-body-text);
+        overflow-wrap: break-word;
+    }
+    .exchangepay-card .exchangepay-card-name,
+    .exchangepay-card .exchangepay-card-holds {
+        font-weight: var(--btcpay-font-weight-semibold);
+    }
+    .exchangepay-card .exchangepay-card-error,
+    .exchangepay-card .exchangepay-card-result {
+        overflow-wrap: break-word;
+    }
 </style>
 
 <template id="@ExchangePayConstants.CheckoutComponentName">
     <div class="payment-box exchangepay">
-        <div v-if="picking" class="exchangepay-networks text-start">
+        <div v-if="picking && !carding" class="exchangepay-networks text-start">
             @* The server took the address back under an open page. Who copied it before must not use it. *@
             <div v-if="withdrawn" class="exchangepay-withdrawn alert alert-warning mb-3" role="alert">{{ tx('withdrawn') }}</div>
-            <h6 id="ExchangePayNetworksTitle" class="text-center mb-3">{{ tx('pick_title', [info.asset]) }}</h6>
+            @* The heading of the step. It can be given the focus, and gets it when the step comes up, without being a stop of the Tab key. *@
+            <h6 v-if="networks.length" id="ExchangePayNetworksTitle" ref="title" tabindex="-1" class="text-center mb-3">{{ tx('pick_title', [assetLabel]) }}</h6>
+            @* BTCPay Server does not offer the method without a network, so this is not expected. A question with no answer to pick would say nothing. *@
+            <p v-else class="exchangepay-none mb-0" role="alert">{{ tx('no_networks') }}</p>
             @*
                 An exchange can offer a dozen networks and more for one asset. A long list gets a field that
                 narrows it while the payer types, and stays in the page: a list that opens over the page is cut
@@ -198,6 +404,8 @@
             </div>
             @* Who does not see the list shrink hears how much of it is left. *@
             <div v-if="searchable" class="exchangepay-match-count visually-hidden" role="status" aria-live="polite">{{ matchCount }}</div>
+            @* Who does not see the sign in the row that was pressed hears that the address is being prepared. The element is there before its words: a screen reader says only what changes in an element it already knows. *@
+            <div class="exchangepay-status visually-hidden" role="status" aria-live="polite">{{ busy ? tx('preparing') : '' }}</div>
             <div v-if="matches.length" ref="list" class="list-group exchangepay-list" :class="{ 'exchangepay-list-bounded': searchable }"
                  role="group" aria-labelledby="ExchangePayNetworksTitle" tabindex="-1">
                 <button type="button" v-for="n in matches" :key="n.id"
@@ -213,91 +421,208 @@
                         </span>
                     </span>
                     <span v-if="current(n)" class="exchangepay-network-check" aria-hidden="true"><vc:icon symbol="checkmark" /></span>
+                    @* The payer looks at the row that was pressed: the sign that its address is being prepared stands in it. *@
+                    <span v-else-if="pending === n.id" class="exchangepay-network-busy" aria-hidden="true"><span class="spinner-border spinner-border-sm"></span></span>
                 </button>
             </div>
             <div v-else-if="networks.length" class="exchangepay-no-match">
                 <p class="mb-1">{{ tx('no_match', [query.trim()]) }}</p>
                 <button type="button" class="btn btn-link" v-on:click="showAll">{{ tx('show_all') }}</button>
             </div>
-            <div v-if="busy" class="small text-muted text-center mt-3" role="status">
-                <span class="spinner-border spinner-border-sm me-1"></span>{{ tx('preparing') }}
-            </div>
-            <div v-if="error" class="alert alert-danger mt-3 mb-0" role="alert">{{ error }}</div>
-            <p class="small text-muted text-center mt-3 mb-0">{{ tx('pick_hint') }}</p>
-            <button v-if="selected" type="button" class="btn btn-link w-100 mt-2" :disabled="busy" v-on:click="choosing = false">
-                {{ tx('keep_network', [selected.networkName]) }}
+            @* What went wrong, and the way on right under it. The list stays as it was, with what was typed into the search. *@
+            <div v-if="error" class="exchangepay-error alert alert-danger mt-3 mb-0" role="alert">{{ error }}</div>
+            <button v-if="error && failed" type="button" class="btn btn-primary w-100 mt-2 exchangepay-retry" :disabled="busy" v-on:click="pick(failed)">{{ tx('try_again') }}</button>
+            <p v-if="networks.length" class="exchangepay-hint text-center mt-3 mb-0">{{ tx('pick_hint') }}</p>
+            <button v-if="selected" type="button" class="btn btn-link w-100 mt-2 exchangepay-keep" :disabled="busy" v-on:click="keep">
+                {{ tx('keep_network', [isolated(selected.networkName)]) }}
             </button>
         </div>
 
-        <div v-else class="exchangepay-pay">
-            <div v-if="selected.exactAmount" class="alert alert-warning text-start mb-3" role="alert">
-                <strong>{{ tx('exact_title', [model.due, info.asset]) }}</strong>
-                <div class="small mt-1">{{ tx('exact_body') }}</div>
-            </div>
-            <div v-else class="small text-muted text-start mb-3">
-                {{ model.isUnsetTopUp ? tx('any_amount_body', [info.asset]) : tx('partial_body', [model.due, info.asset]) }}
-            </div>
-
+        <div v-else-if="!carding" class="exchangepay-pay text-start">
             @*
-                What the payer copies is shown the way BTCPay Server's checkout shows an address: its component
-                for long texts, with the button that copies the whole text. The component's elastic form, which
-                keeps the start and the end of an address in view whatever the width, cuts a text of up to twice
-                its padding short without a sign, so only a longer address takes it; an amount, a memo and a
-                short address take the plain form, which shows such a text whole.
+                The step the payer has done, as one line: what is paid and on which network, with the way back
+                beside it. The line is the heading of this step and gets the focus when the step comes up.
             *@
-            <div v-if="selected.exactAmount" class="input-group mb-3">
-                <div class="form-floating" id="ExchangePayAmount">
-                    <vc:truncate-center text="plainDue" is-vue="true" padding="15" classes="form-control-plaintext" />
-                    <label>{{ tx('amount', [info.asset]) }}</label>
-                </div>
+            <div class="exchangepay-summary">
+                <h6 id="ExchangePayPayTitle" ref="title" tabindex="-1" class="exchangepay-summary-text">{{ tx('summary', [assetLabel, isolated(selected.networkName)]) }}</h6>
+                <button v-if="networks.length > 1" type="button" class="btn btn-link exchangepay-change" :aria-label="tx('change_network')" v-on:click="choose">{{ tx('change') }}</button>
             </div>
-
-            <div class="alert alert-info text-start small mb-3" role="alert">
-                {{ tx('network_only', [info.asset, selected.networkName]) }}
-            </div>
+            @* Who does not see the label of a row change hears what was copied. The element is there before its words. *@
+            <div class="exchangepay-copied visually-hidden" role="status" aria-live="polite">{{ copiedNote }}</div>
 
             <template v-if="memoMissing">
                 @* "Choose another network" is said only where the button to do it is shown. *@
                 <div class="exchangepay-memo-missing alert alert-danger text-start" role="alert">{{ tx(networks.length > 1 ? 'memo_missing' : 'memo_missing_only') }}</div>
             </template>
             <template v-else>
-                @* Before the QR code and the address: a payer who scans the code or copies the address and reads no further has read this. *@
-                <div v-if="selected.memo" class="exchangepay-memo-warning alert alert-danger text-start mb-3" role="alert">
+                @*
+                    What the payer copies is shown the way BTCPay Server's checkout shows an address: its component
+                    for long texts, with the button that copies the whole text. The component's elastic form, which
+                    keeps the start and the end of an address in view whatever the width, cuts a text of up to twice
+                    its padding short without a sign, so only a longer address takes it; an amount, a memo and a
+                    short address take the plain form, which shows such a text whole. A press anywhere on a row
+                    copies its text, as a press on the QR code copies the address: the row is the large thing to
+                    hit, its button the sign of it and the stop of the Tab key.
+                *@
+                @* A wallet's send form asks for the address, the network and the amount. The amount is copied like the other two whenever the invoice names one. *@
+                <div v-if="!anyAmount" class="exchangepay-field input-group clipboard-button" :data-clipboard="plainDue"
+                     data-clipboard-confirm-element="#ExchangePayAmount [data-clipboard]" v-on:click="copied('amount', $event)">
+                    <div class="form-floating" id="ExchangePayAmount" v-copy-name="tx('copy_amount')">
+                        <vc:truncate-center text="plainDue" is-vue="true" padding="15" classes="form-control-plaintext" />
+                        <label>{{ copiedWhat === 'amount' ? tx('copied_amount') : tx('amount', [info.asset]) }}</label>
+                    </div>
+                </div>
+                <p v-else class="exchangepay-note">
+                    {{ tx('any_amount_body', [info.asset]) }}
+                    <span v-if="selected.minDeposit">{{ tx('min_deposit_note', [selected.minDeposit, info.asset]) }}</span>
+                </p>
+                @* Said at the amount, in the size of the page's text. Why it is so stands under "Details". *@
+                <p v-if="selected.exactAmount" class="exchangepay-note exchangepay-exact">{{ tx('exact_note') }}</p>
+
+                @*
+                    The one coloured box of the step, and only on a network that needs a memo or tag. Before the
+                    QR code and the address: a payer who scans the code or copies the address and reads no
+                    further has read this.
+                *@
+                <div v-if="selected.memo" class="exchangepay-memo-warning alert alert-danger text-start mt-3 mb-3" role="alert">
                     <strong>{{ tx('memo_required') }}</strong>
-                    <div class="small mt-1">{{ tx('memo_qr') }}</div>
+                    <div class="mt-1">{{ tx('memo_qr') }}</div>
                 </div>
                 @* As on BTCPay Server's own checkout, a click on the code copies the address and the address' copy button says so: without a place to say it, the copy script writes its word over the code. *@
-                <div class="qr-container clipboard-button" :data-qr-value="selected.address" :data-clipboard="selected.address" data-clipboard-confirm-element="#ExchangePayAddress [data-clipboard]">
+                <div class="qr-container clipboard-button mt-3" :data-qr-value="selected.address" :data-clipboard="selected.address"
+                     data-clipboard-confirm-element="#ExchangePayAddress [data-clipboard]" v-on:click="copied('address', $event)">
                     <div>
                         <qrcode :value="selected.address" tag="div" :options="qrOptions" />
                     </div>
                     <img class="qr-icon" :src="model.cryptoImage" :alt="model.paymentMethodName" />
                 </div>
-                <div class="input-group mt-3">
-                    <div class="form-floating" id="ExchangePayAddress">
+                @* A payer who scans expects the amount to come with the address. The code holds the address alone. *@
+                <p class="exchangepay-caption">{{ tx('qr_caption') }}</p>
+                <div class="exchangepay-field input-group clipboard-button mt-3" :data-clipboard="selected.address"
+                     data-clipboard-confirm-element="#ExchangePayAddress [data-clipboard]" v-on:click="copied('address', $event)">
+                    <div class="form-floating" id="ExchangePayAddress" v-copy-name="tx('copy_address')">
                         <template v-if="selected.address.length > 30">
                             <vc:truncate-center text="selected.address" is-vue="true" padding="15" elastic="true" classes="form-control-plaintext" />
                         </template>
                         <template v-else>
                             <vc:truncate-center text="selected.address" is-vue="true" padding="15" classes="form-control-plaintext" />
                         </template>
-                        <label>{{ tx('address_on', [selected.networkName]) }}</label>
+                        <label>{{ copiedWhat === 'address' ? tx('copied_address') : tx('address') }}</label>
                     </div>
                 </div>
-                <div v-if="selected.memo" class="exchangepay-memo input-group mt-3">
-                    <div class="form-floating" id="ExchangePayMemo">
+                @*
+                    The row shows the start and the end of a long address. A careful payer compares all of it with
+                    what the wallet shows, on a phone too, where no pointer hovers over the row.
+                *@
+                <details class="exchangepay-more exchangepay-full">
+                    <summary class="exchangepay-more-title">{{ tx('full_address') }}</summary>
+                    @* An address reads from left to right in every language, and is no word to translate. *@
+                    <p class="exchangepay-whole" dir="ltr" translate="no"><span v-for="(group, index) in addressGroups" :key="index" class="exchangepay-group">{{ group }}</span></p>
+                </details>
+                <div v-if="selected.memo" class="exchangepay-memo exchangepay-field input-group clipboard-button mt-3" :data-clipboard="selected.memo"
+                     data-clipboard-confirm-element="#ExchangePayMemo [data-clipboard]" v-on:click="copied('memo', $event)">
+                    <div class="form-floating" id="ExchangePayMemo" v-copy-name="tx('copy_memo')">
                         <vc:truncate-center text="selected.memo" is-vue="true" padding="15" classes="form-control-plaintext" />
-                        <label>{{ tx('memo') }}</label>
+                        <label>{{ copiedWhat === 'memo' ? tx('copied_memo') : tx('memo') }}</label>
                     </div>
                 </div>
-            </template>
 
-            <div v-if="selected.minDeposit" class="small text-muted text-start mt-3">
-                {{ tx('min_deposit_note', [selected.minDeposit, info.asset]) }}
-            </div>
-            <button v-if="networks.length > 1" type="button" class="btn btn-link w-100 mt-3" v-on:click="choose">
-                {{ tx('change_network') }}
-            </button>
+                @* A plain sentence with a sign beside it: the network stands in the heading already, and a second coloured box would take from the first. *@
+                <p class="exchangepay-only">
+                    <span class="exchangepay-only-icon" aria-hidden="true"><vc:icon symbol="warning" /></span>
+                    <span class="exchangepay-only-text">{{ tx('network_only', [info.asset, isolated(selected.networkName)]) }}</span>
+                </p>
+                @* The payment is found in the exchange account's list of deposits, which takes a while after the payer pressed "send": the page that stays as it is does not mean that nothing came. *@
+                <p class="exchangepay-note exchangepay-after">{{ tx('after_sending') }}</p>
+                <details v-if="!anyAmount" class="exchangepay-more exchangepay-details">
+                    <summary class="exchangepay-more-title">{{ tx('details') }}</summary>
+                    <p class="exchangepay-more-text">{{ tx(selected.exactAmount ? 'exact_body' : 'partial_body') }}</p>
+                    <p v-if="selected.minDeposit" class="exchangepay-more-text">{{ tx('min_deposit_note', [selected.minDeposit, info.asset]) }}</p>
+                </details>
+            </template>
+        </div>
+
+        @*
+            A gift card of an exchange in place of a transfer, where the store takes one. It pays the invoice
+            and not one of its assets or networks, so it is no part of the two steps: closed, it is one button
+            under them, and open it stands in their place. Which cards the store takes, what the exchange
+            calls them and what it asks for come from the server with the rest of the checkout's data.
+        *@
+        <div v-if="cards.length" class="exchangepay-card text-start">
+            <button v-if="!carding" type="button" class="btn btn-link w-100 exchangepay-card-open" v-on:click="openCard">{{ tx('card_open') }}</button>
+            <template v-else>
+                <h6 id="ExchangePayCardTitle" ref="title" tabindex="-1" class="text-center mb-3">{{ tx('card_open') }}</h6>
+                @* Who does not see the sign in the button hears that the exchange is being asked. The element is there before its words. *@
+                <div class="exchangepay-card-status visually-hidden" role="status" aria-live="polite">{{ cardBusy ? tx('card_busy') : '' }}</div>
+
+                <template v-if="cardStage === 'form'">
+                    @* What went wrong, over the fields it is about. They keep what was typed. *@
+                    <div v-if="cardError" class="exchangepay-card-error alert alert-danger" role="alert">{{ cardError }}</div>
+                    @* The name the exchange gives its product: who holds one knows it by that name, in every language. *@
+                    <div v-if="cards.length > 1" class="exchangepay-card-row">
+                        <label class="form-label exchangepay-card-label" for="ExchangePayCardKind">{{ tx('card_kind') }}</label>
+                        <select id="ExchangePayCardKind" class="form-select exchangepay-card-field" :disabled="cardBusy" v-on:change="chooseKind($event.target.value)">
+                            <option v-for="k in cards" :key="k.id" :value="k.id" :selected="k.id === cardChosen.id" translate="no">{{ k.name }}</option>
+                        </select>
+                    </div>
+                    <p v-else class="exchangepay-card-name" translate="no"><bdi>{{ cardChosen.name }}</bdi></p>
+                    @*
+                        The fields are named the way the exchange names them on the card. Nothing fills them in
+                        and nothing remembers them: a code is money. Not v-model, as in the search of the networks.
+                    *@
+                    <div class="exchangepay-card-row">
+                        <label class="form-label exchangepay-card-label" for="ExchangePayCardCode"><bdi>{{ cardChosen.codeLabel }}</bdi></label>
+                        <input id="ExchangePayCardCode" type="text" class="form-control exchangepay-card-field exchangepay-card-typed" dir="ltr" translate="no"
+                               :value="cardCode" maxlength="@BTCPayServer.Plugins.ExchangePay.Services.GiftCardPayments.MaxCodeLength" :disabled="cardBusy"
+                               autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next"
+                               v-on:input="cardCode = $event.target.value" v-on:keydown.enter.prevent="proceed" />
+                    </div>
+                    @* Only where the exchange reads by the number what a card holds, before anything is redeemed. *@
+                    <div v-if="cardChosen.numberLabel" class="exchangepay-card-row">
+                        <label class="form-label exchangepay-card-label" for="ExchangePayCardNumber"><bdi>{{ cardChosen.numberLabel }}</bdi></label>
+                        <input id="ExchangePayCardNumber" type="text" class="form-control exchangepay-card-field exchangepay-card-typed" dir="ltr" translate="no"
+                               :value="cardNumber" maxlength="@BTCPayServer.Plugins.ExchangePay.Services.GiftCardPayments.MaxNumberLength" :disabled="cardBusy"
+                               autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next"
+                               v-on:input="cardNumber = $event.target.value" v-on:keydown.enter.prevent="proceed" />
+                    </div>
+                    @* Only where whoever made a code can have put a passphrase on it. *@
+                    <div v-if="cardChosen.passphrase" class="exchangepay-card-row">
+                        <label class="form-label exchangepay-card-label" for="ExchangePayCardPassphrase">{{ tx('card_passphrase') }}</label>
+                        <input id="ExchangePayCardPassphrase" type="text" class="form-control exchangepay-card-field exchangepay-card-typed" dir="ltr" translate="no"
+                               :value="cardPassphrase" maxlength="@BTCPayServer.Plugins.ExchangePay.Services.GiftCardPayments.MaxPassphraseLength" :disabled="cardBusy"
+                               autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next"
+                               v-on:input="cardPassphrase = $event.target.value" v-on:keydown.enter.prevent="proceed" />
+                    </div>
+                    @* Nothing is redeemed by this press: the next thing the payer sees says what a yes will do. *@
+                    <button type="button" class="btn btn-primary w-100 exchangepay-card-go" :disabled="cardBusy || !cardReady" v-on:click="proceed">
+                        <span v-if="cardBusy" class="spinner-border spinner-border-sm" aria-hidden="true"></span>
+                        {{ tx('card_continue') }}
+                    </button>
+                    <button type="button" class="btn btn-link w-100 mt-2 exchangepay-card-back" :disabled="cardBusy" v-on:click="closeCard">{{ tx('card_back') }}</button>
+                </template>
+
+                @*
+                    A redeemed card does not come back. Before the press that redeems, the payer reads what the
+                    card holds, in the server's words, where the exchange reads a card first, and that nobody
+                    knows it yet where it does not.
+                *@
+                <template v-else-if="cardStage === 'confirm'">
+                    <p class="exchangepay-card-holds">{{ cardHolds ? cardHolds.text : tx('card_unseen') }}</p>
+                    <p class="exchangepay-card-note">{{ tx('card_whole') }}</p>
+                    <button type="button" class="btn btn-primary w-100 exchangepay-card-go" :disabled="cardBusy" v-on:click="send">
+                        <span v-if="cardBusy" class="spinner-border spinner-border-sm" aria-hidden="true"></span>
+                        {{ tx('card_redeem') }}
+                    </button>
+                    <button type="button" class="btn btn-link w-100 mt-2 exchangepay-card-back" :disabled="cardBusy" v-on:click="cardShow('form')">{{ tx('card_change') }}</button>
+                </template>
+
+                @* What became of the card, in the server's words. Green only where the invoice got the payment. *@
+                <template v-else>
+                    <div class="exchangepay-card-result alert" :class="cardResult.outcome === 'credited' ? 'alert-success' : 'alert-warning'" role="alert">{{ cardResult.text }}</div>
+                    <button type="button" class="btn btn-primary w-100 exchangepay-card-go" v-on:click="cardShow('form')">{{ tx('card_another') }}</button>
+                    <button type="button" class="btn btn-link w-100 mt-2 exchangepay-card-back" v-on:click="closeCard">{{ tx('card_back') }}</button>
+                </template>
+            </template>
         </div>
     </div>
 </template>
@@ -308,15 +633,39 @@
         const dataKey = @Safe.Json(ExchangePayConstants.CheckoutDataKey);
         // Up to this many networks the whole list is in view on a phone: it needs no search and no limit to its height.
         const shortList = 6;
+        // A call that prepares an address is given up after this many milliseconds. A call without an end
+        // would leave every row of the list switched off.
+        const reserveLimit = 30000;
+        // BTCPay Server's copy script shows its check mark for this long; the words that say what was copied stay as long.
+        const copiedFor = 2500;
+        // How often, and every how many milliseconds, the mark of that script is looked for after a press.
+        const copyLooks = 15, copyLookEvery = 100;
+        // A call about a gift card is given up after this many milliseconds. The server waits for its turn
+        // at the exchange and asks it twice at the most, each with a limit of its own; this is longer than all of it.
+        const cardLimit = 100000;
+        // What the step for a gift card starts with, and goes back to: nothing that was typed and nothing that was answered.
+        const cardStart = () => ({ cardStage: 'form', cardCode: '', cardNumber: '', cardPassphrase: '', cardError: null, cardHolds: null, cardResult: null });
         // What the payer types is compared without case, accents, spaces and punctuation: "BEP 20", "bep-20"
         // and "bep20" are one, and so are the dotted and the dotless i of a Turkish keyboard.
         const plain = text => (text == null ? '' : String(text)).toLowerCase().normalize('NFKD').replace(/\u0131/g, 'i').replace(/[^\p{L}\p{N}]+/gu, '');
+        // A name inside a sentence, kept apart from the direction of the text around it, as <bdi> keeps an
+        // element apart: "Tron (TRC20)" keeps its brackets in place in a sentence that runs from right to left.
+        const isolate = text => '\u2068' + (text == null ? '' : String(text)) + '\u2069';
+        // BTCPay Server's component for long texts draws its copy button as an icon without a name: a screen
+        // reader would say "button" and no more. The buttons of a row are named when the row comes into the
+        // page and whenever the page is drawn again, which can swap one form of the address for the other.
+        const nameCopyButtons = (row, binding) => row.querySelectorAll('button[data-clipboard]').forEach(button => {
+            button.setAttribute('aria-label', binding.value);
+            button.setAttribute('title', binding.value);
+        });
         Vue.component(@Safe.Json(ExchangePayConstants.CheckoutComponentName), {
             props: ['model', 'nfcSupported', 'nfcScanning', 'nfcErrorMessage', 'nfcWarningMessage'],
             template: @Safe.Json("#" + ExchangePayConstants.CheckoutComponentName),
             components: { qrcode: VueQrcode },
+            directives: { copyName: { inserted: nameCopyButtons, componentUpdated: nameCopyButtons } },
             data () {
-                return { choosing: false, busy: false, error: null, withdrawn: false, query: '' };
+                return { choosing: false, busy: false, pending: null, error: null, failed: null, withdrawn: false, query: '', copiedWhat: null,
+                    cardOpen: false, cardKind: null, cardBusy: false, ...cardStart() };
             },
             computed: {
                 info () {
@@ -330,6 +679,23 @@
                 },
                 picking () {
                     return this.choosing || !this.selected;
+                },
+                assetLabel () {
+                    // What the store calls the asset, with the code a wallet lists it under: "Dollar Tether (USDT)".
+                    // A name that is the code again is said once.
+                    const code = this.info.asset, name = (this.info.assetName || '').trim();
+                    return name && plain(name) !== plain(code) ? this.tx('asset_named', [name, code]) : code;
+                },
+                anyAmount () {
+                    // An invoice of any amount names none: there is nothing to copy, and nothing to pay in parts.
+                    return !!this.selected && !this.selected.exactAmount && !!this.model.isUnsetTopUp;
+                },
+                addressGroups () {
+                    // Four characters are compared at a glance; forty are not.
+                    return this.selected && this.selected.address ? this.selected.address.match(/.{1,4}/gu) : [];
+                },
+                copiedNote () {
+                    return this.copiedWhat ? this.tx('copied_' + this.copiedWhat) : '';
                 },
                 searchable () {
                     return this.networks.length > shortList;
@@ -360,6 +726,21 @@
                 plainDue () {
                     // Amounts can be shown with spaces between groups of digits; what is copied has none.
                     return (this.model.due || '').toString().replace(/\s/g, '');
+                },
+                cards () {
+                    // The gift cards the store takes for this invoice. None, and the page says nothing about gift cards.
+                    return (this.info.giftCards && this.info.giftCards.kinds) || [];
+                },
+                carding () {
+                    return this.cardOpen && this.cards.length > 0;
+                },
+                cardChosen () {
+                    return this.cards.find(kind => kind.id === this.cardKind) || this.cards[0] || null;
+                },
+                cardReady () {
+                    // Blanks are no part of a code or a number: the server takes them out, and a field of blanks is an empty one.
+                    const typed = text => text.replace(/\s/g, '').length > 0;
+                    return !!this.cardChosen && typed(this.cardCode) && (!this.cardChosen.numberLabel || typed(this.cardNumber));
                 }
             },
             watch: {
@@ -367,16 +748,24 @@
                 model (now, before) {
                     const selected = model => !!(model && model[dataKey] && model[dataKey].selected);
                     if (!before || now.paymentMethodId !== before.paymentMethodId) {
-                        // The payer moved to another payment method: nothing of the last one is kept.
+                        // The payer moved to another payment method: nothing of the last one is kept. The step
+                        // for a gift card is the invoice's and stays as it is: a card that is being redeemed
+                        // is answered for whatever the payer looks at meanwhile.
                         this.choosing = false;
                         this.busy = false;
+                        this.pending = null;
                         this.error = null;
+                        this.failed = null;
                         this.withdrawn = false;
                         this.query = '';
+                        this.copiedWhat = null;
                     } else if (selected(before) && !selected(now)) {
                         // The claim behind the address is gone, for example when a payment left a part of
                         // the invoice open and no account was free for the rest.
                         this.withdrawn = true;
+                    } else if (this.failed && this.current({ id: this.failed })) {
+                        // A pick that was given up, or whose news did not reach the page, went through after all.
+                        this.arrived();
                     }
                 },
                 // Whenever the list comes or goes: after a pick, when the payer asks for it again or keeps the
@@ -391,10 +780,35 @@
                     if (!Array.isArray(args)) return text;
                     return text.replace(/\{(\d+)\}/g, (match, index) => index < args.length && args[index] != null ? args[index] : match);
                 },
+                isolated (name) {
+                    return isolate(name);
+                },
+                focusStep () {
+                    // The step that was on the page is gone, and what had the focus with it. The focus goes to the
+                    // heading of the step that came: a keyboard and a screen reader go on from there, not from the top of the page.
+                    this.$nextTick(() => { if (this.$refs.title) this.$refs.title.focus(); });
+                },
                 choose () {
                     this.error = null;
+                    this.failed = null;
                     this.query = '';
                     this.choosing = true;
+                    this.focusStep();
+                },
+                keep () {
+                    this.choosing = false;
+                    this.focusStep();
+                },
+                arrived () {
+                    this.choosing = false;
+                    this.withdrawn = false;
+                    this.error = null;
+                    this.failed = null;
+                    this.focusStep();
+                },
+                fail (networkId, text) {
+                    this.failed = networkId;
+                    this.error = text;
                 },
                 current (network) {
                     return !!this.selected && this.selected.networkId === network.id;
@@ -417,38 +831,164 @@
                     if (this.matches.length === 1) this.pick(this.matches[0].id);
                     else if (this.$refs.list) this.$refs.list.focus();
                 },
+                copied (what, event) {
+                    // BTCPay Server's own script does the copying. Once the text is on the clipboard it marks the
+                    // button it shows its check mark on. The words follow that mark, so nothing is said to be
+                    // copied that was not: a browser can refuse the clipboard to a page.
+                    const pressed = event.target.closest('[data-clipboard]');
+                    if (!pressed) return;
+                    const elsewhere = pressed.dataset.clipboardConfirmElement;
+                    const marked = elsewhere && this.$el.querySelector(elsewhere) || pressed;
+                    // A press that came from the keyboard: that script takes the focus off what was pressed, and
+                    // the next Tab would start at the top of the page. The button gets it back.
+                    const byKeyboard = event.detail === 0;
+                    let looks = 0;
+                    const look = () => {
+                        if (marked.dataset.clipboardConfirming) {
+                            this.say(what);
+                            if (byKeyboard && this.$el.contains(pressed)) pressed.focus({ preventScroll: true });
+                        } else if (++looks < copyLooks) setTimeout(look, copyLookEvery);
+                    };
+                    setTimeout(look, copyLookEvery);
+                },
+                say (what) {
+                    this.copiedWhat = what;
+                    clearTimeout(this.copiedTimer);
+                    this.copiedTimer = setTimeout(() => { this.copiedWhat = null; }, copiedFor);
+                },
                 async pick (networkId) {
                     if (this.busy) return;
-                    if (this.selected && this.selected.networkId === networkId) {
-                        this.choosing = false;
+                    if (this.current({ id: networkId })) {
+                        this.keep();
                         return;
                     }
                     this.busy = true;
+                    this.pending = networkId;
                     this.error = null;
+                    this.failed = null;
                     const paymentMethodId = this.model.paymentMethodId;
+                    const limit = new AbortController();
+                    const timer = setTimeout(() => limit.abort(), reserveLimit);
                     try {
                         const response = await fetch((this.model.rootPath || '/') + this.info.selectPath, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-                            body: JSON.stringify({ network: networkId })
+                            body: JSON.stringify({ network: networkId }),
+                            signal: limit.signal
                         });
+                        clearTimeout(timer);
                         // The payer may have moved to another payment method while this was on its way.
                         if (paymentMethodId !== this.model.paymentMethodId) return;
                         if (response.ok) {
                             if (this.$root && typeof this.$root.fetchData === 'function') {
                                 await this.$root.fetchData();
                             }
-                            this.choosing = false;
-                            this.withdrawn = false;
+                            if (paymentMethodId !== this.model.paymentMethodId) return;
+                            // The server holds the network now. A page that did not get the news still shows
+                            // what it showed before: the address of the network the payer left is not shown
+                            // as the address of the one that was picked.
+                            if (this.current({ id: networkId })) this.arrived();
+                            else this.fail(networkId, this.tx('select_stale'));
                         } else {
                             let message = null;
                             try { message = (await response.json()).error; } catch (e) { }
-                            this.error = message || this.tx('select_failed');
+                            this.fail(networkId, message || this.tx('select_failed'));
                         }
                     } catch (e) {
-                        this.error = this.tx('select_failed');
+                        if (paymentMethodId !== this.model.paymentMethodId) return;
+                        this.fail(networkId, this.tx(limit.signal.aborted ? 'select_slow' : 'select_failed'));
                     } finally {
+                        clearTimeout(timer);
                         this.busy = false;
+                        this.pending = null;
+                    }
+                },
+                openCard () {
+                    Object.assign(this, cardStart());
+                    this.cardOpen = true;
+                    this.focusStep();
+                },
+                closeCard () {
+                    // What was typed does not wait in a page nobody looks at.
+                    Object.assign(this, cardStart());
+                    this.cardOpen = false;
+                    this.focusStep();
+                },
+                cardShow (stage) {
+                    // A yes is given to what stands on the page at that moment. Away from there it is no yes
+                    // any more: the next press on "continue" has the card read again and shown again.
+                    if (stage !== 'confirm') this.cardHolds = null;
+                    this.cardStage = stage;
+                    this.focusStep();
+                },
+                chooseKind (id) {
+                    // Another exchange's card: what was typed for the last one is not sent to this one.
+                    Object.assign(this, cardStart());
+                    this.cardKind = id;
+                },
+                proceed (event) {
+                    // The Enter that ends a composed word is no answer.
+                    if (event && event.isComposing) return;
+                    if (this.cardBusy || !this.cardReady) return;
+                    this.cardError = null;
+                    // Where the exchange reads a card by its number, the server says what the card holds, and
+                    // nothing is redeemed by asking. Elsewhere there is nothing to ask: the payer is told so.
+                    if (this.cardChosen.numberLabel) this.send();
+                    else this.cardShow('confirm');
+                },
+                async send () {
+                    const kind = this.cardChosen;
+                    if (this.cardBusy || !kind) return;
+                    const holds = this.cardHolds;
+                    // With a number, only a call that says yes to what the card holds redeems; without one, every call does.
+                    const redeems = !kind.numberLabel || !!holds;
+                    this.cardBusy = true;
+                    this.cardError = null;
+                    const limit = new AbortController();
+                    const timer = setTimeout(() => limit.abort(), cardLimit);
+                    let answer = null;
+                    try {
+                        const response = await fetch((this.model.rootPath || '/') + this.info.giftCards.path, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                            body: JSON.stringify({
+                                kind: kind.id,
+                                code: this.cardCode,
+                                number: kind.numberLabel ? this.cardNumber : null,
+                                passphrase: kind.passphrase ? this.cardPassphrase : null,
+                                confirmAsset: holds ? holds.asset : null,
+                                confirmAmount: holds ? holds.amount : null
+                            }),
+                            signal: limit.signal
+                        });
+                        // The server answers in words for the payer whatever the status of its answer is.
+                        answer = await response.json();
+                    } catch (e) {
+                        // No answer, or none that can be read: said below.
+                    } finally {
+                        clearTimeout(timer);
+                        this.cardBusy = false;
+                    }
+                    this.answered(answer, redeems);
+                },
+                answered (answer, redeems) {
+                    const outcome = answer && typeof answer.outcome === 'string' ? answer.outcome : '';
+                    const text = answer && typeof answer.text === 'string' ? answer.text : '';
+                    if (text && outcome === 'confirm' && answer.asset && answer.amount) {
+                        // Sent back as they came with the yes: the server redeems only what it would say again.
+                        this.cardHolds = { asset: answer.asset, amount: answer.amount, text: text };
+                        this.cardShow('confirm');
+                    } else if (text && (outcome === 'credited' || outcome === 'kept' || outcome === 'unknown')) {
+                        // The card is gone, or may be. What was typed is of no use any more and leaves the page.
+                        Object.assign(this, cardStart(), { cardResult: { outcome: outcome, text: text } });
+                        this.cardShow('done');
+                        // The invoice got a payment: the page around the component asks the server for the news.
+                        if (outcome === 'credited' && this.$root && typeof this.$root.fetchData === 'function') this.$root.fetchData();
+                    } else {
+                        // Turned down, or not answered. Without an answer to a call that redeems, the card may
+                        // be gone: the payer is not told that nothing happened.
+                        this.cardError = text || this.tx(redeems ? 'card_no_answer' : 'card_unread');
+                        this.cardShow('form');
                     }
                 }
             }

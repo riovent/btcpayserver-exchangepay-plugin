@@ -1,7 +1,5 @@
 using System.Data;
 using System.Linq.Expressions;
-using System.Security.Cryptography;
-using System.Text;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using ExchangePay.Core;
@@ -90,12 +88,20 @@ public sealed record PayerText(string Template, params object[] Arguments)
 }
 
 /// <summary>
+/// Where a page of the reservations that are due ended: the planned release time of its last reservation,
+/// and its id for those that are due at the same moment.
+/// </summary>
+public readonly record struct DuePosition(DateTimeOffset ReleaseAt, string Id);
+
+/// <summary>
 /// Sets an exchange account aside for an invoice and gives it back. The claim is global: the same exchange
 /// account connected to two stores is never reserved twice.
 /// </summary>
 public sealed class ReservationService(
     IDbContextFactory<ExchangePayDbContext> dbFactory,
     AccountService accounts,
+    AccountCatalogues catalogues,
+    AccountMarks marks,
     StoreSettingsService storeSettings,
     AddressCacheService addresses,
     IAccountHistoryReader reader,
@@ -126,7 +132,7 @@ public sealed class ReservationService(
             return new ReserveResult(ReserveOutcome.NetworkUnavailable, null, null, null);
 
         var offers = (await accounts.GetReceivingAccountsAsync(request.StoreId, cancellationToken))
-            .Select(a => (Account: a, Network: NetworkOptions.Find(AccountService.ParseCatalogue(a.Catalogue), asset, request.NetworkId)))
+            .Select(a => (a.Account, Network: NetworkOptions.Find(a.Catalogue, asset, request.NetworkId)))
             .Where(x => x.Network is not null)
             .Select(x => new Offer(x.Account, x.Network!))
             .ToList();
@@ -206,7 +212,9 @@ public sealed class ReservationService(
         if (existing is null)
             return null;
         var account = await db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == existing.AccountId, cancellationToken);
-        var network = account is null ? null : NetworkOptions.Find(AccountService.ParseCatalogue(account.Catalogue), existing.Asset, existing.NetworkId);
+        var network = account is null
+            ? null
+            : NetworkOptions.Find(await catalogues.OfAsync(db, account.Id, cancellationToken), existing.Asset, existing.NetworkId);
         return new ReserveResult(ReserveOutcome.Existing, existing, account, network);
     }
 
@@ -284,11 +292,15 @@ public sealed class ReservationService(
     private async Task<ClaimAttempt> TryClaimAsync(ReserveRequest request, string asset, ExchangePayStoreSettings settings,
         List<Offer> offers, IReadOnlyDictionary<string, DateTimeOffset> lastUsed, CancellationToken cancellationToken)
     {
+        // What holds for each account: the store's values, or the ones its exchange or the account itself has.
+        var own = offers.ToDictionary(o => o.Account.Id, o => settings.EffectiveFor(o.Account.Exchange, o.Account.Id), StringComparer.Ordinal);
         var candidates = offers.Select(o => new SlotCandidate
         {
             AccountKey = o.Account.AccountKey,
             AccountRef = o.Account.Id,
             NetworkScopeAllowed = ExchangeClientProvider.GetDescriptor(o.Account).NetworkKnownForEveryDeposit,
+            Scope = own[o.Account.Id].LockScope,
+            MaxAmountSlots = own[o.Account.Id].MaxAmountSlots,
             Priority = o.Account.Priority,
             LastUsed = lastUsed.TryGetValue(o.Account.AccountKey, out var used) ? used : null
         }).ToArray();
@@ -305,7 +317,7 @@ public sealed class ReservationService(
             // the transaction began. The level is named here so that neither the database server's default
             // nor the driver's decides it.
             await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
-            await LockAsync(db, "invoice|" + request.InvoiceId, cancellationToken);
+            await NamedLocks.TakeAsync(db, "invoice|" + request.InvoiceId, cancellationToken);
 
             var mine = await db.Reservations.AsNoTracking()
                 .Where(r => r.InvoiceId == request.InvoiceId)
@@ -325,7 +337,7 @@ public sealed class ReservationService(
 
             // Always in the same order, so two requests can never wait for each other.
             foreach (var bucket in buckets)
-                await LockAsync(db, "bucket|" + bucket, cancellationToken);
+                await NamedLocks.TakeAsync(db, "bucket|" + bucket, cancellationToken);
             var active = await db.Reservations.AsNoTracking()
                 .Where(r => r.Active && buckets.Contains(r.BucketKey))
                 .ToListAsync(cancellationToken);
@@ -336,12 +348,18 @@ public sealed class ReservationService(
                     request.AmountForSlot!, settings.MaxAmountSlots)
                 : SlotAllocator.PickReserved(candidates, asset, request.NetworkId, settings.LockScope, claims, settings.SlotOrder);
             if (choice is null)
+            {
+                // Written down because nothing else shows it: the payer reads a sentence and leaves, and
+                // the store's owner otherwise never learns that a sale found no free account.
+                logger.LogWarning("Invoice {InvoiceId}: no account is free for {Asset} on {Network}: {Accounts} account(s) offer it and {Held} claim(s) of other invoices hold them; the payer is asked to try again",
+                    request.InvoiceId, asset, request.NetworkId, candidates.Length, claims.Length);
                 return new ClaimAttempt(ReserveOutcome.Busy, null, null);
+            }
 
             var offer = offers.First(o => o.Account.Id == choice.Candidate.AccountRef);
             var now = time.GetUtcNow();
             var expires = request.InvoiceExpiresAt.ToUniversalTime();
-            var releaseAt = expires + settings.ReleaseGrace;
+            var releaseAt = expires + own[offer.Account.Id].ReleaseGrace;
             var row = new ReservationData
             {
                 Id = AccountService.NewId(),
@@ -416,7 +434,7 @@ public sealed class ReservationService(
         // From here on the reservation is complete; nothing below may make the caller give it back.
         try
         {
-            await accounts.MarkUsedAsync(offer.Account.Id, from, CancellationToken.None);
+            await marks.MarkUsedAsync(offer.Account.Id, from, CancellationToken.None);
         }
         catch (Exception ex)
         {
@@ -445,7 +463,7 @@ public sealed class ReservationService(
     {
         try
         {
-            await accounts.MarkErrorAsync(account.Id, ErrorText.Describe(ex),
+            await marks.MarkErrorAsync(account.Id, ErrorText.Describe(ex),
                 ex is ExchangeApiException { IsAuthenticationError: true }, CancellationToken.None);
         }
         catch (Exception markError)
@@ -473,16 +491,6 @@ public sealed class ReservationService(
         return last;
     }
 
-    private static Task LockAsync(ExchangePayDbContext db, string key, CancellationToken cancellationToken)
-    {
-        var id = LockId(key);
-        return db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({id})", cancellationToken);
-    }
-
-    /// <summary>A 64-bit number for an advisory lock, from a key that only this plugin uses.</summary>
-    internal static long LockId(string key) =>
-        BitConverter.ToInt64(SHA256.HashData(Encoding.UTF8.GetBytes("exchangepay|" + key)), 0);
-
     /// <summary>
     /// True when the database itself refused a reservation because an active one already holds the same
     /// claim (the unique index) or one that overlaps it (the exclusion constraint).
@@ -509,29 +517,42 @@ public sealed class ReservationService(
     private async Task<int> PlanReleaseAsync(string invoiceId, Func<ExchangePayStoreSettings, TimeSpan> delay, CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var storeIds = await db.Reservations.Where(r => r.InvoiceId == invoiceId && r.Active)
-            .Select(r => r.StoreId).Distinct().ToListAsync(cancellationToken);
+        // By account: the wait can be the store's, the one of the account's exchange or the account's own.
+        var held = await db.Reservations.Where(r => r.InvoiceId == invoiceId && r.Active)
+            .Select(r => new { r.StoreId, r.AccountId, r.AccountKey }).Distinct().ToListAsync(cancellationToken);
         var changed = 0;
-        foreach (var storeId in storeIds)
+        foreach (var claim in held)
         {
-            var releaseAt = time.GetUtcNow() + delay(await storeSettings.GetAsync(storeId, cancellationToken));
+            var settings = await storeSettings.GetForAccountAsync(claim.StoreId, AccountService.ExchangeOfKey(claim.AccountKey), claim.AccountId, cancellationToken);
+            var releaseAt = time.GetUtcNow() + delay(settings);
             // Only ever earlier: a second event must not keep an account away from other invoices for longer.
             changed += await db.Reservations
-                .Where(r => r.InvoiceId == invoiceId && r.StoreId == storeId && r.Active && r.ReleaseAt > releaseAt)
+                .Where(r => r.InvoiceId == invoiceId && r.StoreId == claim.StoreId && r.AccountId == claim.AccountId && r.Active && r.ReleaseAt > releaseAt)
                 .ExecuteUpdateAsync(s => s.SetProperty(r => r.ReleaseAt, releaseAt), cancellationToken);
         }
         return changed;
     }
 
-    /// <summary>The reservations whose planned release time has passed.</summary>
-    public async Task<IReadOnlyList<ReservationData>> GetDueAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// The reservations whose planned release time has passed, the one that is due for longest first, a
+    /// page at a time: after a server was down for long a great many are due at once, and nobody holds
+    /// all of them.
+    /// </summary>
+    /// <param name="after">Where the page before ended; null for the first page.</param>
+    /// <param name="take">How many reservations a page holds at most.</param>
+    public async Task<IReadOnlyList<ReservationData>> GetDueAsync(DuePosition? after, int take, CancellationToken cancellationToken = default)
     {
         var now = time.GetUtcNow();
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        return await db.Reservations.AsNoTracking()
-            .Where(r => r.Active && r.ReleaseAt <= now)
-            .OrderBy(r => r.ReleaseAt)
-            .ToListAsync(cancellationToken);
+        var due = db.Reservations.AsNoTracking().Where(r => r.Active && r.ReleaseAt <= now);
+        if (after is { } last)
+        {
+            // The first condition says nothing that the second does not. It is there for the database: with
+            // it the index over the release times is entered at the page's place and not read from its start.
+            due = due.Where(r => r.ReleaseAt >= last.ReleaseAt &&
+                                 (r.ReleaseAt > last.ReleaseAt || string.Compare(r.Id, last.Id) > 0));
+        }
+        return await due.OrderBy(r => r.ReleaseAt).ThenBy(r => r.Id).Take(take).ToListAsync(cancellationToken);
     }
 
     /// <summary>

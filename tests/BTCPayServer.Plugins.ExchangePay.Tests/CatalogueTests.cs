@@ -74,9 +74,9 @@ public sealed class CatalogueTests(TestDatabase database) : IClassFixture<TestDa
 
         Assert.Null(Assert.Single(account.Exchange.CatalogueReads));
         Assert.Equal(["DOT", "USDT"], Assets(await ViewAsync(host, account.Id)));
-        Assert.False(AccountService.DescribesAssetsOneByOne("binance"));
-        Assert.True(AccountService.DescribesAssetsOneByOne("kraken"));
-        Assert.False(AccountService.DescribesAssetsOneByOne("no-such-exchange"));
+        Assert.False(CatalogueReader.DescribesAssetsOneByOne("binance"));
+        Assert.True(CatalogueReader.DescribesAssetsOneByOne("kraken"));
+        Assert.False(CatalogueReader.DescribesAssetsOneByOne("no-such-exchange"));
     }
 
     [Fact]
@@ -160,11 +160,16 @@ public sealed class CatalogueTests(TestDatabase database) : IClassFixture<TestDa
         var callsBefore = account.Exchange.NetworkCalls;
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         account.Exchange.BeforeNetworks = token => release.Task.WaitAsync(token);
+        var waiting = 0;
+        host.CatalogueReader.Awaited += _ => Interlocked.Increment(ref waiting);
 
         var first = host.Accounts.RefreshCatalogueAsync(Store, account.Id);
         await UntilAsync(() => Task.FromResult(account.Exchange.NetworkCalls > callsBefore));
         var second = host.Accounts.RefreshCatalogueAsync(Store, account.Id);
-        var third = host.Accounts.RefreshCatalogueInBackgroundAsync(account.Id);
+        var third = host.CatalogueReader.ReadInBackgroundAsync(account.Id);
+        // A person's ask looks the account up before it reaches the read. The read is let go only when
+        // all three wait for it: an ask that came after the read was over would rightly get a new one.
+        await UntilAsync(() => Task.FromResult(Volatile.Read(ref waiting) == 3));
         account.Exchange.Offer("BTC", "bitcoin");
         release.SetResult();
 
@@ -188,9 +193,16 @@ public sealed class CatalogueTests(TestDatabase database) : IClassFixture<TestDa
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         account.Exchange.BeforeNetworks = token => release.Task.WaitAsync(token);
         host.Advance(TimeSpan.FromMinutes(3));
+        var waiting = 0;
+        host.CatalogueReader.Awaited += _ => Interlocked.Increment(ref waiting);
 
-        using var impatient = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => host.Accounts.RefreshCatalogueAsync(Store, account.Id, impatient.Token));
+        // The caller gives up once it waits for the read, and not while it still looks the account up:
+        // a read that was never started would have nothing to go on with.
+        using var impatient = new CancellationTokenSource();
+        var asked = host.Accounts.RefreshCatalogueAsync(Store, account.Id, impatient.Token);
+        await UntilAsync(() => Task.FromResult(Volatile.Read(ref waiting) == 1));
+        impatient.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => asked);
         Assert.Equal(TestHost.Start, (await ViewAsync(host, account.Id)).CatalogueAt);
 
         account.Exchange.Offer("BTC", "bitcoin");
@@ -211,9 +223,14 @@ public sealed class CatalogueTests(TestDatabase database) : IClassFixture<TestDa
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         account.Exchange.BeforeNetworks = token => release.Task.WaitAsync(token);
 
+        var waiting = 0;
+        host.CatalogueReader.Awaited += _ => Interlocked.Increment(ref waiting);
+
         var full = host.Accounts.RefreshCatalogueAsync(Store, account.Id);
         await UntilAsync(() => Task.FromResult(account.Exchange.NetworkCalls > callsBefore));
         var one = host.Accounts.AskAboutAssetAsync(Store, account.Id, "DOT");
+        // The question is on its way while the full read still runs, and not after it.
+        await UntilAsync(() => Task.FromResult(Volatile.Read(ref waiting) == 2));
         release.SetResult();
 
         Assert.Null(await full);
@@ -234,7 +251,7 @@ public sealed class CatalogueTests(TestDatabase database) : IClassFixture<TestDa
 
         Assert.Equal("The exchange could not be reached.", await host.Accounts.RefreshCatalogueAsync(Store, account.Id));
         var view = await ViewAsync(host, account.Id);
-        Assert.Equal(AccountService.CatalogueErrorPrefix + "The exchange could not be reached.", view.LastError);
+        Assert.Equal(CatalogueReader.ErrorPrefix + "The exchange could not be reached.", view.LastError);
         Assert.Equal(host.Now, view.LastErrorAt);
         Assert.Null(view.AuthFailedAt);
 
@@ -245,7 +262,7 @@ public sealed class CatalogueTests(TestDatabase database) : IClassFixture<TestDa
         Assert.Null(view.LastErrorAt);
 
         // What another read noted is not this read's to take away.
-        await host.Accounts.MarkErrorAsync(account.Id, "Deposits are suspended.", false);
+        await host.AccountMarks.MarkErrorAsync(account.Id, "Deposits are suspended.", false);
         Assert.Null(await host.Accounts.RefreshCatalogueAsync(Store, account.Id));
         Assert.Equal("Deposits are suspended.", (await ViewAsync(host, account.Id)).LastError);
     }
@@ -257,7 +274,7 @@ public sealed class CatalogueTests(TestDatabase database) : IClassFixture<TestDa
         var account = await host.AddAccountAsync(Store);
         account.Exchange.NetworksError = new HttpRequestException("connection refused");
 
-        Assert.Equal("The exchange could not be reached.", await host.Accounts.RefreshCatalogueInBackgroundAsync(account.Id));
+        Assert.Equal("The exchange could not be reached.", await host.CatalogueReader.ReadInBackgroundAsync(account.Id));
 
         var view = await ViewAsync(host, account.Id);
         Assert.Null(view.LastError);
@@ -265,11 +282,11 @@ public sealed class CatalogueTests(TestDatabase database) : IClassFixture<TestDa
         Assert.NotEmpty(view.Catalogue);
 
         account.Exchange.NetworksError = new ExchangeApiException(ExchangeKind.Binance, HttpStatusCode.Unauthorized, "-2015", "Invalid API-key.");
-        Assert.Contains("Invalid API-key.", await host.Accounts.RefreshCatalogueInBackgroundAsync(account.Id));
+        Assert.Contains("Invalid API-key.", await host.CatalogueReader.ReadInBackgroundAsync(account.Id));
 
         view = await ViewAsync(host, account.Id);
         Assert.Equal(host.Now, view.AuthFailedAt);
-        Assert.StartsWith(AccountService.CatalogueErrorPrefix, view.LastError);
+        Assert.StartsWith(CatalogueReader.ErrorPrefix, view.LastError);
         Assert.Contains("Invalid API-key.", view.LastError);
         // A read that works later does not undo it: only a saved key does.
         account.Exchange.NetworksError = null;
@@ -286,12 +303,12 @@ public sealed class CatalogueTests(TestDatabase database) : IClassFixture<TestDa
         await using (var db = database.CreateContext())
             await db.Accounts.Where(a => a.Id == account.Id).ExecuteUpdateAsync(s => s.SetProperty(a => a.Credentials, "not what this server wrote"));
 
-        var error = await host.Accounts.RefreshCatalogueInBackgroundAsync(account.Id);
+        var error = await host.CatalogueReader.ReadInBackgroundAsync(account.Id);
 
         Assert.Equal("The stored API key can't be read on this server. Enter the key again.", error);
         var row = await host.AccountRowAsync(account.Id);
         Assert.Equal(host.Now, row.AuthFailedAt);
-        Assert.Equal(AccountService.CatalogueErrorPrefix + error, row.LastError);
+        Assert.Equal(CatalogueReader.ErrorPrefix + error, row.LastError);
         Assert.Equal(callsBefore, account.Exchange.NetworkCalls);
     }
 
@@ -302,7 +319,7 @@ public sealed class CatalogueTests(TestDatabase database) : IClassFixture<TestDa
         var account = await host.AddAccountAsync(Store, "kraken");
         Assert.False(host.Exchanges.Created.Last().UnhurriedCatalogue);
 
-        await host.Accounts.RefreshCatalogueInBackgroundAsync(account.Id);
+        await host.CatalogueReader.ReadInBackgroundAsync(account.Id);
         Assert.True(host.Exchanges.Created.Last().UnhurriedCatalogue);
 
         await host.Accounts.RefreshCatalogueAsync(Store, account.Id);
@@ -320,7 +337,7 @@ public sealed class CatalogueTests(TestDatabase database) : IClassFixture<TestDa
         var changed = new List<string>();
         host.Accounts.Changed += changed.Add;
 
-        await host.Accounts.RefreshCatalogueInBackgroundAsync(account.Id);
+        await host.CatalogueReader.ReadInBackgroundAsync(account.Id);
         Assert.Empty(changed);
 
         await host.Accounts.RefreshCatalogueAsync(Store, account.Id);
@@ -337,7 +354,7 @@ public sealed class CatalogueTests(TestDatabase database) : IClassFixture<TestDa
         var old = await host.AddAccountAsync(Store, label: "Old");
         var disabled = await host.AddAccountAsync(Store, "okx", enabled: false);
         var refused = await host.AddAccountAsync(Store, "bybit");
-        await host.Accounts.MarkErrorAsync(refused.Id, "The key was refused.", true);
+        await host.AccountMarks.MarkErrorAsync(refused.Id, "The key was refused.", true);
         // Its store is not known to the server any more.
         var orphan = await host.AddAccountAsync(Gone, "kucoin");
         host.Advance(CatalogueRefresher.MaxAge);

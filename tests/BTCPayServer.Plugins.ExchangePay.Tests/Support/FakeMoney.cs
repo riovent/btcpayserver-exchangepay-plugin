@@ -47,6 +47,20 @@ public sealed class FakeMoneyRequest
     public required string Id { get; init; }
     public required string Asset { get; init; }
     public required decimal Amount { get; init; }
+    /// <summary>Where a withdrawal was asked to go, as the request named it: the exchange's code of the network, the address and the memo.</summary>
+    public string? Chain { get; init; }
+    public string? Address { get; init; }
+    public string? Memo { get; init; }
+    /// <summary>
+    /// How the exchange lists the withdrawal, where that is not as it was asked for: another way to write
+    /// the asset, the address or the memo, another client id. An empty text is an entry that does not say it.
+    /// </summary>
+    public string? ListedAsset { get; set; }
+    public string? ListedAddress { get; set; }
+    public string? ListedMemo { get; set; }
+    public string? ListedClientId { get; set; }
+    /// <summary>The amount the exchange lists for the withdrawal, where that is not the amount the request named.</summary>
+    public decimal? ListedAmount { get; set; }
     public SpotOrderState SaleState { get; set; }
     public decimal Sold { get; set; }
     public decimal Received { get; set; }
@@ -71,6 +85,7 @@ public sealed class FakeMoneyDesk
     private readonly Queue<MoneyScript> _scripts = new();
     private readonly List<FakeMoneyRequest> _requests = [];
     private readonly List<string> _calls = [];
+    private readonly List<string> _balanceReads = [];
     private readonly List<string> _violations = [];
     private readonly Queue<Exception> _lookupErrors = new();
     private int _ids;
@@ -104,8 +119,20 @@ public sealed class FakeMoneyDesk
     /// <summary>Runs after a request is decided and before its answer leaves, so a test can act in that moment.</summary>
     public Func<FakeMoneyRequest?, Task>? BeforeAnswer { get; set; }
 
+    /// <summary>
+    /// Runs when a balance read has arrived and before it is answered, with the assets it asks about, so a
+    /// test can hold the answer back or act in that moment.
+    /// </summary>
+    public Func<IReadOnlyCollection<string>?, CancellationToken, Task>? BeforeBalance { get; set; }
+
     public int LookupCalls;
     public int BalanceCalls;
+
+    /// <summary>What every balance read asked about, oldest first: its assets in the order of the alphabet, "(all)" where it named none.</summary>
+    public IReadOnlyList<string> BalanceReads
+    {
+        get { lock (_gate) return _balanceReads.ToArray(); }
+    }
 
     /// <summary>Every request that moves money the desk was sent, as "kind clientId", oldest first.</summary>
     public IReadOnlyList<string> Calls
@@ -152,6 +179,22 @@ public sealed class FakeMoneyDesk
             _lookupErrors.Enqueue(error);
     }
 
+    /// <summary>
+    /// A withdrawal the exchange lists that no request of the plugin made: one made by hand on the exchange's
+    /// website (no client id) or by another program (a client id the plugin never gave out).
+    /// </summary>
+    public FakeMoneyRequest Foreign(string id, string asset, decimal amount, string? address = null, string? memo = null, string clientId = "",
+        WithdrawalState state = WithdrawalState.Completed)
+    {
+        var request = new FakeMoneyRequest
+        {
+            Kind = "withdraw", ClientId = clientId, Id = id, Asset = asset, Amount = amount, Address = address, Memo = memo, WithdrawalState = state
+        };
+        lock (_gate)
+            _requests.Add(request);
+        return request;
+    }
+
     /// <summary>Changes a request that happened, as the exchange moves it on.</summary>
     public void Change(string clientId, Action<FakeMoneyRequest> change)
     {
@@ -165,9 +208,13 @@ public sealed class FakeMoneyDesk
     internal static ExchangeApiException Lost() =>
         new(ExchangeKind.Binance, HttpStatusCode.GatewayTimeout, null, "The answer was lost.", outcomeUnknown: true);
 
-    internal IReadOnlyList<AssetBalance> Balances(WalletKind wallet, IReadOnlyCollection<string>? assets)
+    internal async Task<IReadOnlyList<AssetBalance>> BalancesAsync(WalletKind wallet, IReadOnlyCollection<string>? assets, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref BalanceCalls);
+        lock (_gate)
+            _balanceReads.Add(assets is null ? "(all)" : string.Join(",", assets.Order(StringComparer.Ordinal)));
+        if (BeforeBalance is { } before)
+            await before(assets, cancellationToken);
         if (BalanceError is { } error)
             throw error;
         lock (_gate)

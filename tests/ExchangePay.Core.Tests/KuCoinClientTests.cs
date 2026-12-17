@@ -218,6 +218,24 @@ public class KuCoinClientTests
         $$"""{"id":"d{{i}}","currency":"USDT","chain":"trx","status":"SUCCESS","address":"T1","memo":"","isInner":false,"amount":"1","fee":"0","walletTxId":"tx{{i}}","createdAt":1797069600000,"updatedAt":1797069600000}"""));
 
     [Fact]
+    public async Task A_deposit_list_that_does_not_end_is_given_up()
+    {
+        // Full pages, and a count of pages that is never reached.
+        var http = new FakeHttp().On("/api/v1/deposits", Page(Items(KuCoinClient.PageSize, 0), totalPage: int.MaxValue));
+        var (client, _) = Create(http);
+
+        var ex = await Assert.ThrowsAsync<ExchangeApiException>(() =>
+            client.GetDepositsAsync(new DepositQuery { From = Now.AddHours(-1), To = Now, Assets = ["USDT"] }));
+
+        var most = Exchanges.ExchangeClientBase.MaxPagesOf(KuCoinClient.PageSize);
+        Assert.Equal(ExchangeKind.KuCoin, ex.Exchange);
+        Assert.EndsWith($": The list did not end within {most} pages, so it could not be read to its end.", ex.Message);
+        // What was read so far is not handed out as the history, and a list cut short proves nothing.
+        Assert.True(ex.OutcomeUnknown);
+        Assert.Equal(most, http.Requests.Count);
+    }
+
+    [Fact]
     public async Task Pages_until_a_short_page()
     {
         var http = new FakeHttp().On(r => r.RequestUri!.Query.Contains("currentPage=1&")
@@ -398,6 +416,30 @@ public class KuCoinClientTests
         """;
 
     [Fact]
+    public async Task The_most_one_withdrawal_takes_is_read_for_each_chain()
+    {
+        var (documented, _) = Create(new FakeHttp().On("/api/v3/currencies", Currencies));
+        // The documentation's example names no figure anywhere.
+        Assert.All(await documented.GetAssetNetworksAsync(), n => Assert.Null(n.WithdrawMax));
+
+        var (client, _) = Create(new FakeHttp().On("/api/v3/currencies", """
+            {"code":"200000","data":[{"currency":"USDT","name":"USDT","fullName":"Tether","precision":8,"chains":[
+              {"chainName":"TRC20","withdrawalMinSize":"4","depositMinSize":"1","withdrawFeeRate":"0","withdrawalMinFee":"1.99","isWithdrawEnabled":true,"isDepositEnabled":true,
+               "confirms":3,"preConfirms":1,"contractAddress":"TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t","withdrawPrecision":6,"maxWithdraw":"250000","maxDeposit":null,"needTag":false,"chainId":"trx"},
+              {"chainName":"ERC20","withdrawalMinSize":"10","depositMinSize":"1","withdrawFeeRate":"0","withdrawalMinFee":"3","isWithdrawEnabled":true,"isDepositEnabled":true,
+               "confirms":12,"preConfirms":6,"contractAddress":"0xdac17f958d2ee523a2206206994597c13d831ec7","withdrawPrecision":6,"maxWithdraw":null,"maxDeposit":null,"needTag":false,"chainId":"eth"},
+              {"chainName":"Polygon","withdrawalMinSize":"2","depositMinSize":"1","withdrawFeeRate":"0","withdrawalMinFee":"0.5","isWithdrawEnabled":true,"isDepositEnabled":true,
+               "confirms":200,"preConfirms":100,"contractAddress":"0xc2132d05d31c914a87c6611c10748aeb04b58e8f","withdrawPrecision":6,"maxWithdraw":"0","maxDeposit":null,"needTag":false,"chainId":"matic"}
+            ]}]}
+            """));
+        var usdt = (await client.GetAssetNetworksAsync()).ToDictionary(n => n.NetworkId);
+
+        Assert.Equal(250000m, usdt["tron"].WithdrawMax);
+        Assert.Null(usdt["ethereum"].WithdrawMax);
+        Assert.Null(usdt["polygon"].WithdrawMax);
+    }
+
+    [Fact]
     public async Task Lists_every_asset_and_network_with_limits()
     {
         var (client, http) = Create(new FakeHttp().On("/api/v3/currencies", Currencies));
@@ -449,6 +491,21 @@ public class KuCoinClientTests
         Assert.False(req.Headers.ContainsKey("KC-API-KEY"));
         Assert.False(req.Headers.ContainsKey("KC-API-SIGN"));
         Assert.False(req.Headers.ContainsKey("X-SITE-TYPE"));
+    }
+
+    [Fact]
+    public async Task Every_network_of_an_asset_carries_the_name_the_exchange_gives_the_asset()
+    {
+        var (client, _) = Create(new FakeHttp().On("/api/v3/currencies", Currencies));
+        var networks = await client.GetAssetNetworksAsync();
+
+        // "fullName" is the name; "name" is only a second code.
+        Assert.All(networks.Where(n => n.Asset == "USDT"), n => Assert.Equal("Tether", n.AssetName));
+        Assert.All(networks.Where(n => n.Asset == "BTC"), n => Assert.Equal("Bitcoin", n.AssetName));
+        Assert.All(networks.Where(n => n.Asset == "USDC"), n => Assert.Equal("USD Coin", n.AssetName));
+        Assert.All(networks.Where(n => n.Asset == "XRP"), n => Assert.Equal("XRP", n.AssetName));
+        Assert.Contains(networks, n => n.Asset == "USDC");
+        Assert.DoesNotContain(networks, n => n.AssetName is null);
     }
 
     [Fact]

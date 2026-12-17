@@ -1,0 +1,39 @@
+@using BTCPayServer.Client
+@using BTCPayServer.Plugins.ExchangePay.Presenters
+@model BTCPayServer.Models.StoreViewModels.StoreDashboardViewModel
+@inject StoreDashboard Dashboard
+@{
+    // Read before anything is written: a read that fails leaves the list as it is, without this line.
+    var box = await Dashboard.ReadAsync(Model?.StoreId, Context.RequestAborted);
+}
+@*
+    BTCPay Server calls a store set up once it has a wallet or a Lightning node, and shows this list
+    until then. A store that is paid through its exchange accounts alone has neither, so this line is
+    where its dashboard leads to the plugin.
+*@
+@if (box is { Accounts: 0 })
+{
+    <a asp-area="" asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@box.StoreId"
+       id="SetupGuide-ExchangePay" class="list-group-item list-group-item-action d-flex align-items-center order-1" permission="@Policies.CanModifyStoreSettings">
+        <vc:icon symbol="wallet-new" />
+        <div class="content">
+            <h5 class="mb-0" text-translate="true">Connect an exchange account</h5>
+        </div>
+        <vc:icon symbol="caret-right" />
+    </a>
+}
+else if (box is not null)
+{
+    <a asp-area="" asp-controller="UIExchangePayOverview" asp-action="Overview" asp-route-storeId="@box.StoreId"
+       id="SetupGuide-ExchangePayDone" class="list-group-item list-group-item-action d-flex align-items-center" permission="@Policies.CanModifyStoreSettings">
+        <vc:icon symbol="done" />
+        <div class="content">
+            <h5 class="mb-0 text-success" text-translate="true">Connect an exchange account</h5>
+            @if (box.Waiting > 0)
+            {
+                <div class="text-danger" id="SetupGuide-ExchangePayWaiting">@StringLocalizer["ExchangePay: {0} thing(s) wait for you", box.Waiting]</div>
+            }
+        </div>
+        <vc:icon symbol="caret-right" />
+    </a>
+}

@@ -86,7 +86,7 @@ public sealed class RecordedPaymentTests(TestDatabase database) : IClassFixture<
             Details = new() { Exchange = "binance", AccountId = account.Id, DepositId = "dep-1", State = DepositState.Failed }
         }));
 
-        var result = await host.Deposits.WritePaymentAsync(store.Id, owed.Id);
+        var result = await host.DepositDecisions.WritePaymentAsync(store.Id, owed.Id);
 
         Assert.Equal(PaymentWriteOutcome.Found, result.Outcome);
         Assert.Equal("Unaccounted", (await host.DepositAsync("dep-1")).PaymentStatus);
@@ -121,7 +121,7 @@ public sealed class RecordedPaymentTests(TestDatabase database) : IClassFixture<
         Assert.Null(unknown.PaymentId);
         Assert.Single((await checkout.InvoiceAsync(created.Id)).GetPayments(false));
 
-        var result = await host.Deposits.WritePaymentAsync(store.Id, unknown.Id);
+        var result = await host.DepositDecisions.WritePaymentAsync(store.Id, unknown.Id);
 
         Assert.Equal(PaymentWriteOutcome.Found, result.Outcome);
         var invoice = await checkout.WaitForStatusAsync(created.Id, InvoiceStatus.Settled);
@@ -209,11 +209,11 @@ public sealed class RecordedPaymentTests(TestDatabase database) : IClassFixture<
             Assert.Contains(host.Logs.Of<DepositService>(), l => l.Level == LogLevel.Error && l.Message.Contains("the payment could not be written"));
             Assert.DoesNotContain(host.Logs.Of<DepositService>(), l => l.Message.Contains("another invoice"));
             // A person who asks while the fault lasts hears of an error, not of another invoice.
-            Assert.Equal(PaymentWriteOutcome.Failed, (await host.Deposits.WritePaymentAsync(store.Id, row.Id)).Outcome);
+            Assert.Equal(PaymentWriteOutcome.Failed, (await host.DepositDecisions.WritePaymentAsync(store.Id, row.Id)).Outcome);
         }
 
         // The fault is over: the same write goes through.
-        var result = await host.Deposits.WritePaymentAsync(store.Id, row.Id);
+        var result = await host.DepositDecisions.WritePaymentAsync(store.Id, row.Id);
 
         Assert.Equal(PaymentWriteOutcome.Written, result.Outcome);
         var invoice = await checkout.WaitForStatusAsync(created.Id, InvoiceStatus.Settled);
@@ -256,7 +256,7 @@ public sealed class RecordedPaymentTests(TestDatabase database) : IClassFixture<
         Assert.Single((await checkout.InvoiceAsync(other.Id)).GetPayments(false));
         Assert.Contains(host.Logs.Of<DepositService>(), l => l.Level == LogLevel.Error &&
             l.Message.Contains("a payment with its id exists on another invoice"));
-        Assert.Equal(PaymentWriteOutcome.Conflict, (await host.Deposits.WritePaymentAsync(store.Id, row.Id)).Outcome);
+        Assert.Equal(PaymentWriteOutcome.Conflict, (await host.DepositDecisions.WritePaymentAsync(store.Id, row.Id)).Outcome);
     }
 
     [Fact]
@@ -443,7 +443,7 @@ public sealed class RecordedPaymentTests(TestDatabase database) : IClassFixture<
             reads = account.Exchange.DepositQueries.Count;
 
             // Its next try, from what is stored and without the exchange, while the fault lasts.
-            host.Advance(DepositWatcher.FollowInterval);
+            host.Advance(DepositFollowPolicy.FollowInterval);
             Assert.Equal(0, await host.Watcher.WriteOwedPaymentsAsync());
             Assert.Equal(errors + 1, WriteErrors(host));
             // Not due again yet: BTCPay Server is not asked a second time.
@@ -497,10 +497,10 @@ public sealed class RecordedPaymentTests(TestDatabase database) : IClassFixture<
             host.Advance(DepositWatcher.MaxOwedRetry);
             Assert.Equal(0, await host.Watcher.WriteOwedPaymentsAsync());
             // ...a person's, who is told that the payment is there and could not be noted...
-            Assert.Equal(PaymentWriteOutcome.NotNoted, (await host.Deposits.WritePaymentAsync(store.Id, depositId)).Outcome);
+            Assert.Equal(PaymentWriteOutcome.NotNoted, (await host.DepositDecisions.WritePaymentAsync(store.Id, depositId)).Outcome);
             // ...and another server's, which never saw the payment being written.
             var other = checkout.Fork();
-            Assert.Equal(PaymentWriteOutcome.NotNoted, (await other.Host.Deposits.WritePaymentAsync(store.Id, depositId)).Outcome);
+            Assert.Equal(PaymentWriteOutcome.NotNoted, (await other.Host.DepositDecisions.WritePaymentAsync(store.Id, depositId)).Outcome);
             Assert.Null((await host.DepositAsync("dep-1")).PaymentId);
             Assert.Equal(1, await PaymentRowsAsync(created.Id));
             Assert.Equal(1, Received(checkout, other));
@@ -518,7 +518,7 @@ public sealed class RecordedPaymentTests(TestDatabase database) : IClassFixture<
         Assert.Equal("Settled", row.PaymentStatus);
         Assert.Equal(1, await PaymentRowsAsync(created.Id));
         Assert.Equal(1, Received(checkout));
-        Assert.Equal(PaymentWriteOutcome.AlreadyWritten, (await host.Deposits.WritePaymentAsync(store.Id, depositId)).Outcome);
+        Assert.Equal(PaymentWriteOutcome.AlreadyWritten, (await host.DepositDecisions.WritePaymentAsync(store.Id, depositId)).Outcome);
     }
 
     [Fact]
@@ -546,7 +546,7 @@ public sealed class RecordedPaymentTests(TestDatabase database) : IClassFixture<
 
         // People on two servers, the watchers of three, and a read of the account that returns the deposit.
         var people = Enumerable.Range(0, 6)
-            .Select(i => Task.Run(() => (i % 2 == 0 ? host : second.Host).Deposits.WritePaymentAsync(store.Id, owed.Id))).ToArray();
+            .Select(i => Task.Run(() => (i % 2 == 0 ? host : second.Host).DepositDecisions.WritePaymentAsync(store.Id, owed.Id))).ToArray();
         var watchers = new[] { host, second.Host, third.Host }.Select(h => Task.Run(() => h.Watcher.WriteOwedPaymentsAsync())).ToArray();
         var read = Task.Run(() => third.Host.Reader.ReadAsync(new HistoryRead(account.AccountKey, owed.Timestamp.AddMinutes(-5), host.Now, ["USDT"])));
         var results = await Task.WhenAll(people);
@@ -606,7 +606,7 @@ public sealed class RecordedPaymentTests(TestDatabase database) : IClassFixture<
         await using (var db = database.CreateContext())
             await db.Reservations.ExecuteUpdateAsync(r => r.SetProperty(x => x.LateUntil, over));
         var reads = account.Exchange.DepositQueries.Count;
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         Assert.Equal(1, await host.WatchAsync());
 
         Assert.Equal(reads + 1, account.Exchange.DepositQueries.Count);
@@ -615,7 +615,7 @@ public sealed class RecordedPaymentTests(TestDatabase database) : IClassFixture<
         Assert.Equal("Unaccounted", (await host.DepositAsync("dep-1")).PaymentStatus);
         Assert.Equal(1, await PaymentRowsAsync(created.Id));
         // Nothing is left to follow.
-        host.Advance(DepositWatcher.FollowInterval);
+        host.Advance(DepositFollowPolicy.FollowInterval);
         Assert.Equal(0, await host.WatchAsync());
     }
 }

@@ -1,10 +1,12 @@
 @using BTCPayServer.Client
 @using BTCPayServer.Plugins.ExchangePay.Controllers
+@using BTCPayServer.Plugins.ExchangePay.Presenters
 @using BTCPayServer.Plugins.ExchangePay.Services
+@using ExchangePay.Core
 @model SettlementPageViewModel
 @{
     ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Settlement"]).SetCategory(WellKnownCategories.Store));
-    string Amount(decimal value) => SettlementPlanner.Plain(value);
+    string Amount(decimal value) => Digits.Plain(value);
     string StateText(SettlementRunState state) => state switch
     {
         SettlementRunState.AwaitingApproval => StringLocalizer["Waits for approval"].Value,
@@ -25,10 +27,29 @@
 
     // One switch between a date and "how long ago" turns every time on the page: the first table carries it.
     var switchShown = false;
-    Dictionary<string, string> OfStore(Dictionary<string, string> values)
+    Dictionary<string, string> OfStore(IReadOnlyDictionary<string, string> carried)
     {
+        var values = new Dictionary<string, string>(carried, StringComparer.Ordinal);
         values["storeId"] = Model.StoreId;
         return values;
+    }
+    // What "Needs you" has of a kind beyond the rows it lists, in one sentence.
+    string MoreText(NeedsYouMoreViewModel more) => more.Kind switch
+    {
+        NeedsYouKind.Run => StringLocalizer["{0} more runs need a decision.", more.Count].Value,
+        NeedsYouKind.Approval => StringLocalizer["{0} more transfers wait for approval.", more.Count].Value,
+        NeedsYouKind.Destination => StringLocalizer["{0} more addresses wait to be confirmed or read again.", more.Count].Value,
+        NeedsYouKind.Arrival => StringLocalizer["{0} more transfers have not been seen at the main account.", more.Count].Value,
+        NeedsYouKind.PoolStopped => StringLocalizer["{0} more pools stopped after three runs in a row failed.", more.Count].Value,
+        _ => StringLocalizer["{0} more pools have an amount missing.", more.Count].Value
+    };
+    // A form that narrows one list sends along what the other lists of the page have, and its own page size.
+    async Task Kept(ListPagerViewModel list)
+    {
+        foreach (var kept in list.Cleared())
+        {
+            <input type="hidden" name="@kept.Key" value="@kept.Value" />
+        }
     }
 
     async Task RunsTable(IReadOnlyList<RunRowViewModel> runs, string id, bool ended)
@@ -135,6 +156,14 @@
                     <span>@StringLocalizer["Payments credited since"] @start.ToBrowserDate() @StringLocalizer["are counted."]</span>
                 }
             </p>
+            @* What is said above is the store's own setting. Where an exchange or an account has another, the page says so. *@
+            @if (Model.OwnSettlementSettings > 0)
+            {
+                <p class="text-secondary" id="OwnSettlementLine">
+                    <span text-translate="true">That is the store's setting. An exchange or an account has selling or transfer settings of its own, which hold for it instead.</span>
+                    <a asp-controller="UIExchangePayOwnSettings" asp-action="OwnSettings" asp-route-storeId="@Model.StoreId" asp-route-state="@OwnSettingStates.WithValues" id="OwnSettlementLink" text-translate="true">Settings per exchange and account</a>
+                </p>
+            }
         }
 
         @if (Model.Pauses.Count > 0)
@@ -165,9 +194,10 @@
                         }
                         else if (pause.LiftedByNewLedger)
                         {
-                            <form method="post" asp-action="NewLedger" asp-route-storeId="@Model.StoreId" class="mt-2">
-                                <button type="submit" class="btn btn-sm btn-primary" id="NewLedger" text-translate="true">Start a new ledger</button>
-                            </form>
+                            @* Not a form with one button: the link opens the dialog that asks for a typed word, or the page that asks, and names the pause it ends. *@
+                            <div class="mt-2">
+                                <a asp-action="NewLedger" asp-route-storeId="@Model.StoreId" asp-route-pauseId="@pause.Id" class="btn btn-sm btn-primary" role="button" id="NewLedger" data-bs-toggle="modal" data-bs-target="#ConfirmModal" data-confirm-input="@StringLocalizer[SettlementPageViewModel.NewLedgerWord]">@StringLocalizer[SettlementPageViewModel.NewLedgerTitle]</a>
+                            </div>
                         }
                         else
                         {
@@ -196,6 +226,10 @@
                     </div>
                 }
             </div>
+            @if (Model.Pauses.Any(p => p.LiftedByNewLedger))
+            {
+                <partial name="_Confirm" model="@(new ConfirmModel(StringLocalizer[SettlementPageViewModel.NewLedgerTitle], StringLocalizer[SettlementPageViewModel.NewLedgerQuestion], StringLocalizer[SettlementPageViewModel.NewLedgerWord]))" />
+            }
         }
 
         @if (Model.NeedsYou.Count > 0)
@@ -230,7 +264,15 @@
                                 </div>
                                 break;
                             case NeedsYouKind.Destination:
-                                <a href="#Destination-@row.DestinationId" class="btn btn-sm btn-primary text-nowrap" text-translate="true">Look at the address</a>
+                                @* The address's line is on this page, or on the page of the addresses this link opens. *@
+                                if (row.DestinationPage is { } destinationPage)
+                                {
+                                    <a asp-action="Settlement" asp-all-route-data="@OfStore(destinationPage)" asp-fragment="Destination-@row.DestinationId" class="btn btn-sm btn-primary text-nowrap" text-translate="true">Look at the address</a>
+                                }
+                                else
+                                {
+                                    <a href="#Destination-@row.DestinationId" class="btn btn-sm btn-primary text-nowrap" text-translate="true">Look at the address</a>
+                                }
                                 break;
                             case NeedsYouKind.Payout:
                                 <a permission="@Policies.CanManagePayouts" asp-controller="UIExchangePayPayouts" asp-action="Withdrawal" asp-route-storeId="@Model.StoreId" asp-route-rowId="@row.PayoutWithdrawalId" class="btn btn-sm btn-primary text-nowrap" text-translate="true">Look at it</a>
@@ -254,6 +296,13 @@
                         }
                     </li>
                 }
+                @foreach (var more in Model.MoreNeedsYou)
+                {
+                    <li class="list-group-item d-flex justify-content-between align-items-start gap-3" id="More-@more.Kind">
+                        <span>@MoreText(more)</span>
+                        <a asp-action="Settlement" asp-all-route-data="@OfStore(more.Values)" asp-fragment="@more.Fragment" class="btn btn-sm btn-outline-secondary text-nowrap" text-translate="true">Show them</a>
+                    </li>
+                }
                 @if (Model.MorePayoutsNeedYou > 0)
                 {
                     <li class="list-group-item d-flex justify-content-between align-items-start gap-3" id="MorePayoutsNeedYou">
@@ -265,8 +314,63 @@
             </ul>
         }
 
-        <h3 class="mt-4 mb-3" text-translate="true">Pools</h3>
-        @if (Model.Pools.Count == 0)
+        <h3 class="mt-4 mb-3" id="@SettlementPageViewModel.PoolsFragment" text-translate="true">Pools</h3>
+        @{ var poolFilter = Model.PoolFilter; }
+        @if (poolFilter.Offered && Model.PoolPager is { } poolList)
+        {
+            <form method="get" asp-action="Settlement" asp-route-storeId="@Model.StoreId" asp-fragment="@SettlementPageViewModel.PoolsFragment" id="PoolFilter" class="d-flex flex-wrap align-items-end gap-3 mb-3">
+                @{ await Kept(poolList); }
+                @if (poolFilter.Accounts.Count > 1 || poolFilter.Account is not null)
+                {
+                    <div>
+                        <label for="PoolAccount" class="form-label" text-translate="true">Account</label>
+                        <select id="PoolAccount" name="@SettlementListNames.PoolAccount" class="form-select w-auto">
+                            <option value="" text-translate="true">Every account</option>
+                            @foreach (var account in poolFilter.Accounts)
+                            {
+                                <option value="@account.Key" selected="@(account.Key == poolFilter.Account)">@account.Value</option>
+                            }
+                        </select>
+                    </div>
+                }
+                @if (poolFilter.Assets.Count > 1 || poolFilter.Asset is not null)
+                {
+                    <div>
+                        <label for="PoolAsset" class="form-label" text-translate="true">Asset</label>
+                        <select id="PoolAsset" name="@SettlementListNames.PoolAsset" class="form-select w-auto">
+                            <option value="" text-translate="true">Every asset</option>
+                            @foreach (var asset in poolFilter.Assets)
+                            {
+                                <option value="@asset" selected="@(asset == poolFilter.Asset)">@asset</option>
+                            }
+                        </select>
+                    </div>
+                }
+                <div>
+                    <label for="PoolShow" class="form-label" text-translate="true">Show</label>
+                    <select id="PoolShow" name="@SettlementListNames.PoolShow" class="form-select w-auto">
+                        <option value="" text-translate="true">Every pool</option>
+                        <option value="@PoolShows.Funds" selected="@(poolFilter.Show == PoolShows.Funds)" text-translate="true">Pools with something in them</option>
+                        <option value="@PoolShows.Needs" selected="@(poolFilter.Show == PoolShows.Needs)" text-translate="true">Pools that need you</option>
+                    </select>
+                </div>
+                <div class="d-flex align-items-center gap-3">
+                    <button type="submit" class="btn btn-secondary" id="PoolFilterSubmit" text-translate="true">Filter</button>
+                    @if (poolFilter.Active)
+                    {
+                        <a asp-action="Settlement" asp-all-route-data="@OfStore(poolList.Cleared())" asp-fragment="@SettlementPageViewModel.PoolsFragment" id="PoolClear" text-translate="true">Clear filters</a>
+                    }
+                </div>
+            </form>
+        }
+        @if (Model.Pools.Count == 0 && poolFilter.Active && Model.PoolPager is { } emptyPools)
+        {
+            <p class="text-secondary" id="PoolsEmpty">
+                <span text-translate="true">No pool matches these filters.</span>
+                <a asp-action="Settlement" asp-all-route-data="@OfStore(emptyPools.Cleared())" asp-fragment="@SettlementPageViewModel.PoolsFragment" text-translate="true">Clear filters</a>
+            </p>
+        }
+        else if (Model.Pools.Count == 0)
         {
             <p class="text-secondary" id="NoPools" text-translate="true">Nothing has been counted for settlement yet.</p>
         }
@@ -317,14 +421,19 @@
                 </table>
             </div>
         }
+        @if (Model.PoolPager is { } poolPager)
+        {
+            <partial name="/Views/ExchangePay/_RunsPager.cshtml" model="poolPager" />
+        }
         @if (Model.NotFinalDeposits > 0)
         {
             <p class="text-secondary" id="NotFinal">@StringLocalizer["{0} counted deposits are not final after 14 days.", Model.NotFinalDeposits]</p>
         }
 
-        @if (Model.Forward || Model.Destinations.Count > 0)
+        @{ var destinationFilter = Model.DestinationFilter; }
+        @if (Model.Forward || Model.Destinations.Count > 0 || destinationFilter.Of > 0)
         {
-            <h3 class="mt-4 mb-3" text-translate="true">Destinations</h3>
+            <h3 class="mt-4 mb-3" id="@SettlementPageViewModel.DestinationsFragment" text-translate="true">Destinations</h3>
             @if (Model.Forward)
             {
                 <p class="text-secondary" id="ForwardOn">
@@ -345,7 +454,47 @@
                     }
                 </p>
             }
-            @if (Model.Destinations.Count == 0)
+            @if (destinationFilter.Offered && Model.DestinationPager is { } destinationList)
+            {
+                <form method="get" asp-action="Settlement" asp-route-storeId="@Model.StoreId" asp-fragment="@SettlementPageViewModel.DestinationsFragment" id="DestinationFilter" class="d-flex flex-wrap align-items-end gap-3 mb-3">
+                    @{ await Kept(destinationList); }
+                    @if (destinationFilter.Assets.Count > 1 || destinationFilter.Asset is not null)
+                    {
+                        <div>
+                            <label for="DestinationAsset" class="form-label" text-translate="true">Asset</label>
+                            <select id="DestinationAsset" name="@SettlementListNames.DestAsset" class="form-select w-auto">
+                                <option value="" text-translate="true">Every asset</option>
+                                @foreach (var asset in destinationFilter.Assets)
+                                {
+                                    <option value="@asset" selected="@(asset == destinationFilter.Asset)">@asset</option>
+                                }
+                            </select>
+                        </div>
+                    }
+                    <div>
+                        <label for="DestinationShow" class="form-label" text-translate="true">Show</label>
+                        <select id="DestinationShow" name="@SettlementListNames.DestShow" class="form-select w-auto">
+                            <option value="" text-translate="true">Every address</option>
+                            <option value="@DestinationFilterViewModel.Needs" selected="@destinationFilter.NeedsOnly" text-translate="true">Addresses that need you</option>
+                        </select>
+                    </div>
+                    <div class="d-flex align-items-center gap-3">
+                        <button type="submit" class="btn btn-secondary" id="DestinationFilterSubmit" text-translate="true">Filter</button>
+                        @if (destinationFilter.Active)
+                        {
+                            <a asp-action="Settlement" asp-all-route-data="@OfStore(destinationList.Cleared())" asp-fragment="@SettlementPageViewModel.DestinationsFragment" id="DestinationClear" text-translate="true">Clear filters</a>
+                        }
+                    </div>
+                </form>
+            }
+            @if (Model.Destinations.Count == 0 && destinationFilter.Active && Model.DestinationPager is { } emptyDestinations)
+            {
+                <p class="text-secondary" id="DestinationsEmpty">
+                    <span text-translate="true">No address matches these filters.</span>
+                    <a asp-action="Settlement" asp-all-route-data="@OfStore(emptyDestinations.Cleared())" asp-fragment="@SettlementPageViewModel.DestinationsFragment" text-translate="true">Clear filters</a>
+                </p>
+            }
+            else if (Model.Destinations.Count == 0)
             {
                 <p class="text-secondary" id="NoDestinations" text-translate="true">No address of the main account has been read yet. It is read when the first transfer is planned.</p>
             }
@@ -411,6 +560,10 @@
                     </table>
                 </div>
             }
+            @if (Model.DestinationPager is { } destinationPager)
+            {
+                <partial name="/Views/ExchangePay/_RunsPager.cshtml" model="destinationPager" />
+            }
         }
 
         <h3 class="mt-4 mb-3" text-translate="true">Runs</h3>
@@ -419,17 +572,58 @@
             // The ended runs are there to be narrowed and paged also when the page asked for shows none of them.
             var endedShown = Model.Pager is not null && (Model.History.Count > 0 || filter.Asked || Model.Pager.Skip > 0);
         }
-        @if (Model.OpenRuns.Count == 0 && Model.AwaitedRuns.Count == 0 && !endedShown)
+        @{ var openFilter = Model.OpenFilter; }
+        @if (Model.OpenRuns.Count == 0 && !openFilter.Active && Model.AwaitedRuns.Count == 0 && !endedShown)
         {
             <p class="text-secondary" id="NoRuns" text-translate="true">No run yet.</p>
         }
-        @if (Model.OpenRuns.Count > 0)
+        @if (Model.OpenRuns.Count > 0 || openFilter.Active)
         {
-            await RunsTable(Model.OpenRuns, "OpenRuns", false);
+            <div id="@SettlementPageViewModel.OpenFragment">
+                @if (openFilter.Offered && Model.OpenPager is { } openList)
+                {
+                    <h4 class="mt-3 mb-2" text-translate="true">Not ended</h4>
+                    <form method="get" asp-action="Settlement" asp-route-storeId="@Model.StoreId" asp-fragment="@SettlementPageViewModel.OpenFragment" id="OpenFilter" class="d-flex flex-wrap align-items-end gap-3 mb-3">
+                        @{ await Kept(openList); }
+                        <div>
+                            <label for="OpenState" class="form-label" text-translate="true">State</label>
+                            <select id="OpenState" name="@SettlementListNames.OpenState" class="form-select w-auto">
+                                <option value="" text-translate="true">Every state</option>
+                                @foreach (var state in OpenRunFilterViewModel.States)
+                                {
+                                    <option value="@state" selected="@(openFilter.State == state)">@StateText(state)</option>
+                                }
+                            </select>
+                        </div>
+                        <div class="d-flex align-items-center gap-3">
+                            <button type="submit" class="btn btn-secondary" id="OpenFilterSubmit" text-translate="true">Filter</button>
+                            @if (openFilter.Active)
+                            {
+                                <a asp-action="Settlement" asp-all-route-data="@OfStore(openList.Cleared())" asp-fragment="@SettlementPageViewModel.OpenFragment" id="OpenClear" text-translate="true">Clear filters</a>
+                            }
+                        </div>
+                    </form>
+                }
+                @if (Model.OpenRuns.Count > 0)
+                {
+                    await RunsTable(Model.OpenRuns, "OpenRuns", false);
+                }
+                else if (Model.OpenPager is { } emptyOpen)
+                {
+                    <p class="text-secondary" id="OpenEmpty">
+                        <span text-translate="true">No run that has not ended is in this state.</span>
+                        <a asp-action="Settlement" asp-all-route-data="@OfStore(emptyOpen.Cleared())" asp-fragment="@SettlementPageViewModel.OpenFragment" text-translate="true">Clear filters</a>
+                    </p>
+                }
+                @if (Model.OpenPager is { } openPager)
+                {
+                    <partial name="/Views/ExchangePay/_RunsPager.cshtml" model="openPager" />
+                }
+            </div>
         }
         @if (Model.AwaitedRuns.Count > 0)
         {
-            <div id="Awaited">
+            <div id="@SettlementPageViewModel.AwaitedFragment">
                 <h4 class="mt-3 mb-2" text-translate="true">Sent, arrival awaited</h4>
                 <p class="text-secondary" text-translate="true">These transfers left and have not been seen at the main account yet. They stay here until they are, whatever the list of ended runs shows.</p>
                 @{ await RunsTable(Model.AwaitedRuns, "AwaitedRuns", true); }
@@ -469,10 +663,7 @@
                         </select>
                     </div>
                     <partial name="/Views/ExchangePay/_RunsDays.cshtml" model="@(("History", filter.Days))" />
-                    @if (pager.Count != ListPagerViewModel.DefaultSize)
-                    {
-                        <input type="hidden" name="count" value="@pager.Count" />
-                    }
+                    @{ await Kept(pager); }
                     <div class="d-flex align-items-center gap-3">
                         <button type="submit" class="btn btn-secondary" id="HistoryFilterSubmit" text-translate="true">Filter</button>
                         @if (filter.Asked)

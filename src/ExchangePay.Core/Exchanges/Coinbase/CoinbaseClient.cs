@@ -169,6 +169,7 @@ public sealed class CoinbaseClient(HttpClient http, ExchangeConnectionOptions op
             if (string.IsNullOrEmpty(asset) || !held.Contains(asset) || currency.Obj("details")?.Str("type") == "fiat")
                 continue;
             var assetOnline = currency.Str("status") is null or "online";
+            var assetName = DisplayText(currency.Str("name")) ?? DisplayText(currency.Obj("details")?.Str("display_name"));
             var defaultNetwork = currency.Str("default_network");
             // The default network first, so it wins when two ids mean the same network.
             foreach (var n in currency.Arr("supported_networks").OrderByDescending(n => n.Str("id") == defaultNetwork))
@@ -186,13 +187,14 @@ public sealed class CoinbaseClient(HttpClient http, ExchangeConnectionOptions op
                     Asset = asset,
                     Chain = chain,
                     NetworkId = networkId,
-                    ChainName = NullIfEmpty(n.Str("name")),
+                    ChainName = DisplayText(n.Str("name")),
+                    AssetName = assetName,
                     DepositEnabled = online,
                     WithdrawEnabled = online,
-                    Confirmations = (int?)Number(n, "network_confirmations"),
+                    Confirmations = (int?)n.Number("network_confirmations"),
                     // Fee and smallest deposit are not published. Without a fee the sweep planner leaves
                     // the network out, which fits: this client does not withdraw.
-                    WithdrawMin = Positive(Number(n, "min_withdrawal_amount")),
+                    WithdrawMin = Positive(n.Number("min_withdrawal_amount")),
                     ContractAddress = NullIfEmpty(n.Str("contract_address"))
                 });
             }
@@ -276,7 +278,8 @@ public sealed class CoinbaseClient(HttpClient http, ExchangeConnectionOptions op
         if (r.Obj("data") is not { ValueKind: JsonValueKind.Object } account || account.Str("id") is not { Length: > 0 } id || string.IsNullOrWhiteSpace(id))
             throw new ExchangeApiException(Exchange, null, null, $"Coinbase's answer names no account for {asset}.");
         if (CryptoCurrencyOf(account) != asset)
-            throw new ExchangeApiException(Exchange, HttpStatusCode.NotFound, "not_found", $"Coinbase has no crypto account for {asset}.");
+            // The status is this adapter's reading, not an answer of Coinbase's, so it is not shown as one.
+            throw new ExchangeApiException(Exchange, HttpStatusCode.NotFound, "not_found", $"Coinbase has no crypto account for {asset}.", outcomeUnknown: false, answeredWith: null);
         _accountIds[asset] = id;
         return id;
     }
@@ -323,7 +326,7 @@ public sealed class CoinbaseClient(HttpClient http, ExchangeConnectionOptions op
     internal static DepositRecord? ParseDeposit(JsonElement item, string asset, ChainMap chains)
     {
         var money = item.Obj("amount") ?? default;
-        var amount = Number(money, "amount");
+        var amount = money.Number("amount");
         // "receive" is incoming crypto. Before Coinbase split its types, incoming transfers were "send" with
         // a positive amount; outgoing ones are negative. Buys, trades, rewards and fiat are other types.
         if (item.Str("type") is not ("receive" or "send") || amount is not > 0)
@@ -388,8 +391,10 @@ public sealed class CoinbaseClient(HttpClient http, ExchangeConnectionOptions op
     {
         var cursors = new HashSet<string>(StringComparer.Ordinal);
         string? cursor = null;
+        var pages = Pages(PageSize);
         while (true)
         {
+            pages.Next();
             var query = RequestSigner.BuildQuery(
             [
                 new("limit", PageSize.Inv()),
@@ -491,12 +496,12 @@ public sealed class CoinbaseClient(HttpClient http, ExchangeConnectionOptions op
             Symbol = id!,
             Base = baseAsset,
             Quote = quoteAsset,
-            MinAmount = Positive(Number(product, "base_min_size")),
-            MinValue = Positive(Number(product, "quote_min_size")),
+            MinAmount = Positive(product.Number("base_min_size")),
+            MinValue = Positive(product.Number("quote_min_size")),
             // "Maximum size that can be represented" of the base and of the quote currency.
-            MaxAmount = Positive(Number(product, "base_max_size")),
-            MaxValue = Positive(Number(product, "quote_max_size")),
-            AmountStep = Positive(Number(product, "base_increment"))
+            MaxAmount = Positive(product.Number("base_max_size")),
+            MaxValue = Positive(product.Number("quote_max_size")),
+            AmountStep = Positive(product.Number("base_increment"))
         };
     }
 
@@ -546,7 +551,7 @@ public sealed class CoinbaseClient(HttpClient http, ExchangeConnectionOptions op
             if (account.Bool("active") == false || account.Bool("ready") == false)
                 continue;
             // The available balance already leaves out what open orders hold.
-            if (Number(account.Obj("available_balance") ?? default, "value") is > 0 and var available)
+            if ((account.Obj("available_balance") ?? default).Number("value") is > 0 and var available)
                 totals[asset] = totals.GetValueOrDefault(asset) + available;
         }
     }
@@ -599,7 +604,7 @@ public sealed class CoinbaseClient(HttpClient http, ExchangeConnectionOptions op
         {
             var code = FailureReason(r, error);
             // An error text may repeat what the request carried; no part of the key travels on.
-            var message = Credentials.Redact(NullIfEmpty(error.Str("message")) ?? NullIfEmpty(error.Str("error_details")) ?? "Coinbase did not accept the order.");
+            var message = Credentials.Redact(ExchangeWords.WithDetail(error.Str("message"), error.Str("error_details")) ?? "Coinbase did not accept the order.");
             // A no that names an order contradicts itself.
             if (orderId is not null)
                 throw UnknownOutcome($"Coinbase answered that the order was not created and named order {orderId} all the same. Look the order up by its client id before selling again.", code);
@@ -832,20 +837,20 @@ public sealed class CoinbaseClient(HttpClient http, ExchangeConnectionOptions op
             throw CannotRead($"Coinbase order {orderId} is not a sell order.");
 
         var status = (order.Str("status") ?? "").Trim().ToUpperInvariant();
-        var sold = Number(order, "filled_size");
-        var value = Number(order, "filled_value");
+        var sold = order.Number("filled_size");
+        var value = order.Number("filled_value");
         SpotOrderState state;
         if (status is not ("FILLED" or "CANCELLED" or "EXPIRED" or "FAILED"))
             state = SpotOrderState.Pending;
         else if (sold is > 0 && value is > 0)
             state = SpotOrderState.Done;
         // A filled order with nothing filled contradicts itself and is left open rather than called a failure.
-        else if (status != "FILLED" && sold is 0m && value is null or 0m && Number(order, "number_of_fills") is null or 0m)
+        else if (status != "FILLED" && sold is 0m && value is null or 0m && order.Number("number_of_fills") is null or 0m)
             state = SpotOrderState.Failed;
         else
             state = SpotOrderState.Pending;
 
-        var fee = Number(order, "total_fees");
+        var fee = order.Number("total_fees");
         var reason = NullIfEmpty(order.Str("reject_reason"));
         return new SpotOrderResult
         {
@@ -897,16 +902,13 @@ public sealed class CoinbaseClient(HttpClient http, ExchangeConnectionOptions op
     protected override (string? Code, string Message) ReadError(JsonElement root)
     {
         // The App API: {"errors":[{"id":"not_found","message":"Not found"}]}.
-        var first = root.Arr("errors").FirstOrDefault();
-        if (first.ValueKind == JsonValueKind.Object)
-            return (first.Str("id"), first.Str("message") ?? "Request failed");
-        // The Advanced Trade calls: {"error":"PERMISSION_DENIED","message":"..."}. The public list: {"message":"..."}.
-        return (root.Str("error") ?? root.Str("code"), root.Str("message") ?? root.Str("error_details") ?? "Request failed");
+        // Every entry is passed on; the first one's id is the code.
+        var errors = root.Arr("errors").Where(e => e.ValueKind == JsonValueKind.Object).ToArray();
+        if (errors.Length > 0)
+            return (errors[0].Str("id"), ExchangeWords.List(errors.Select(e => NullIfEmpty(e.Str("message")) ?? e.Str("id"))) ?? ExchangeWords.NoMessage);
+        // The Advanced Trade calls: {"error":"PERMISSION_DENIED","message":"...","error_details":"..."}.
+        // The public list: {"message":"..."}.
+        return (root.Str("error") ?? root.Str("code"),
+            ExchangeWords.WithDetail(root.Str("message"), root.Str("error_details")) ?? ExchangeWords.NoMessage);
     }
-
-    /// <summary>A number Coinbase may send as a string or as a number.</summary>
-    private static decimal? Number(JsonElement e, string name) =>
-        decimal.TryParse(e.Str(name), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ? value : null;
-
-    private static decimal? Positive(decimal? value) => value is > 0 ? value : null;
 }

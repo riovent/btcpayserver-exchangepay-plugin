@@ -1,6 +1,5 @@
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
-using BTCPayServer.Plugins.ExchangePay.Hosting;
 using ExchangePay.Core;
 using ExchangePay.Core.Catalog;
 using ExchangePay.Core.Exchanges;
@@ -13,7 +12,7 @@ namespace BTCPayServer.Plugins.ExchangePay.Services;
 /// A deposit that belongs to an invoice of the store and waits for a read of its exchange account
 /// (<see cref="DepositNeed.Read"/>): what the invoice gets for it can still change, because the exchange
 /// has not finished the deposit, or it has and the payment on record has not followed. The deposits page
-/// lists the same deposits under <see cref="Models.DepositLists.Unfinished"/>.
+/// lists the same deposits as its list of the unfinished ones.
 /// </summary>
 public sealed record UnfinishedDeposit
 {
@@ -34,7 +33,7 @@ public sealed record UnfinishedDeposit
     public DateTimeOffset FirstSeen { get; init; }
     /// <summary>
     /// What the server does about it by itself: the answer the deposits page gives for the same deposit
-    /// (<see cref="DepositService.OutlookAsync"/>).
+    /// (<see cref="DepositQueries.OutlookAsync"/>).
     /// </summary>
     public required DepositOutlook Outlook { get; init; }
     /// <summary>The watcher reads the deposit's account for the sake of this deposit.</summary>
@@ -45,7 +44,7 @@ public sealed record UnfinishedDeposit
 /// <param name="Waiting">Deposits no invoice was credited with and nobody set aside.</param>
 /// <param name="Unwritten">
 /// Deposits of an invoice that are final at the exchange and have no payment on record
-/// (<see cref="DepositNeed.Payment"/>). The number of the deposits page's list <see cref="Models.DepositLists.Unwritten"/>.
+/// (<see cref="DepositNeed.Payment"/>). The number of the deposits page's list of the payments not written.
 /// </param>
 /// <param name="UnwrittenLeftAlone">
 /// Of <paramref name="Unwritten"/>: the ones the watcher no longer tries to write the payment of from what
@@ -53,7 +52,7 @@ public sealed record UnfinishedDeposit
 /// </param>
 /// <param name="Unfinished">
 /// Deposits of an invoice that wait for a read of their account: see <see cref="UnfinishedDeposit"/>. The
-/// number of the deposits page's list <see cref="Models.DepositLists.Unfinished"/>.
+/// number of the deposits page's list of the unfinished ones.
 /// </param>
 /// <param name="NotFollowed">
 /// Of <paramref name="Unfinished"/>: the ones the watcher makes no read for (<see cref="UnfinishedDeposit.Followed"/>
@@ -80,7 +79,7 @@ public enum PushConnection
 }
 
 /// <summary>The push connection of an account. Only there for an account whose exchange has one.</summary>
-/// <param name="Problem">The last problem, as <see cref="PushState.LastError"/> hands it out: without any part of a key.</param>
+/// <param name="Problem">The last problem, as <see cref="IPushConnections.LastError"/> hands it out: without any part of a key.</param>
 /// <param name="EndedInARow">With <see cref="PushConnection.Paused"/>: how often in a row a client gave up.</param>
 /// <param name="NextStart">With <see cref="PushConnection.Paused"/>: when the next client is started at the earliest, once that is known.</param>
 public sealed record PushStatus(PushConnection Connection, string? Problem, int EndedInARow, DateTimeOffset? NextStart);
@@ -180,6 +179,11 @@ public sealed record AssetLoad
     /// </summary>
     public int? HighestStep { get; init; }
     /// <summary>
+    /// Exact amounts only: the most amount steps an account that takes the asset allows. The store's number,
+    /// or a higher one that an exchange or an account has of its own.
+    /// </summary>
+    public int MaxAmountSlots { get; init; }
+    /// <summary>
     /// The accounts something is held on, the store's own order first. <see cref="Waiting"/> of them are
     /// among <see cref="Accounts"/>; the others carry the reason why no new invoice is sent to them.
     /// </summary>
@@ -187,7 +191,17 @@ public sealed record AssetLoad
 }
 
 /// <summary>What the store's invoices hold, read with the settings the next invoice would get.</summary>
-public sealed record LoadOverview(MatchMode Mode, LockScope Scope, int MaxAmountSlots, IReadOnlyList<AssetLoad> Assets);
+/// <param name="Scope">The store's rule for what an invoice holds.</param>
+/// <param name="MaxAmountSlots">The store's number of amount steps.</param>
+/// <param name="OwnRules">
+/// True when the rule or the number of steps that holds for an account that receives is not the store's,
+/// because the account or its exchange has one of its own that does something else there: what the page
+/// says about the store's does not hold for every account then.
+/// </param>
+public sealed record LoadOverview(MatchMode Mode, LockScope Scope, int MaxAmountSlots, IReadOnlyList<AssetLoad> Assets)
+{
+    public bool OwnRules { get; init; }
+}
 
 /// <summary>
 /// What the overview page of a store reads: nothing here writes, asks an exchange or changes what a
@@ -195,9 +209,8 @@ public sealed record LoadOverview(MatchMode Mode, LockScope Scope, int MaxAmount
 /// </summary>
 public sealed class OverviewService(
     IDbContextFactory<ExchangePayDbContext> dbFactory,
-    DepositService deposits,
-    PushHub pushHub,
-    PushState pushState)
+    DepositQueries deposits,
+    IPushConnections push)
 {
     /// <summary>How many unfinished deposits the page lists. The count beside the list is always the whole number.</summary>
     public const int MaxUnfinishedListed = 20;
@@ -267,7 +280,7 @@ public sealed class OverviewService(
             KeyUnreadable = account.ApiKeyHint is null,
             CatalogueAt = account.CatalogueAt,
             CatalogueKept = account.CanReceive,
-            CatalogueFailed = account.LastError is { } error && error.StartsWith(AccountService.CatalogueErrorPrefix, StringComparison.Ordinal),
+            CatalogueFailed = account.LastError is { } error && error.StartsWith(CatalogueReader.ErrorPrefix, StringComparison.Ordinal),
             LastReadAt = account.LastReadAt,
             LastError = string.IsNullOrWhiteSpace(account.LastError) ? null : account.LastError,
             LastErrorAt = account.LastErrorAt,
@@ -282,12 +295,12 @@ public sealed class OverviewService(
         // The push hub leaves such an account alone, whether an invoice waits on it or not.
         if (account.AuthFailedAt is not null)
             return new PushStatus(PushConnection.Off, null, 0, null);
-        var snapshot = pushHub.Snapshot(account.AccountKey);
-        // The only text about the connection a page gets: the push state hands it out without key text.
-        var problem = pushState.LastError(account.AccountKey);
+        var snapshot = push.Snapshot(account.AccountKey);
+        // The only text about the connection a page gets: it is handed out without key text.
+        var problem = push.LastError(account.AccountKey);
         var connection = snapshot.Phase switch
         {
-            PushPhase.Running => pushState.IsConnected(account.AccountKey) ? PushConnection.Connected : PushConnection.Connecting,
+            PushPhase.Running => push.IsConnected(account.AccountKey) ? PushConnection.Connected : PushConnection.Connecting,
             PushPhase.Paused => PushConnection.Paused,
             PushPhase.Unavailable => PushConnection.Unavailable,
             _ => PushConnection.Idle
@@ -316,10 +329,12 @@ public sealed class OverviewService(
 
     /// <param name="accounts">Every account of the store, in the store's order.</param>
     /// <param name="assets">The store's assets as <see cref="StoreAssets.Describe"/> gives them.</param>
+    /// <param name="names">What the store calls its networks.</param>
     public async Task<LoadOverview> LoadAsync(string storeId, ExchangePayStoreSettings settings, IReadOnlyList<AccountView> accounts,
-        IReadOnlyList<StoreAsset> assets, CancellationToken cancellationToken = default)
+        IReadOnlyList<StoreAsset> assets, NameBook names, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(names);
         var keys = accounts.Select(a => a.AccountKey).Distinct(StringComparer.Ordinal).ToArray();
         List<HeldShape> shapes;
         Dictionary<string, int> invoices;
@@ -356,6 +371,8 @@ public sealed class OverviewService(
 
         var byKey = ByKey(accounts);
         var receiving = accounts.Where(a => a.CanReceive).ToArray();
+        // What holds for each account that receives: the store's values, its exchange's or its own.
+        var forAccount = receiving.ToDictionary(a => a.Id, a => settings.EffectiveFor(a.Exchange, a.Id), StringComparer.Ordinal);
         var shown = assets.Where(a => a.Accepted).Select(a => a.Asset.Code)
             .Concat(shapes.Where(c => c.Own).Select(c => c.Asset))
             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -378,7 +395,7 @@ public sealed class OverviewService(
             foreach (var network in payable)
             {
                 var onNetwork = takers.Where(a => NetworkOptions.Find(a.Catalogue, code, network.Id) is not null).ToArray();
-                if (onNetwork.Length > 0 && onNetwork.All(a => !IsFree(a, code, network.Id, settings, claims)))
+                if (onNetwork.Length > 0 && onNetwork.All(a => !IsFree(a, code, network.Id, forAccount[a.Id], claims)))
                     busy.Add(network.Name);
             }
 
@@ -393,6 +410,7 @@ public sealed class OverviewService(
                 Full = payable.Count > 0 && takers.Length > 0 && busy.Count == payable.Count,
                 SeveralNetworks = payable.Count > 1,
                 HighestStep = exact.Length > 0 ? exact.Max(c => c.HighestSlot) + 1 : null,
+                MaxAmountSlots = takers.Length == 0 ? settings.MaxAmountSlots : takers.Max(a => forAccount[a.Id].MaxAmountSlots),
                 Held = claims.GroupBy(c => c.AccountKey, StringComparer.Ordinal)
                     .Select(group =>
                     {
@@ -404,7 +422,7 @@ public sealed class OverviewService(
                             account?.ExchangeName ?? ExchangeRegistry.Find(exchangeId)?.DisplayName ?? exchangeId,
                             listed.Where(r => r.AccountKey == group.Key && string.Equals(r.Asset, code, StringComparison.OrdinalIgnoreCase))
                                 .Select(r => new HeldClaim(r.InvoiceId,
-                                    r.ClaimNetworkId is null ? null : NetworkCatalog.DisplayName(r.NetworkId, r.Chain),
+                                    r.ClaimNetworkId is null ? null : names.Network(r.NetworkId, r.Chain),
                                     r.ClaimAmount))
                                 .ToArray(),
                             group.Any(c => !c.Own),
@@ -419,7 +437,13 @@ public sealed class OverviewService(
                     .ToArray()
             });
         }
-        return new LoadOverview(settings.Mode, settings.LockScope, settings.MaxAmountSlots, result);
+        return new LoadOverview(settings.Mode, settings.LockScope, settings.MaxAmountSlots, result)
+        {
+            // A rule that comes to the same for the account's exchange is not one of its own here: the
+            // sentence about the store's rule holds for that account as it stands.
+            OwnRules = receiving.Any(a => ScopeFor(a, forAccount[a.Id]) != ScopeFor(a, settings) ||
+                                          (settings.Mode == MatchMode.ExactAmount && forAccount[a.Id].MaxAmountSlots != settings.MaxAmountSlots))
+        };
     }
 
     /// <summary>
@@ -457,22 +481,28 @@ public sealed class OverviewService(
     /// rules the allocator applies. With exact amounts only a claim on every amount keeps an account
     /// from taking one more invoice; which amount the next invoice asks for is not known here.
     /// </summary>
+    /// <param name="settings">The settings as they hold for this account.</param>
     private static bool IsFree(AccountView account, string asset, string networkId, ExchangePayStoreSettings settings,
         IReadOnlyCollection<HeldShape> claims)
     {
-        var candidate = new SlotCandidate
-        {
-            AccountKey = account.AccountKey,
-            AccountRef = account.Id,
-            NetworkScopeAllowed = ExchangeRegistry.Find(account.Exchange)?.NetworkKnownForEveryDeposit ?? false
-        };
-        var wanted = Claim.Create(account.AccountKey, asset, networkId, MatchMode.ReservedAddress,
-            SlotAllocator.EffectiveScope(candidate, settings.LockScope), null);
+        var wanted = Claim.Create(account.AccountKey, asset, networkId, MatchMode.ReservedAddress, ScopeFor(account, settings), null);
         // The wanted claim is for every amount, so a held claim for one amount stands in its way whatever
         // that amount is: the kind of the claims is all that is asked of them here.
         var held = settings.Mode == MatchMode.ExactAmount ? claims.Where(c => c.EveryAmount) : claims;
         return !held.Any(c => wanted.Overlaps(new Claim { AccountKey = c.AccountKey, Asset = c.Asset, NetworkId = c.ClaimNetworkId }));
     }
+
+    /// <summary>
+    /// What an invoice holds on the account under the given settings: one network only where the settings
+    /// say so and the account's exchange names the network of every deposit, the whole asset elsewhere.
+    /// </summary>
+    private static LockScope ScopeFor(AccountView account, ExchangePayStoreSettings settings) =>
+        SlotAllocator.EffectiveScope(new SlotCandidate
+        {
+            AccountKey = account.AccountKey,
+            AccountRef = account.Id,
+            NetworkScopeAllowed = ExchangeRegistry.Find(account.Exchange)?.NetworkKnownForEveryDeposit ?? false
+        }, settings.LockScope);
 
     /// <summary>The store's accounts by exchange account. Connected twice, the first in the store's order stands for it.</summary>
     private static Dictionary<string, AccountView> ByKey(IReadOnlyList<AccountView> accounts)

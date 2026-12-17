@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text.Json;
 using ExchangePay.Core.Internal;
 using ExchangePay.Core.Rates;
@@ -22,20 +21,18 @@ public sealed class CoinbaseTickerSource : ITickerSource
         var url = Url;
         for (var page = 0; page < MaxPages; page++)
         {
-            using var response = await http.GetAsync(url, cancellationToken).ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
-            result.AddRange(Parse(doc.RootElement));
-
-            var pagination = doc.RootElement.Obj("pagination");
-            var cursor = pagination?.Str("next_cursor");
-            if (pagination?.Bool("has_next") != true || string.IsNullOrEmpty(cursor))
+            var (tickers, cursor) = await PublicAnswer.ReadAsync(http, url, root => (Parse(root), NextCursor(root)), cancellationToken).ConfigureAwait(false);
+            result.AddRange(tickers);
+            if (string.IsNullOrEmpty(cursor))
                 break;
             url = Url + "&cursor=" + Uri.EscapeDataString(cursor);
         }
         return result;
     }
+
+    /// <summary>Where the next page of the list starts, or null when the answer is the last page.</summary>
+    private static string? NextCursor(JsonElement root) =>
+        root.Obj("pagination") is { } pagination && pagination.Bool("has_next") == true ? pagination.Str("next_cursor") : null;
 
     internal static IReadOnlyList<Ticker> Parse(JsonElement root)
     {
@@ -47,8 +44,8 @@ public sealed class CoinbaseTickerSource : ITickerSource
             // Markets that are switched off or closed for trading keep their last prices.
             if (product.Bool("is_disabled") == true || product.Bool("trading_disabled") == true || product.Bool("view_only") == true)
                 continue;
-            var bid = Number(product, "best_bid_price");
-            var ask = Number(product, "best_ask_price");
+            var bid = product.Number("best_bid_price");
+            var ask = product.Number("best_ask_price");
             if (bid is not > 0 || ask is not > 0)
                 continue;
 
@@ -68,8 +65,4 @@ public sealed class CoinbaseTickerSource : ITickerSource
         }
         return result;
     }
-
-    // Prices come as text, and as an empty text for a market without orders.
-    private static decimal? Number(JsonElement e, string name) =>
-        decimal.TryParse(e.Str(name), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ? value : null;
 }

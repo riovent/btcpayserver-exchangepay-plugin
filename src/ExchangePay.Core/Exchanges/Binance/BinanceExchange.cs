@@ -32,6 +32,30 @@ public static class BinanceExchange
         [
             "Selling needs \"Enable Spot & Margin Trading\" on the key."
         ],
+        GiftCards = new GiftCardSupport
+        {
+            ProductName = "Binance Gift Card",
+            CodeLabel = "Redemption code",
+            // The read by this number says what a card holds before anything is redeemed.
+            NumberLabel = "Gift Card Number",
+            // Binance's documentation: after five wrong codes within 24 hours the account redeems nothing
+            // more that day, and after five wrong numbers within an hour it reads no card by number.
+            WrongCodes = new GiftCardLockOut(5, TimeSpan.FromHours(24)),
+            WrongNumbers = new GiftCardLockOut(5, TimeSpan.FromHours(1)),
+            MerchantNotes =
+            [
+                "Binance's Terms of Use for gift cards say that a gift card must not be given or received as payment for goods or services without Binance's prior written consent, and that Binance may void a card it believes was used against those terms, also after it was redeemed. Read those terms and take gift cards only where they allow it.",
+                "Binance says that whoever uses its gift card API agrees to its terms for gift cards and for Binance Pay.",
+                "Only an account whose identity Binance has verified can redeem a gift card, and not in every country.",
+                "After five wrong codes within 24 hours Binance redeems nothing more for the account that day.",
+                "A gift card is redeemed whole, and it is credited in the asset it was made in.",
+                "Binance's documentation does not settle whether a redeemed card is credited to the Spot or to the Funding wallet."
+            ],
+            KeyHints =
+            [
+                "Binance's documentation names no permission of the key for redeeming gift cards."
+            ]
+        },
         Chains = BinanceChains.Map,
         CreateClient = (http, options, time) => new BinanceClient(http, options, time),
         CreatePushClient = context => new BinancePushClient(context),

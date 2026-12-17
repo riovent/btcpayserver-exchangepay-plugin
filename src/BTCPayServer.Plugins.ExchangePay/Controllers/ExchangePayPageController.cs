@@ -17,6 +17,7 @@ namespace BTCPayServer.Plugins.ExchangePay.Controllers;
 /// <see cref="ExchangePayStoreController"/> for the people who may change the store's settings,
 /// <see cref="UIExchangePayPayoutsController"/> for the people who may manage its payouts.
 /// </summary>
+[StopsWithRemoval]
 [Route(ExchangePayConstants.StoreRoutePrefix)]
 [AutoValidateAntiforgeryToken]
 public abstract class ExchangePayPageController(IStringLocalizer stringLocalizer) : Controller
@@ -25,6 +26,12 @@ public abstract class ExchangePayPageController(IStringLocalizer stringLocalizer
 
     /// <summary>How long a page waits for an exchange before it tells the merchant that no answer came.</summary>
     internal TimeSpan ExchangeTimeout { get; set; } = TimeSpan.FromSeconds(45);
+
+    /// <summary>
+    /// How long a page that asks several exchange accounts waits for one of them. An account that has not
+    /// answered by then is shown as not read, and the page shows what the others said.
+    /// </summary>
+    internal TimeSpan AccountPatience { get; set; } = TimeSpan.FromSeconds(20);
 
     protected StoreData CurrentStore => HttpContext.GetStoreData();
 
@@ -67,4 +74,23 @@ public abstract class ExchangePayPageController(IStringLocalizer stringLocalizer
     protected bool TimedOut(OperationCanceledException _) => !HttpContext.RequestAborted.IsCancellationRequested;
 
     protected static string TimeoutText => ErrorText.Describe(new OperationCanceledException());
+
+    /// <summary>
+    /// Says above the next page what became of a decision: the sentence for a decision that was written,
+    /// else the reason it was refused.
+    /// </summary>
+    protected void Report(DecisionOutcome outcome, string done)
+    {
+        if (outcome.Written)
+            Success(StringLocalizer[done].Value);
+        else
+            Failure(StringLocalizer[outcome.Refusal!].Value);
+    }
+
+    /// <summary>
+    /// The moment a form says its page was read at, as the page wrote it into the form. A value no moment
+    /// can have is the earliest moment there is, so that whatever was written since counts as not seen.
+    /// </summary>
+    protected internal static DateTimeOffset Seen(long ticks) =>
+        ticks > 0 && ticks <= DateTimeOffset.MaxValue.Ticks ? new DateTimeOffset(ticks, TimeSpan.Zero) : DateTimeOffset.MinValue;
 }
