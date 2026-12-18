@@ -448,6 +448,19 @@ public sealed class PluginRemovalTests
                     CreatedAt = TestHost.Start, UpdatedAt = TestHost.Start
                 });
             }
+            // Two gift cards in every state there is, of two stores: only the ones of which nobody knows
+            // yet whether the exchange redeemed them count, whichever store they were entered at.
+            foreach (var state in Enum.GetValues<GiftCardRedemptionState>())
+            {
+                foreach (var store in new[] { "store-1", "store-2" })
+                {
+                    db.GiftCardRedemptions.Add(new GiftCardRedemptionData
+                    {
+                        Id = $"card-{state}-{store}", StoreId = store, InvoiceId = "inv-" + state, AccountId = "account-1", AccountKey = "binance:1",
+                        CodeHash = $"hash-{state}-{store}", CodeHint = "WXYZ", State = state, CreatedAt = TestHost.Start, UpdatedAt = TestHost.Start
+                    });
+                }
+            }
             await db.SaveChangesAsync();
         }
         setup.BTCPay.Traces = new BTCPayTraces(3, 1, true, 20, 0, 12, 0, 0, 0, 6);
@@ -455,7 +468,11 @@ public sealed class PluginRemovalTests
 
         var preview = await setup.Removal.PreviewAsync();
 
-        Assert.Equal(new RemovalPreview(setup.BTCPay.Traces, Accounts: 2, Deposits: 3, OpenRuns: 4, OpenWithdrawals: 5, UninstallQueued: true), preview);
+        // Sending, Unknown and Undecided, at two stores each.
+        Assert.Equal(new RemovalPreview(setup.BTCPay.Traces, Accounts: 2, Deposits: 3, OpenRuns: 4, OpenWithdrawals: 5, UninstallQueued: true)
+        {
+            OpenGiftCards = 6
+        }, preview);
         Assert.True(preview.InTheWay);
         // Asking changes nothing.
         Assert.False(setup.State.Begun);
@@ -481,5 +498,36 @@ public sealed class PluginRemovalTests
         // A run or a withdrawal of the plugin's own that has not ended is in the way whatever BTCPay Server holds.
         Assert.True(new RemovalPreview(traces, 5, 80, 1, 0, false).InTheWay);
         Assert.True(new RemovalPreview(traces, 5, 80, 0, 1, false).InTheWay);
+        // So is a gift card of which nobody knows yet what became of it; none is none.
+        Assert.True((new RemovalPreview(traces, 5, 80, 0, 0, false) { OpenGiftCards = 1 }).InTheWay);
+        Assert.Equal(0, new RemovalPreview(traces, 5, 80, 0, 0, false).OpenGiftCards);
+        Assert.True(inTheWay == (new RemovalPreview(traces, 5, 80, 0, 0, false) { OpenGiftCards = 0 }).InTheWay, what);
+    }
+
+    [Theory]
+    [InlineData(GiftCardRedemptionState.Sending, true)]
+    [InlineData(GiftCardRedemptionState.Unknown, true)]
+    [InlineData(GiftCardRedemptionState.Undecided, true)]
+    [InlineData(GiftCardRedemptionState.Redeemed, false)]
+    [InlineData(GiftCardRedemptionState.Refused, false)]
+    [InlineData(GiftCardRedemptionState.NotRedeemed, false)]
+    public async Task A_gift_card_stands_in_the_way_of_a_removal_only_while_nobody_knows_what_became_of_it(GiftCardRedemptionState state, bool open)
+    {
+        await using var setup = await NewAsync();
+        await using (var db = setup.Database.CreateContext())
+        {
+            db.GiftCardRedemptions.Add(new GiftCardRedemptionData
+            {
+                Id = "card-1", StoreId = "store-1", InvoiceId = "inv-1", AccountId = "account-1", AccountKey = "binance:1", CodeHash = "hash-1",
+                CodeHint = "WXYZ", State = state, CreatedAt = TestHost.Start, UpdatedAt = TestHost.Start
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var preview = await setup.Removal.PreviewAsync();
+
+        // Nothing else is under way, at BTCPay Server or in the plugin's tables.
+        Assert.Equal((0, 0, open ? 1 : 0), (preview.OpenRuns, preview.OpenWithdrawals, preview.OpenGiftCards));
+        Assert.Equal(open, preview.InTheWay);
     }
 }

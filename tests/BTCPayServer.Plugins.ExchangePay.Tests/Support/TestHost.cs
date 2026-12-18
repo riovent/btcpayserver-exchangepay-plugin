@@ -2,6 +2,7 @@ using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Hosting;
 using BTCPayServer.Plugins.ExchangePay.Payouts;
+using BTCPayServer.Plugins.ExchangePay.Presenters;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using ExchangePay.Core;
 using ExchangePay.Core.Reservations;
@@ -129,6 +130,7 @@ public sealed class TestHost : IAsyncDisposable
     public SecretProtector Secrets => Get<SecretProtector>();
     public OverviewService Overview => Get<OverviewService>();
     public StoreRateCheck RateCheck => Get<StoreRateCheck>();
+    public WalletsMenu WalletsMenu => Get<WalletsMenu>();
 
     public T Get<T>() where T : notnull => Services.GetRequiredService<T>();
 

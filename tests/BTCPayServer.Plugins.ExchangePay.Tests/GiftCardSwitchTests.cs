@@ -115,7 +115,7 @@ public sealed class GiftCardSwitchTests(TestDatabase database) : IClassFixture<T
     private const string EditAccount = nameof(UIExchangePayAccountsController.EditAccount);
 
     private static UIExchangePayAccountsController AccountPage(TestHost host) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), Store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, host.WalletsMenu, new PlainLocalizer()), Store);
 
     /// <summary>What a browser posts from the account's form, with the part about gift cards on it or not.</summary>
     private static AccountFormInput Posted(TestAccount account, bool takeGiftCards, bool shown = true) => new()

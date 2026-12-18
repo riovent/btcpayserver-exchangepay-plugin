@@ -90,10 +90,12 @@ from which the plugin is already uninstalled.
 ## Setting up a store
 
 After the installation the navigation of a store has an entry "ExchangePay", for the people who may
-change the store's settings. It leads to six pages: Overview, Accounts, Assets, Deposits,
-Settlement and Settings. The Overview says what still keeps the store from being paid and links to
-the page that mends it. The three steps below are all a store needs to be paid; the Settlement page
-stays empty until [settlement](#settlement) is switched on.
+change the store's settings. It leads to eight pages: Overview, Accounts, Assets, Names, Deposits,
+Gift cards, Settlement and Settings. The Overview says what still keeps the store from being paid
+and links to the page that mends it. The three steps below are all a store needs to be paid; the
+Settlement page stays empty until [settlement](#settlement) is switched on. The same people see the
+store's exchange accounts in the "Wallets" part of the menu, each with a light that says how it
+stands ([The accounts in the menu](#the-accounts-in-the-menu)).
 
 ### 1. Connect an exchange account
 
@@ -147,6 +149,45 @@ page are shown. The exchange's API documentation explains its codes. No part of 
 appears in such a text. The plugin speaks in its own words only where no exchange answered: the
 exchange could not be reached or did not answer in time. A payer never sees an exchange's error;
 the checkout only says that the network or asset cannot be used right now.
+
+#### The accounts in the menu
+
+BTCPay Server's menu has a part "Wallets", where the store's Bitcoin and Lightning wallets stand
+with a small light. The store's exchange accounts stand there too, one line for each account, in
+the order of the Accounts page. The line carries the account's label and leads to the account's
+page. Its light says how the account stands:
+
+- **Green**: no trouble.
+- **Red**: somebody has to look at the account. The exchange refused its key, the last call to the
+  exchange failed and none has worked since, the server could not read the account's assets and
+  networks the last two times or more, or the exchange takes no deposits now on any network the
+  store uses at this account.
+- **Grey**: nothing is wrong and nothing is paid there. The account is switched off, its assets
+  and networks have not been read yet, or the store accepts nothing the account takes.
+
+Resting the pointer on a line shows the reason in a sentence, and the account's page has the same
+light and the same sentence at its top.
+
+A green light does not say that every network is open. So under a green account stand the
+networks the store uses there on which the exchange takes no deposits now, as red lines: up to
+three, and a line such as "2 more closed" for the rest. While one of the account's pages is open,
+all its networks stand under it instead, as lines such as "USDT · Tron (TRC20)": green where
+payers can pay, red where the exchange takes no deposits now, grey where the store does not accept
+the asset on that network. Up to eight are shown, the ones to look at first, and "Assets and
+networks" under them leads to the whole list. A network's line opens that list narrowed to the
+asset and the network. A main account only receives transfers, so it has no such lines.
+
+A store with more than eight accounts has eight lines, the open account and the ones in trouble
+first, and a line "All exchange accounts" with their number, whose light tells about the accounts
+that are not shown. A store without an exchange account has one grey line, "Exchange accounts",
+that leads to where one is added.
+
+The menu asks no exchange anything. It shows what the server already noted: the key test, the
+reading of the account's assets and networks (every half hour unless the setting says otherwise),
+and how the last calls went. So it shows no balance, and a network that an exchange closed shows
+as closed after the next reading or after "Refresh". What changes on the plugin's own pages shows
+with the next page; what the server notes by itself can take up to fifteen seconds. The lines are
+for the people who may change the store's settings.
 
 #### What the key needs
 
@@ -222,9 +263,18 @@ The Settings page ("ExchangePay settings") decides how the store's invoices shar
 | Accounts one invoice may hold | 1 to 20. A payer who picks another asset after an address was shown gets a new address, and the one shown before stays held as well. | 3 |
 | Invoices per account and asset, when payments are told apart by the amount | 1 to 1000. Only used in the second mode. | 50 |
 | Time between two reads of an account while an invoice waits | Seconds, 5 to 600. | 15 |
+| Time between two reads while the exchange reports deposits by itself | Seconds, 15 to 3600. With a working push connection the account is still read this often as a check. | 60 |
+| Time between two reads for late payments | Seconds, 30 to 3600. Used while no invoice waits on an account and a payment for an invoice that ended can still arrive. | 180 |
+| Read an account's assets and networks again after | Minutes, 5 to 1440. | 30 |
+| Ask the exchange for a deposit address again after | Minutes, 0 to 10080. With 0 the exchange is asked for every new invoice. | 360 |
 
 A change applies to addresses that are handed out after you save. Invoices that hold an account at
 that moment keep the address and the amount they were given.
+
+What this page holds is for the whole store. An exchange, and a single account, can have a value of
+its own for most of it, and for most of [settlement](#settlement): "Settings per exchange and
+account" on the Settings page lists them. An account's value comes first, then its exchange's, then
+the store's.
 
 ## The two modes
 
@@ -289,8 +339,8 @@ invoice holds the account then, it goes to the invoice that held the account las
 3. Where the table above says "yes" under Push, the server also keeps a push connection to the
    exchange open while an invoice waits on the account. A push message credits nothing. It only
    makes the server read the deposit history at once. With a working connection the timed read
-   runs once a minute as a check. Bybit, Coinbase and Bitstamp have no push, so a payment there is
-   found at the next timed read.
+   runs once a minute as a check, unless the setting says otherwise. Bybit, Coinbase and Bitstamp
+   have no push, so a payment there is found at the next timed read.
 4. Only a deposit that the exchange's deposit history returns is credited, and only one the server
    first saw after the address was given to the invoice.
 
@@ -382,6 +432,10 @@ the plugin does not know it, the entry is closed, no money is written, and you s
 in BTCPay Server yourself. If it did not, the entry is closed and the code can be entered again.
 The store's dashboard shows how many entries wait.
 
+What a redeemed card held also stands among the deposits, where its row says "Gift card". Its
+page there leads to the card's entry and does not offer to ask the exchange again: the exchange
+reported no deposit for a card, so there is nothing it could be asked about.
+
 ## Settlement
 
 Settlement is what the plugin can do with payments after they arrived: sell them for one asset,
@@ -456,7 +510,7 @@ The Settings page has a section "Settlement" with a form of its own.
 | Largest fee share | Percent. A transfer waits while the withdrawal fee is more than this share of its amount. | 1 |
 | Ask me before each transfer | Each transfer waits on the Settlement page until you approve it. | Off |
 | Let me confirm each address first | Off: an address of the main account is used as the plugin read it with the main account's own key. On: nothing is sent to an address until you confirmed it on the Settlement page, and the first transfer to it is a small proof transfer. | Off |
-| Also send assets that could not be sold | Without it, only the asset you sell for is sent. | Off |
+| Also send assets that could not be sold | An asset the account cannot sell, or that you did not let it sell, is sent as it is. Off: it stays on the account. While nothing is sold at all, every asset is sent as it is. | Off |
 
 Switching "Settle automatically" on asks "Start settling from now?". Only payments that are
 credited after your yes are settled. What an account held before that moment, and what you move

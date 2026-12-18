@@ -4,6 +4,7 @@ using BTCPayServer.Models;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Models;
+using BTCPayServer.Plugins.ExchangePay.Presenters;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using ExchangePay.Core;
 using ExchangePay.Core.Catalog;
@@ -23,6 +24,7 @@ public sealed partial class UIExchangePayAccountsController(
     StoreSettingsService storeSettings,
     ExchangePayAssets assets,
     StoreNames names,
+    WalletsMenu menu,
     IStringLocalizer stringLocalizer)
     : ExchangePayStoreController(stringLocalizer)
 {
@@ -472,6 +474,11 @@ public sealed partial class UIExchangePayAccountsController(
     private async Task<AccountFormViewModel> FormAsync(ExchangeDescriptor descriptor, AccountView account, AccountFormInput? typed)
     {
         var form = Form(descriptor, account, typed);
+        // The light the account has in the menu, from where the menu has it, so that the two never differ.
+        // Read anew: on this page a key is tested and the account is changed, and what the page says
+        // about it must not be from a moment before.
+        menu.Forget(StoreId);
+        form.Standing = await menu.FindAsync(CurrentStore, account.Id, HttpContext.RequestAborted);
         // What the account sells for when it has no choice of its own: its exchange's where the store gave
         // the exchange one, the store's otherwise.
         var stored = await storeSettings.GetAsync(StoreId, HttpContext.RequestAborted);

@@ -88,6 +88,7 @@ public class ExchangePayPlugin : BaseBTCPayServerPlugin
         services.AddSingleton<CatalogueReader>();
         services.AddSingleton<AccountService>();
         services.AddSingleton<StoreSettingsService>();
+        services.AddSingleton<StoreChanges>();
         services.AddSingleton<StoreNames>();
         services.AddSingleton<AddressCacheService>();
         services.AddSingleton<SettlementLedger>();
@@ -122,7 +123,10 @@ public class ExchangePayPlugin : BaseBTCPayServerPlugin
         services.AddSingleton<PayoutPages>();
         services.AddSingleton<GiftCardPages>();
         services.AddSingleton<StoreDashboard>();
+        services.AddSingleton<WalletsMenu>();
         services.AddSingleton<CatalogueRefresher>();
+        // What a page asks of the worker above it gets through a narrow interface of its own.
+        services.AddSingleton<IBackgroundCatalogueReads>(provider => provider.GetRequiredService<CatalogueRefresher>());
         services.AddSingleton<ReservationReleaser>();
         services.AddSingleton<ReservationReconciler>();
         services.AddSingleton<SettlementSweep>();
@@ -176,6 +180,7 @@ public class ExchangePayPlugin : BaseBTCPayServerPlugin
         services.AddUIExtension("checkout-end", ExchangePayConstants.CheckoutPartial);
         services.AddUIExtension("store-invoices-payments", ExchangePayConstants.PaymentDataPartial);
         services.AddUIExtension("store-integrations-nav", ExchangePayConstants.StoreNavPartial);
+        services.AddUIExtension("store-wallets-nav", ExchangePayConstants.StoreWalletsNavPartial);
     }
 
     /// <summary>

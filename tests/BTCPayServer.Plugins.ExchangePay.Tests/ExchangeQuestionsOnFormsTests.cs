@@ -19,7 +19,7 @@ public sealed class ExchangeQuestionsOnFormsTests(TestDatabase database) : IClas
     public static TheoryData<string> Exchanges => [.. ExchangeRegistry.All.Select(descriptor => descriptor.Id)];
 
     private static UIExchangePayAccountsController Controller(TestHost host) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), Store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, host.WalletsMenu, new PlainLocalizer()), Store);
 
     private static string NewKey(TestHost host)
     {

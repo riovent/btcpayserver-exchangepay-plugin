@@ -992,7 +992,9 @@ public sealed class AccountService(
         }
         finally
         {
-            // Somebody looked after the account: whatever held its reads back is tried again at once.
+            // Somebody looked after the account: whatever held its reads back is tried again at once. A read
+            // that failed is noted on the account and stores nothing, so this is also what tells whoever keeps
+            // something about the store, the menu's lights among them, to read it anew.
             Changed?.Invoke(storeId);
         }
     }

@@ -3,7 +3,8 @@
     var title = Model.IsNew
         ? StringLocalizer["Connect a {0} account", Model.ExchangeName]
         : StringLocalizer["{0} account", Model.ExchangeName];
-    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, title).SetCategory(WellKnownCategories.Store));
+    // A saved account has a line of its own in the "Wallets" part of the menu, and its page marks that line.
+    ViewData.SetLayoutModel(new LayoutModel(Model.Id is { } saved ? ExchangePayConstants.AccountNavItemId(saved) : ExchangePayConstants.NavItemId, title).SetCategory(WellKnownCategories.Store));
     var saveAction = Model.IsNew ? "NewAccount" : "EditAccount";
     var secretPlaceholder = Model.HasSavedKey ? StringLocalizer["saved - leave empty to keep it"].Value : "";
 }
@@ -28,6 +29,15 @@
             @if (!ViewContext.ModelState.IsValid)
             {
                 <div asp-validation-summary="All" class="@(ViewContext.ModelState.ErrorCount.Equals(1) ? "no-marker" : "")"></div>
+            }
+            @if (Model.Standing is { } standing)
+            {
+                // The light the account has in the menu, and why it has it: the same words as the menu's.
+                var standingWords = MenuTexts.Of(standing);
+                <p class="d-flex align-items-center mb-3" id="AccountLight" data-light="@MenuTexts.StyleOf(standing.Light)">
+                    <span class="me-2 flex-shrink-0 btcpay-status btcpay-status--@MenuTexts.StyleOf(standing.Light)"></span>
+                    <span>@StringLocalizer[standingWords.Text, standingWords.Arguments]</span>
+                </p>
             }
             @if (Model.KeyRejected)
             {

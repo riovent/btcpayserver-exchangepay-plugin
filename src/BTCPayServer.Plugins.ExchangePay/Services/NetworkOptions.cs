@@ -73,6 +73,9 @@ public static class NetworkOptions
     public static AssetNetwork? Find(IReadOnlyList<AssetNetwork> catalogue, string asset, string networkId) =>
         catalogue.FirstOrDefault(n => Offers(n, asset) && string.Equals(n.NetworkId, networkId, StringComparison.Ordinal));
 
+    /// <summary>Where a network stands in a list that has the well-known networks first. The others share the last place.</summary>
+    public static int CatalogPlace(string networkId) => CatalogOrder.GetValueOrDefault(networkId, int.MaxValue);
+
     /// <summary>
     /// True when a payer could be given an address from the entry: the exchange takes deposits on it, it
     /// names its network, and the network is not Lightning. The one rule for the checkout and for the pages

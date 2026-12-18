@@ -37,7 +37,7 @@ public sealed class AccountAssetsPageTests(TestDatabase database) : IClassFixtur
     private static StoreData NewStore(TestHost host) => host.Stores.Put(new StoreData { Id = Store, StoreName = "Test store" });
 
     private static UIExchangePayAccountsController Controller(TestHost host, StoreData? store = null, string storeId = Store) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), storeId, store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, host.WalletsMenu, new PlainLocalizer()), storeId, store);
 
     /// <summary>Opens the list at an address as a browser would, and renders the page it gets.</summary>
     private static async Task<(AccountAssetsViewModel Model, RenderedView Page)> BrowseAsync(TestHost host, StoreData? store, string accountId,

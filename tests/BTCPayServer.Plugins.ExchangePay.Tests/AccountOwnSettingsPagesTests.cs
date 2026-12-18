@@ -17,7 +17,7 @@ public sealed class AccountOwnSettingsPagesTests(TestDatabase database) : IClass
     private const string Own = $"/plugins/{Store}/exchangepay/settings/own";
 
     private static UIExchangePayAccountsController Controller(TestHost host) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), Store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, host.WalletsMenu, new PlainLocalizer()), Store);
 
     private static async Task<(AccountFormViewModel Model, RenderedView Page)> OpenAsync(TestHost host, TestAccount account)
     {

@@ -408,10 +408,18 @@ public sealed class FakeStores : IStoreGateway
     /// <summary>The names of the store's users, by store and user id.</summary>
     public ConcurrentDictionary<string, Dictionary<string, string>> Users { get; } = new(StringComparer.Ordinal);
 
-    public Task<IReadOnlyDictionary<string, string>> UserNamesAsync(string storeId, CancellationToken cancellationToken = default) =>
-        Task.FromResult<IReadOnlyDictionary<string, string>>(Users.TryGetValue(storeId, out var users)
+    private int _userNameReads;
+
+    /// <summary>How often the names of a store's users were asked for.</summary>
+    public int UserNameReads => Volatile.Read(ref _userNameReads);
+
+    public Task<IReadOnlyDictionary<string, string>> UserNamesAsync(string storeId, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref _userNameReads);
+        return Task.FromResult<IReadOnlyDictionary<string, string>>(Users.TryGetValue(storeId, out var users)
             ? new Dictionary<string, string>(users, StringComparer.Ordinal)
             : new Dictionary<string, string>(StringComparer.Ordinal));
+    }
 }
 
 /// <summary>

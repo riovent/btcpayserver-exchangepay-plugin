@@ -73,8 +73,20 @@ public static class DepositLists
 public sealed class DepositRowViewModel
 {
     public required string Id { get; init; }
-    /// <summary>The exchange's own id of the deposit.</summary>
+    /// <summary>
+    /// The exchange's own id of the deposit. For the money of a redeemed gift card it is an id the
+    /// plugin gave (<see cref="GiftCardEntryId"/>), which the pages do not show as the exchange's.
+    /// </summary>
     public required string ExchangeDepositId { get; init; }
+    /// <summary>
+    /// The id of the gift-card entry whose money the deposit is. Null for a deposit an exchange reported.
+    /// </summary>
+    public string? GiftCardEntryId { get; init; }
+    /// <summary>
+    /// True for what a redeemed gift card held: the exchange reported no deposit for it, so there is
+    /// nothing to ask the exchange about, and the pages lead to the card's entry.
+    /// </summary>
+    public bool IsGiftCard => GiftCardEntryId is not null;
     public required string ExchangeName { get; init; }
     /// <summary>The label of the store's account the deposit is on. Null when the store no longer has that account.</summary>
     public string? AccountLabel { get; init; }
@@ -142,6 +154,7 @@ public sealed class DepositRowViewModel
         {
             Id = deposit.Id,
             ExchangeDepositId = deposit.DepositId,
+            GiftCardEntryId = DepositService.GiftCardEntryId(deposit.DepositId),
             ExchangeName = account?.ExchangeName ?? ExchangeRegistry.Find(exchangeId)?.DisplayName ?? exchangeId,
             AccountLabel = account?.Label,
             AccountId = account?.Id,
@@ -314,9 +327,10 @@ public sealed class DepositViewModel
     /// <summary>
     /// True when the page offers to ask the exchange again: for a deposit no invoice owns, and for one
     /// that waits for a read (<see cref="DepositNeed.Read"/>), where only a read that returns the deposit
-    /// writes its payment or brings it in line.
+    /// writes its payment or brings it in line. Never for what a redeemed gift card held: the exchange
+    /// reported no deposit for it, so no read returns it.
     /// </summary>
-    public bool OffersRead => CanRead && (!Deposit.HasOwner || Deposit.Outlook.Need == DepositNeed.Read);
+    public bool OffersRead => CanRead && !Deposit.IsGiftCard && (!Deposit.HasOwner || Deposit.Outlook.Need == DepositNeed.Read);
     /// <summary>
     /// True when the deposit belongs to an invoice, has no payment on record and is final at the exchange:
     /// the payment can be written from what is stored. While the exchange has not finished the deposit,

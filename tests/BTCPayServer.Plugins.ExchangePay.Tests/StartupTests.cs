@@ -2723,12 +2723,28 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
             ("checkout-end", "ExchangePay/ExchangePayCheckout"),
             ("store-invoices-payments", "ExchangePay/ViewExchangePayPaymentData"),
             ("store-integrations-nav", "ExchangePay/StoreNav"),
+            ("store-wallets-nav", "ExchangePay/StoreWalletsNav"),
             ("dashboard", "ExchangePay/DashboardBox"),
             ("dashboard-setup-guide-payment", "ExchangePay/DashboardSetupLine")
         ], extensions);
         // A place that names a view the plugin does not ship breaks the page it is added to.
         var views = typeof(ExchangePayPlugin).Assembly.GetCustomAttributes<RazorCompiledItemAttribute>().Select(a => a.Identifier).ToList();
         Assert.All(extensions, e => Assert.Contains($"/Views/Shared/{e.Partial}.cshtml", views));
+    }
+
+    [Fact]
+    public async Task What_keeps_something_about_a_store_in_memory_is_made_once_for_the_whole_server()
+    {
+        await using var server = Register();
+
+        // What the menu read, the names of a store's assets and the word that something of a store changed live in
+        // memory. Made anew for every page they would keep nothing and read the database each time, and every one
+        // made would go on listening to the changes for as long as the server runs.
+        Assert.All(new[] { typeof(WalletsMenu), typeof(StoreNames), typeof(StoreChanges) }, type =>
+            Assert.Equal(ServiceLifetime.Singleton, Assert.Single(server.Own, d => d.ServiceType == type).Lifetime));
+        using var one = server.Provider.CreateScope();
+        using var other = server.Provider.CreateScope();
+        Assert.Same(one.ServiceProvider.GetRequiredService<WalletsMenu>(), other.ServiceProvider.GetRequiredService<WalletsMenu>());
     }
 
     [Fact]
@@ -2746,6 +2762,7 @@ public sealed class StartupTests(TestDatabase database) : IClassFixture<TestData
         // Some of these views are drawn inside BTCPay Server's own pages: a service that is missing there breaks the
         // page, and BTCPay Server takes that as the plugin's crash.
         Assert.Contains(typeof(StoreDashboard), asked);
+        Assert.Contains(typeof(WalletsMenu), asked);
         Assert.Contains(typeof(RemovalState), asked);
         Assert.All(asked, type => Assert.NotNull(server.Provider.GetService(type)));
     }

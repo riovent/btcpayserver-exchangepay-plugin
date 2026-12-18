@@ -22,7 +22,7 @@ public sealed class CatalogueRefresher(
     StoreSettingsService storeSettings,
     IStoreGateway stores,
     TimeProvider time,
-    ILogger<CatalogueRefresher> logger) : BackgroundService
+    ILogger<CatalogueRefresher> logger) : BackgroundService, IBackgroundCatalogueReads
 {
     /// <summary>How often the refresher looks for catalogues that got old.</summary>
     public static readonly TimeSpan Tick = TimeSpan.FromMinutes(5);
@@ -39,7 +39,7 @@ public sealed class CatalogueRefresher(
     public static readonly TimeSpan FirstRetry = TimeSpan.FromMinutes(30);
     public static readonly TimeSpan MaxRetry = TimeSpan.FromHours(6);
 
-    private sealed record Failure(int Count, DateTimeOffset NotBefore);
+    private sealed record Failure(int Count, DateTimeOffset At, DateTimeOffset NotBefore);
 
     private readonly ConcurrentDictionary<string, Failure> _failures = new(StringComparer.Ordinal);
     // The daily read of what a key may do waits after its own failures only. It must never hold back the
@@ -51,6 +51,10 @@ public sealed class CatalogueRefresher(
     /// <summary>When the account is tried again after a failed read. Null when nothing holds it back.</summary>
     internal DateTimeOffset? NotBefore(string accountId) =>
         _failures.TryGetValue(accountId, out var failure) ? failure.NotBefore : null;
+
+    /// <inheritdoc />
+    public BackgroundFailures? FailuresOf(string accountId) =>
+        _failures.TryGetValue(accountId, out var failure) ? new BackgroundFailures(failure.Count, failure.At) : null;
 
     /// <summary>When the account is asked again what its key may do after a failed read. Null when nothing holds it back.</summary>
     internal DateTimeOffset? CapabilitiesNotBefore(string accountId) =>
@@ -96,7 +100,8 @@ public sealed class CatalogueRefresher(
     {
         var count = (earlier?.Count ?? 0) + 1;
         var wait = TimeSpan.FromTicks(Math.Min(MaxRetry.Ticks, FirstRetry.Ticks * (1L << Math.Min(count - 1, 10))));
-        failures[accountId] = new Failure(count, time.GetUtcNow() + wait);
+        var now = time.GetUtcNow();
+        failures[accountId] = new Failure(count, now, now + wait);
         return wait;
     }
 

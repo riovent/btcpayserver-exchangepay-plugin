@@ -62,11 +62,20 @@ public interface IPluginUninstall
 public sealed record RemovalPreview(BTCPayTraces BTCPay, int Accounts, int Deposits, int OpenRuns, int OpenWithdrawals, bool UninstallQueued)
 {
     /// <summary>
+    /// Gift cards whose code was sent and of which nobody knows yet whether the exchange redeemed it: the
+    /// answer is still being looked up, or the entry waits for a person. What such a card held may be on
+    /// the exchange account with nothing written on its invoice.
+    /// </summary>
+    public int OpenGiftCards { get; init; }
+
+    /// <summary>
     /// True when something is still under way that the removal cuts off: a payer who may still pay to an
-    /// address nobody will read any more, money that has not arrived for good, a payout somebody waits for.
+    /// address nobody will read any more, money that has not arrived for good, a payout somebody waits
+    /// for, a gift card of which nobody would find out any more what became of it.
     /// </summary>
     public bool InTheWay =>
-        BTCPay.OpenInvoices + BTCPay.UnsettledPayments + BTCPay.PayoutsWaiting + BTCPay.PayoutsInProgress + OpenRuns + OpenWithdrawals > 0;
+        BTCPay.OpenInvoices + BTCPay.UnsettledPayments + BTCPay.PayoutsWaiting + BTCPay.PayoutsInProgress + OpenRuns + OpenWithdrawals +
+        OpenGiftCards > 0;
 }
 
 public enum RemovalStage
@@ -169,7 +178,10 @@ public sealed class PluginRemoval(
             withdrawal.State == PayoutWithdrawalState.Created || withdrawal.State == PayoutWithdrawalState.Queued
             || withdrawal.State == PayoutWithdrawalState.Sending || withdrawal.State == PayoutWithdrawalState.Accepted
             || withdrawal.State == PayoutWithdrawalState.Unknown, cancellationToken);
-        return new RemovalPreview(traces, accounts, deposits, openRuns, openWithdrawals, uninstall.Queued);
+        var openGiftCards = await db.GiftCardRedemptions.CountAsync(card =>
+            card.State == GiftCardRedemptionState.Sending || card.State == GiftCardRedemptionState.Unknown
+            || card.State == GiftCardRedemptionState.Undecided, cancellationToken);
+        return new RemovalPreview(traces, accounts, deposits, openRuns, openWithdrawals, uninstall.Queued) { OpenGiftCards = openGiftCards };
     }
 
     /// <summary>Starts the removal, or starts it again after it failed. False when one is running or is done.</summary>

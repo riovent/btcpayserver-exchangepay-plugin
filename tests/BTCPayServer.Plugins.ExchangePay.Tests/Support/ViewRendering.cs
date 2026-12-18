@@ -206,8 +206,14 @@ internal sealed partial class ViewRenderer : IDisposable
     /// plugins add to it: the request is at that page's action, so the partial's links start from there.
     /// </summary>
     /// <param name="controller">The controller of BTCPay Server's page. It is not made: only its routes are used.</param>
-    public Task<RenderedView> RenderOnAsync(HttpContext http, Type controller, string action, string view, object? model) =>
-        RenderAsync(http, controller, action, new ModelStateDictionary(), new TempDataDictionary(http, new MemoryTempData()), null, view, model, partial: true);
+    /// <param name="activePage">The line of the menu that BTCPay Server's page asked to have marked, if it asked for one.</param>
+    public Task<RenderedView> RenderOnAsync(HttpContext http, Type controller, string action, string view, object? model, string? activePage = null)
+    {
+        var data = new ViewDataDictionary(new EmptyModelMetadataProvider(), new ModelStateDictionary());
+        if (activePage is not null)
+            data["ActivePage"] = activePage;
+        return RenderAsync(http, controller, action, new ModelStateDictionary(), new TempDataDictionary(http, new MemoryTempData()), data, view, model, partial: true);
+    }
 
     /// <summary>
     /// Hands over what makes the addresses on a page of this action: the routes are the plugin's and
@@ -402,6 +408,9 @@ internal sealed partial class ViewRenderer : IDisposable
         {
             WriteLiteral("<!DOCTYPE html>\n<html data-layout=\"");
             Write(asked);
+            // The line of BTCPay Server's menu the view asked to have marked.
+            WriteLiteral("\" data-active-page=\"");
+            Write(ViewData["ActivePage"]?.ToString());
             WriteLiteral("\">\n<head><title>");
             Write(ViewData["Title"]?.ToString());
             WriteLiteral("</title></head>\n<body>\n<main>");
@@ -445,6 +454,9 @@ internal sealed partial class RenderedView
 
     /// <summary>The layout the view asked for, null when it asked for none (a partial).</summary>
     public string? Layout => _root.Owner?.DocumentElement.GetAttribute("data-layout");
+
+    /// <summary>The line of BTCPay Server's menu the view asked its layout to mark. Null for a view that was rendered alone.</summary>
+    public string? ActivePage => _root.Owner?.DocumentElement.GetAttribute("data-active-page");
 
     public string Title => _root.Owner?.Title ?? "";
 

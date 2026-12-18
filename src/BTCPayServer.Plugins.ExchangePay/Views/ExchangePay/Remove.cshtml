@@ -77,6 +77,10 @@
                     {
                         <li id="WayWithdrawals">@StringLocalizer["{0} withdrawals for payouts have not ended. Whether the exchange sent them is not read any more.", preview.OpenWithdrawals]</li>
                     }
+                    @if (preview.OpenGiftCards > 0)
+                    {
+                        <li id="WayGiftCards">@StringLocalizer["{0} gift cards were entered and it is not known yet whether the exchange redeemed them. That is not looked up any more: what a card held may be on the exchange account with nothing written on its invoice.", preview.OpenGiftCards]</li>
+                    }
                 </ul>
             </div>
         }

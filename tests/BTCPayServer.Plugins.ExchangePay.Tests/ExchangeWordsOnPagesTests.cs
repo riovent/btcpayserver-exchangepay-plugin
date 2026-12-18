@@ -22,7 +22,7 @@ public sealed class ExchangeWordsOnPagesTests(TestDatabase database) : IClassFix
     public static TheoryData<ExchangeKind> Exchanges => [.. Enum.GetValues<ExchangeKind>()];
 
     private static UIExchangePayAccountsController Controller(TestHost host, string store) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, host.WalletsMenu, new PlainLocalizer()), store);
 
     [Theory]
     [MemberData(nameof(Exchanges))]

@@ -68,7 +68,14 @@
                 <li class="breadcrumb-item">
                     <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" text-translate="true">Deposits</a>
                 </li>
-                <li class="breadcrumb-item active" aria-current="page">@deposit.ExchangeDepositId</li>
+                @if (deposit.IsGiftCard)
+                {
+                    <li class="breadcrumb-item active" aria-current="page" text-translate="true">Gift card</li>
+                }
+                else
+                {
+                    <li class="breadcrumb-item active" aria-current="page">@deposit.ExchangeDepositId</li>
+                }
             </ol>
         </nav>
         <h2 class="mb-0"><span data-sensitive>@ViewData["Title"]</span></h2>
@@ -106,6 +113,10 @@
                     {
                         @network
                     }
+                    else if (deposit.IsGiftCard)
+                    {
+                        <span class="text-secondary" text-translate="true">None: a gift card is redeemed inside the exchange.</span>
+                    }
                     else
                     {
                         <span class="text-secondary" text-translate="true">The exchange did not report it.</span>
@@ -138,16 +149,34 @@
                 <th class="fw-semibold" text-translate="true">Last read here</th>
                 <td>
                     @deposit.LastSeen.ToBrowserDate()
-                    @if (DepositService.IsFinal(deposit.State))
+                    @if (deposit.IsGiftCard)
+                    {
+                        <div class="text-muted small" id="DepositNeverRead" text-translate="true">The time the card was redeemed. No read of the account changes this deposit.</div>
+                    }
+                    else if (DepositService.IsFinal(deposit.State))
                     {
                         <div class="text-muted small deposit-last-read-note">@StringLocalizer["The exchange has finished this deposit. While nothing about it changes, this time is written at most every {0} minutes, however often the account is read.", (int)DepositService.LastSeenStep.TotalMinutes]</div>
                     }
                 </td>
             </tr>
-            <tr>
-                <th class="fw-semibold" text-translate="true">The exchange's deposit id</th>
-                <td class="text-break font-monospace">@deposit.ExchangeDepositId</td>
-            </tr>
+            @if (deposit.GiftCardEntryId is { } cardEntryId)
+            {
+                // The id of such a row is the plugin's own: no exchange knows it, so it is not shown as the exchange's.
+                <tr>
+                    <th class="fw-semibold" text-translate="true">Gift card</th>
+                    <td id="DepositGiftCard">
+                        <span text-translate="true">This is what a redeemed gift card held. The exchange reported no deposit for it, so it has no deposit id of the exchange.</span>
+                        <div><a asp-controller="UIExchangePayGiftCards" asp-action="GiftCard" asp-route-storeId="@Model.StoreId" asp-route-entryId="@cardEntryId" id="DepositGiftCardLink" text-translate="true">Open the card's entry</a></div>
+                    </td>
+                </tr>
+            }
+            else
+            {
+                <tr>
+                    <th class="fw-semibold" text-translate="true">The exchange's deposit id</th>
+                    <td class="text-break font-monospace">@deposit.ExchangeDepositId</td>
+                </tr>
+            }
             @if (!string.IsNullOrEmpty(deposit.TxId))
             {
                 <tr>

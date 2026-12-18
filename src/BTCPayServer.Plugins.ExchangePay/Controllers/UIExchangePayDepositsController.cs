@@ -201,6 +201,12 @@ public sealed class UIExchangePayDepositsController(
         if (await deposits.GetAsync(StoreId, depositId, cancellationToken) is not { } deposit)
             return NotFound();
         var back = RedirectToAction(nameof(Deposit), new { storeId = StoreId, depositId });
+        // The page offers no read of a card's money; a request that asks for one all the same reads nothing.
+        if (DepositService.GiftCardEntryId(deposit.DepositId) is not null)
+        {
+            Failure(StringLocalizer["This is what a redeemed gift card held. The exchange reported no deposit for it, so there is nothing to ask the exchange about."].Value);
+            return back;
+        }
         var account = Readable(await accounts.ListAsync(StoreId, cancellationToken)).FirstOrDefault(a => a.AccountKey == deposit.AccountKey);
         if (account is null)
         {

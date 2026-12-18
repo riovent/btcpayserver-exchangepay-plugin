@@ -31,7 +31,14 @@
                     <a asp-action="Deposits" asp-route-storeId="@Model.StoreId" text-translate="true">Deposits</a>
                 </li>
                 <li class="breadcrumb-item">
-                    <a asp-action="Deposit" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id">@deposit.ExchangeDepositId</a>
+                    @if (deposit.IsGiftCard)
+                    {
+                        <a asp-action="Deposit" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id" text-translate="true">Gift card</a>
+                    }
+                    else
+                    {
+                        <a asp-action="Deposit" asp-route-storeId="@Model.StoreId" asp-route-depositId="@deposit.Id">@deposit.ExchangeDepositId</a>
+                    }
                 </li>
                 <li class="breadcrumb-item active" aria-current="page" text-translate="true">Credit to an invoice</li>
             </ol>

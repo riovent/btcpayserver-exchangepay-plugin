@@ -43,7 +43,7 @@ public sealed partial class TimesOnPagesTests(TestDatabase database) : IClassFix
     }
 
     private static UIExchangePayAccountsController Accounts(TestHost host) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), Store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, host.WalletsMenu, new PlainLocalizer()), Store);
 
     private static UIExchangePayOverviewController Overview(TestHost host) =>
         Pages.Arm(new UIExchangePayOverviewController(host.Overview, host.Accounts, host.Settings, host.RateCheck, host.Assets,

@@ -1,0 +1,99 @@
+@using BTCPayServer.Client
+@using BTCPayServer.Plugins.ExchangePay.Models
+@using BTCPayServer.Plugins.ExchangePay.Presenters
+@using Microsoft.AspNetCore.Authorization
+@inject WalletsMenu Menu
+@inject IAuthorizationService Authorization
+@model BTCPayServer.Components.MainNav.MainNavViewModel
+@{
+    // The store's exchange accounts in the "Wallets" part of the menu, where BTCPay Server has its own
+    // wallets: each with a light, green when nothing is wrong, red when somebody has to look, grey when
+    // it is not in use. The words behind a light are its title, and stand on the account's page.
+    //
+    // The pages these lines lead to are for people who may change the store's settings, so the lines are
+    // too. That is asked once, the way BTCPay Server's own menu asks it, and before anything is read.
+    // Nothing is written while the accounts cannot be read or the plugin's data is being removed.
+    var menu = Model?.Store is { } store && (await Authorization.AuthorizeAsync(User, null, Policies.CanModifyStoreSettings)).Succeeded
+        ? await Menu.ReadAsync(store, Context.RequestAborted)
+        : null;
+}
+@if (menu is { Accounts.Count: > 0 })
+{
+    // The account whose page is open. The address says which: every page of one account has its id.
+    var asked = ViewContext.RouteData.Values["accountId"] as string;
+    var open = menu.Accounts.FirstOrDefault(a => string.Equals(a.Id, asked, StringComparison.Ordinal))?.Id;
+    var shown = menu.Shown(open);
+    foreach (var account in shown)
+    {
+        var isOpen = account.Id == open;
+        var words = MenuTexts.Of(account);
+        var reason = StringLocalizer[words.Text, words.Arguments].Value;
+        <li class="nav-item">
+            <a layout-menu-item="@ExchangePayConstants.AccountNavItemId(account.Id)" asp-area="" asp-controller="UIExchangePayAccounts" asp-action="EditAccount" asp-route-storeId="@menu.StoreId" asp-route-accountId="@account.Id" title="@reason" data-light="@MenuTexts.StyleOf(account.Light)">
+                <span class="me-2 btcpay-status btcpay-status--@MenuTexts.StyleOf(account.Light)"></span>
+                <span>@account.Label</span>
+                <span class="visually-hidden">@reason</span>
+            </a>
+        </li>
+        // Under an account whose page is open: its networks. Under every other one only what its green
+        // light does not say, the networks that are closed at the exchange.
+        foreach (var line in isOpen ? account.Lines : account.ClosedLines)
+        {
+            var lineWords = MenuTexts.Of(line);
+            var lineReason = StringLocalizer[lineWords.Text, lineWords.Arguments].Value;
+            <li class="nav-item nav-item-sub">
+                <a class="nav-link" asp-area="" asp-controller="UIExchangePayAccounts" asp-action="AccountAssets" asp-route-storeId="@menu.StoreId" asp-route-accountId="@account.Id" asp-route-asset="@line.Asset" asp-route-network="@line.NetworkId" title="@lineReason" data-light="@MenuTexts.StyleOf(line.Light)">
+                    <span class="me-2 btcpay-status btcpay-status--@MenuTexts.StyleOf(line.Light)"></span>
+                    <span>@line.Asset · @line.NetworkName</span>
+                    <span class="visually-hidden">@lineReason</span>
+                </a>
+            </li>
+        }
+        if (isOpen)
+        {
+            <li class="nav-item nav-item-sub">
+                <a layout-menu-item="@ExchangePayConstants.AccountAssetsNavItemId(account.Id)" asp-area="" asp-controller="UIExchangePayAccounts" asp-action="AccountAssets" asp-route-storeId="@menu.StoreId" asp-route-accountId="@account.Id">
+                    <span text-translate="true">Assets and networks</span>
+                </a>
+            </li>
+        }
+        else if (account.ClosedLeftOut > 0)
+        {
+            var moreWords = MenuTexts.OfClosedLeftOut(account.ClosedLeftOut);
+            var moreReason = StringLocalizer[moreWords.Text, moreWords.Arguments].Value;
+            <li class="nav-item nav-item-sub">
+                <a class="nav-link" asp-area="" asp-controller="UIExchangePayAccounts" asp-action="AccountAssets" asp-route-storeId="@menu.StoreId" asp-route-accountId="@account.Id" title="@moreReason" data-light="@MenuTexts.StyleOf(MenuLight.Trouble)">
+                    <span class="me-2 btcpay-status btcpay-status--@MenuTexts.StyleOf(MenuLight.Trouble)"></span>
+                    <span>@StringLocalizer["{0} more closed", account.ClosedLeftOut]</span>
+                    <span class="visually-hidden">@moreReason</span>
+                </a>
+            </li>
+        }
+    }
+    if (menu.Rest(shown) is { } rest)
+    {
+        var restWords = MenuTexts.Of(rest);
+        var restReason = StringLocalizer[restWords.Text, restWords.Arguments].Value;
+        <li class="nav-item">
+            <a class="nav-link" id="menu-item-@ExchangePayConstants.AllAccountsNavItemId" asp-area="" asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@menu.StoreId" title="@restReason" data-light="@MenuTexts.StyleOf(rest.Light)">
+                <span class="me-2 btcpay-status btcpay-status--@MenuTexts.StyleOf(rest.Light)"></span>
+                <span>@StringLocalizer["All exchange accounts ({0})", rest.InAll]</span>
+                <span class="visually-hidden">@restReason</span>
+            </a>
+        </li>
+    }
+}
+else if (menu is not null)
+{
+    // A store without an exchange account has one grey line, as BTCPay Server has one for a wallet that
+    // is not set up: it says what can be had, and leads to where an account is added.
+    var noneWords = MenuTexts.OfNoAccounts;
+    var noneReason = StringLocalizer[noneWords.Text, noneWords.Arguments].Value;
+    <li class="nav-item">
+        <a class="nav-link" id="menu-item-@ExchangePayConstants.AllAccountsNavItemId" asp-area="" asp-controller="UIExchangePayAccounts" asp-action="Accounts" asp-route-storeId="@menu.StoreId" title="@noneReason" data-light="@MenuTexts.StyleOf(MenuLight.Off)">
+            <span class="me-2 btcpay-status btcpay-status--@MenuTexts.StyleOf(MenuLight.Off)"></span>
+            <span text-translate="true">Exchange accounts</span>
+            <span class="visually-hidden">@noneReason</span>
+        </a>
+    </li>
+}

@@ -95,6 +95,10 @@ goes on; with the script nobody asks. Better let them end first:
   exchange accounts.
 - **Withdrawals for payouts that have not ended.** Whether the exchange sent them is not read any
   more.
+- **Gift cards whose outcome is not known yet.** Whether the exchange redeemed them is not looked
+  up any more: what such a card held may be on the exchange account with nothing written on its
+  invoice. Before the removal, wait until the plugin has looked up what became of a card, and
+  where an entry waits for you on the page "Gift cards", say there what the exchange did.
 
 ## With the plugin installed: the removal page
 

@@ -18,7 +18,7 @@ namespace BTCPayServer.Plugins.ExchangePay.Tests;
 public sealed partial class PayoutWithdrawalTests
 {
     private static UIExchangePayAccountsController AccountPage(TestHost host) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), Store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, host.WalletsMenu, new PlainLocalizer()), Store);
 
     /// <summary>A store whose one account could pay payouts, with both switches still off.</summary>
     private async Task<Setup> SetupOffAsync(string exchange = "okx", Action<FakeExchange>? configure = null)

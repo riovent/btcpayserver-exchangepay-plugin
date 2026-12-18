@@ -22,7 +22,7 @@ public sealed class AccountListTests(TestDatabase database) : IClassFixture<Test
     private static string Size(int size) => $"#AccountPages ul.pagination.ms-auto a.page-link:contains('{size}')";
 
     private static UIExchangePayAccountsController Controller(TestHost host, string store = Store) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, host.WalletsMenu, new PlainLocalizer()), store);
 
     /// <summary>Opens the list at an address as a browser would, and renders the page it gets.</summary>
     private static async Task<(AccountsViewModel Model, RenderedView Page)> BrowseAsync(TestHost host, string query = "")

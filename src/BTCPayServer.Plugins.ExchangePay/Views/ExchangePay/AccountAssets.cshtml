@@ -2,7 +2,8 @@
 @using BTCPayServer.Plugins.ExchangePay.Data
 @model AccountAssetsViewModel
 @{
-    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, StringLocalizer["Assets and networks of {0}", Model.Label]).SetCategory(WellKnownCategories.Store));
+    // The account's line in the "Wallets" part of the menu has a line for this page under it.
+    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.AccountAssetsNavItemId(Model.AccountId), StringLocalizer["Assets and networks of {0}", Model.Label]).SetCategory(WellKnownCategories.Store));
     // The two states about payers say nothing for an account payers are never sent to. One the address
     // names all the same stays among the choices, so that the field shows what narrows the list.
     var aboutPayers = Model.Receives || Model.State is AccountAssetStates.Payable or AccountAssetStates.NotPayable;

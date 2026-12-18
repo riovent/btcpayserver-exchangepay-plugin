@@ -2,6 +2,7 @@ using System.Security.Claims;
 using BTCPayServer.Client;
 using BTCPayServer.Components.MainNav;
 using BTCPayServer.Plugins.ExchangePay.Controllers;
+using BTCPayServer.Plugins.ExchangePay.Data;
 using BTCPayServer.Plugins.ExchangePay.Models;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using BTCPayServer.Plugins.ExchangePay.Tests.Support;
@@ -120,7 +121,7 @@ public sealed class RemovalPageTests(TestDatabase database) : IClassFixture<Test
         Assert.StartsWith("1 payments", shown.TextOf("#WayUnsettled"));
         Assert.StartsWith("4 payouts", shown.TextOf("#WayPayoutsWaiting"));
         Assert.StartsWith("6 payouts", shown.TextOf("#WayPayoutsInProgress"));
-        Assert.False(shown.Has("#WayRuns") || shown.Has("#WayWithdrawals") || shown.Has("#UninstallAlreadyQueued"));
+        Assert.False(shown.Has("#WayRuns") || shown.Has("#WayWithdrawals") || shown.Has("#WayGiftCards") || shown.Has("#UninstallAlreadyQueued"));
         // The form posts to the page itself, asks for the words and offers to go on anyway.
         Assert.Equal(Address, shown.Attribute("#RemovalForm", "action"));
         Assert.Equal("post", shown.Attribute("#RemovalForm", "method"));
@@ -147,6 +148,60 @@ public sealed class RemovalPageTests(TestDatabase database) : IClassFixture<Test
         Assert.True(shown.Has("#Phrase") && shown.Has("#RemoveEverything"));
         Assert.True(shown.Has("#UninstallAlreadyQueued"));
         Assert.Empty(shown.DeadEnds);
+    }
+
+    private async Task EnterCardsAsync(params GiftCardRedemptionState[] states)
+    {
+        await using var db = database.CreateContext();
+        var nth = 0;
+        foreach (var state in states)
+        {
+            nth++;
+            db.GiftCardRedemptions.Add(new GiftCardRedemptionData
+            {
+                Id = "card-" + nth, StoreId = "store-1", InvoiceId = "inv-" + nth, AccountId = "account-1", AccountKey = "binance:1",
+                CodeHash = "hash-" + nth, CodeHint = "WXYZ", State = state, CreatedAt = TestHost.Start, UpdatedAt = TestHost.Start
+            });
+        }
+        await db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task A_gift_card_of_which_nobody_knows_what_became_of_it_is_named_among_what_is_under_way()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        // Two cards whose answer is being looked up, one that waits for a person, and three that are over.
+        await EnterCardsAsync(GiftCardRedemptionState.Sending, GiftCardRedemptionState.Unknown, GiftCardRedemptionState.Undecided,
+            GiftCardRedemptionState.Redeemed, GiftCardRedemptionState.Refused, GiftCardRedemptionState.NotRedeemed);
+        var page = Open(database);
+
+        var shown = await page.ShowAsync();
+
+        // Nothing else is under way: the cards alone bring the warning and the question.
+        Assert.Equal(["3 gift cards were entered and it is not known yet whether the exchange redeemed them. That is not looked up any more: "
+            + "what a card held may be on the exchange account with nothing written on its invoice."], shown.TextsOf("#RemovalInTheWay li"));
+        Assert.Equal("WayGiftCards", shown.Part("#RemovalInTheWay li").Attribute("id"));
+        Assert.True(shown.Has("#Anyway"));
+        Assert.Empty(shown.DeadEnds);
+
+        // And the form is not taken without the tick.
+        var refused = await page.RenderAsync(await page.SendAsync());
+        Assert.Equal("Something is still under way. Tick \"Remove anyway\" if it may be cut off. Nothing was removed.",
+            refused.TextOf("[data-removal-error]"));
+        Assert.StartsWith("3 gift cards", refused.TextOf("#WayGiftCards"));
+        Assert.Equal((RemovalStage.NotStarted, false), (page.Removal.Progress.Stage, page.State.Begun));
+    }
+
+    [Fact]
+    public async Task Gift_cards_that_are_over_are_not_named_among_what_is_under_way()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await EnterCardsAsync(GiftCardRedemptionState.Redeemed, GiftCardRedemptionState.Refused, GiftCardRedemptionState.NotRedeemed);
+        var page = Open(database);
+
+        var shown = await page.ShowAsync();
+
+        Assert.False(shown.Has("#WayGiftCards") || shown.Has("#RemovalInTheWay") || shown.Has("#Anyway"));
     }
 
     [Theory]

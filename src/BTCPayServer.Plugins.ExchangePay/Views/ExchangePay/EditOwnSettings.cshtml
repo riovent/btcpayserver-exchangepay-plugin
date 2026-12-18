@@ -4,7 +4,8 @@
     var title = Model.ForExchange
         ? StringLocalizer["Settings of {0} accounts", Model.Name]
         : StringLocalizer["Settings of the account \"{0}\"", Model.Name];
-    ViewData.SetLayoutModel(new LayoutModel(ExchangePayConstants.NavItemId, title).SetCategory(WellKnownCategories.Store));
+    // The values of one account are a page of that account: it marks the account's line in the menu.
+    ViewData.SetLayoutModel(new LayoutModel(Model.ForExchange ? ExchangePayConstants.NavItemId : ExchangePayConstants.AccountNavItemId(Model.Id), title).SetCategory(WellKnownCategories.Store));
     var saveAction = Model.ForExchange ? "ExchangeSettings" : "AccountSettings";
     var clearAction = Model.ForExchange ? "ClearExchangeSettings" : "ClearAccountSettings";
     var index = 0;

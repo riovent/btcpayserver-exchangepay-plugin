@@ -300,8 +300,7 @@ public sealed class DepositService(
     /// read that returned such an id would otherwise change a row that no read may touch.
     /// </summary>
     internal static bool IsUsableId(string depositId) =>
-        depositId.Length <= MaxDepositIdLength && !depositId.Any(char.IsControl) &&
-        !depositId.StartsWith(GiftCardIdPrefix, StringComparison.Ordinal);
+        depositId.Length <= MaxDepositIdLength && !depositId.Any(char.IsControl) && GiftCardEntryId(depositId) is null;
 
     private void LogLeftOut(string accountKey, int count)
     {
@@ -395,6 +394,14 @@ public sealed class DepositService(
     /// ever changes such a row.
     /// </summary>
     public const string GiftCardIdPrefix = "gift-card:";
+
+    /// <summary>
+    /// The id of the gift-card entry whose money a row with this id of a deposit stands for. Null for
+    /// the id of a deposit an exchange reported. The one place that says which rows are a card's money:
+    /// no exchange knows such a row by its id, so it is never asked about one, and the pages name the card.
+    /// </summary>
+    public static string? GiftCardEntryId(string depositId) =>
+        depositId.StartsWith(GiftCardIdPrefix, StringComparison.Ordinal) ? depositId[GiftCardIdPrefix.Length..] : null;
 
     /// <summary>
     /// How far the exchange's time of a deposit may lie before and after the moment a gift card's code was

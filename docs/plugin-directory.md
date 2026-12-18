@@ -99,6 +99,12 @@ For 2.4.0:
 New: settings and assets for each account, a Names page with the exchanges' own names, a calmer checkout in two steps, three reports on BTCPay Server's Reports page, a box on the store's dashboard, the plugin's pages in the search, and a page that removes the plugin's data before it is uninstalled. Security fixes after a review of the whole plugin. New and off by default: payers can pay with a Binance Gift Card or a WhiteBIT Code; tested against simulated exchanges only.
 ```
 
+For 2.5.0:
+
+```
+New: the store's exchange accounts stand in the "Wallets" part of BTCPay Server's menu, one line for each account, with a light: green when nothing is wrong, red when somebody has to look at the account, grey when nothing is paid there. Under an account stand the networks on which the exchange takes no deposits now, as red lines, and while one of the account's pages is open, all its networks stand there. The account's page carries the same light with its reason. The menu asks no exchange anything and shows no balance. For gift cards: what a redeemed card held is called "Gift card" among the deposits, and the removal page counts the cards whose outcome is not known yet.
+```
+
 ## What the listing request asks for
 
 The directory takes a listing request only when all of this is there:

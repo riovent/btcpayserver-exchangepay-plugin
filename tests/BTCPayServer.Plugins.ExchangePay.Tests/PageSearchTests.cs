@@ -99,6 +99,16 @@ public sealed class PageSearchTests
     }
 
     [Fact]
+    public async Task The_gift_cards_are_found_by_the_other_words_people_have_for_them()
+    {
+        var found = await AskFromAsync(typeof(UIStoresController), nameof(UIStoresController.Dashboard), at: http => http.Request.RouteValues["storeId"] = Store);
+
+        // Somebody who types "codes" or "vouchers" means this page too.
+        var entry = Assert.Single(found, item => item.Title == "Gift cards");
+        Assert.Equal(["Exchange", "Gift card", "Codes", "Vouchers"], entry.Aliases);
+    }
+
+    [Fact]
     public void Each_entry_leads_to_a_page_that_is_read_and_asks_the_permission_its_page_asks()
     {
         Assert.All(Expected, page =>

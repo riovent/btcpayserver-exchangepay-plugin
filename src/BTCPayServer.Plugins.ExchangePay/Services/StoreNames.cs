@@ -15,7 +15,7 @@ namespace BTCPayServer.Plugins.ExchangePay.Services;
 /// or its settings change in this process, and is never older than <see cref="Lifetime"/>: another server
 /// process on the same database changes them too, and tells nobody here.
 /// </summary>
-public sealed class StoreNames : IDisposable
+public sealed class StoreNames
 {
     /// <summary>How long a book is used without a look at the database.</summary>
     public static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(1);
@@ -23,9 +23,7 @@ public sealed class StoreNames : IDisposable
     private sealed record Kept(NameBook Book, DateTimeOffset At);
 
     private readonly IDbContextFactory<ExchangePayDbContext> _dbFactory;
-    private readonly AccountService _accounts;
     private readonly AccountCatalogues _catalogues;
-    private readonly CatalogueReader _catalogueReader;
     private readonly StoreSettingsService _settings;
     private readonly ExchangePayAssets _assets;
     private readonly RemovalState _removal;
@@ -37,23 +35,19 @@ public sealed class StoreNames : IDisposable
     // handed to the one who asked and then forgotten.
     private readonly ConcurrentDictionary<string, long> _changes = new(StringComparer.Ordinal);
 
-    public StoreNames(IDbContextFactory<ExchangePayDbContext> dbFactory, AccountService accounts, AccountCatalogues catalogues,
-        CatalogueReader catalogueReader, StoreSettingsService settings, ExchangePayAssets assets, RemovalState removal, TimeProvider time,
-        ILogger<StoreNames> logger)
+    public StoreNames(IDbContextFactory<ExchangePayDbContext> dbFactory, StoreChanges storeChanges, AccountCatalogues catalogues,
+        StoreSettingsService settings, ExchangePayAssets assets, RemovalState removal, TimeProvider time, ILogger<StoreNames> logger)
     {
         _dbFactory = dbFactory;
-        _accounts = accounts;
         _catalogues = catalogues;
-        _catalogueReader = catalogueReader;
         _settings = settings;
         _assets = assets;
         _removal = removal;
         _time = time;
         _logger = logger;
         _fallback = Build(assets.Catalog, [], null);
-        _accounts.Changed += Forget;
-        _catalogueReader.Stored += Forget;
-        _settings.Changed += Forget;
+        // The book and what it listens to live as long as the server process: nothing is taken back.
+        storeChanges.Changed += Forget;
     }
 
     /// <summary>The names of a store. Never null; a store without accounts and settings gets the plugin's list.</summary>
@@ -115,12 +109,5 @@ public sealed class StoreNames : IDisposable
             _logger.LogWarning(ex, "The names of store {StoreId} could not be read; the plugin's own names are shown instead", storeId);
             return _fallback;
         }
-    }
-
-    public void Dispose()
-    {
-        _accounts.Changed -= Forget;
-        _catalogueReader.Stored -= Forget;
-        _settings.Changed -= Forget;
     }
 }

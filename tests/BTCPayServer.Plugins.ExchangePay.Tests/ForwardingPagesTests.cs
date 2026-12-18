@@ -17,7 +17,7 @@ public sealed class ForwardingPagesTests(TestDatabase database) : IClassFixture<
     private const string Store = "store-forward-pages";
 
     private static UIExchangePayAccountsController Accounts(TestHost host) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), Store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, host.WalletsMenu, new PlainLocalizer()), Store);
 
     private static UIExchangePaySettingsController Settings(TestHost host) =>
         Pages.Arm(new UIExchangePaySettingsController(host.Settings, host.Accounts, host.Reservations, host.Get<SettlementLedger>(), host.Assets, new PlainLocalizer()), Store);

@@ -187,7 +187,7 @@ public sealed class NamesOnPagesTests(TestDatabase database) : IClassFixture<Tes
             e.Permissions = new() { CanRead = true, CanTrade = false, CanWithdraw = true, IpRestricted = true };
         });
         UIExchangePayAccountsController Form() =>
-            Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), Store);
+            Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, host.WalletsMenu, new PlainLocalizer()), Store);
         async Task<Dictionary<string, string>> NetworksAsync() =>
             Pages.Model<AccountFormViewModel>(await Form().EditAccount(account.Id)).Forwarding!.Networks.ToDictionary(n => n.Id, n => n.Name);
 

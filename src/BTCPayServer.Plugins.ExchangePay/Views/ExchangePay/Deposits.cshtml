@@ -241,6 +241,11 @@ else
                         {
                             @network
                         }
+                        else if (deposit.IsGiftCard)
+                        {
+                            // What a redeemed gift card held came over no network: the row says what it is.
+                            <span data-gift-card="true" text-translate="true">Gift card</span>
+                        }
                         else
                         {
                             <span class="text-secondary" text-translate="true">not reported</span>

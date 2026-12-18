@@ -13,7 +13,7 @@ public sealed class AccountSellingPagesTests(TestDatabase database) : IClassFixt
     private const string Store = "store-selling";
 
     private static UIExchangePayAccountsController Controller(TestHost host) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), Store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, host.WalletsMenu, new PlainLocalizer()), Store);
 
     private static void Sells(FakeExchange fake, bool keyMayTrade = true)
     {

@@ -18,7 +18,7 @@ public sealed class AccountPagesTests(TestDatabase database) : IClassFixture<Tes
     private const string Passphrase = "P4SS-phrase-value";
 
     private static UIExchangePayAccountsController Controller(TestHost host, string store = Store) =>
-        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, new PlainLocalizer()), store);
+        Pages.Arm(new UIExchangePayAccountsController(host.Accounts, host.Settings, host.Assets, host.Names, host.WalletsMenu, new PlainLocalizer()), store);
 
     private static string NewKey(TestHost host, Action<FakeExchange>? configure = null)
     {

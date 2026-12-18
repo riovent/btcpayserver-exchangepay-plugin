@@ -212,6 +212,12 @@ public sealed class AccountFormViewModel
     public GiftCardsViewModel? GiftCards { get; set; }
 
     public KeyTestViewModel? KeyTest { get; set; }
+
+    /// <summary>
+    /// How the saved account stands, as the "Wallets" part of the menu shows it: the light and the words
+    /// are the menu's own. Null for an account that is not saved yet, and when the menu has nothing to say.
+    /// </summary>
+    public MenuAccount? Standing { get; set; }
     /// <summary>The webhook address with its last part left out, to show where the exchange has to call.</summary>
     public string? WebhookAddressWithoutToken { get; init; }
     public WebhookAddressViewModel? NewWebhookAddress { get; set; }

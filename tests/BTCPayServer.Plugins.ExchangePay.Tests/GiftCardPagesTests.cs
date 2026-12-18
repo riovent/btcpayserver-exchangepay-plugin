@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Security.Claims;
 using BTCPayServer.Controllers;
 using BTCPayServer.Models.StoreViewModels;
@@ -9,6 +10,7 @@ using BTCPayServer.Plugins.ExchangePay.Presenters;
 using BTCPayServer.Plugins.ExchangePay.Services;
 using BTCPayServer.Plugins.ExchangePay.Tests.Support;
 using ExchangePay.Core.Exchanges;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -153,6 +155,10 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
         var box = form.Part("input[name=looked]");
         Assert.Equal(("checkbox", "true"), (box.Attribute("type"), box.Attribute("value")));
         Assert.NotNull(box.Attribute("required"));
+        // The box comes unticked: it is the person who ticks it.
+        Assert.Null(box.Attribute("checked"));
+        // What the person writes down is sent under the name the decision reads.
+        Assert.Equal("note", form.Attribute(redeemed ? "#RedeemedNote" : "#NotRedeemedNote", "name"));
         var controller = Page(host);
         var result = redeemed
             ? await controller.Redeemed(entryId, seen, tick, note)
@@ -206,16 +212,21 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
         Assert.True(model.Any);
         Assert.Empty(model.Waiting);
         Assert.False(view.Has("#NeedsYou"));
+        // Only a store without any card is told that none was entered.
+        Assert.False(view.Has("#NoGiftCards"));
         Assert.Equal(newestFirst.Take(50), Ids(model.Entries));
         Assert.Equal(50, view.Count("#GiftCardEntries tbody tr"));
         Assert.Equal("1 – 50, Total: 120", view.TextOf("#EntriesRange"));
         Assert.Equal($"{ListPath}?skip=50#Entries", view.Attribute("#EntriesNext", "href"));
         Assert.False(view.Has("#EntriesPrev"));
+        // A list in its usual size says no size in the filter's form.
+        Assert.False(view.Has("#GiftCardsFilter input[name=count]"));
         // A row says which invoice, which account, which card, what it held and what became of it, and
         // leads to the page of the entry and to the invoice.
         var first = view.Parts("#GiftCardEntries tbody tr")[0];
         Assert.Equal($"{ListPath}/made-00120", first.Attribute("td.date-col a", "href"));
         Assert.Equal("inv-made-00120", first.TextOf("td:nth-child(2) a"));
+        Assert.Equal("/invoices/inv-made-00120", first.Attribute("td:nth-child(2) a", "href"));
         Assert.Equal(account.View.Label, first.TextOf("td:nth-child(3)"));
         Assert.Equal($"{ProductOf(ReadFirst)} …WXYZ", first.TextOf("td:nth-child(4)"));
         Assert.Equal("120.5 USDT", first.TextOf("td:nth-child(5)"));
@@ -274,6 +285,98 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
     }
 
     [Fact]
+    public async Task A_list_longer_than_it_pages_is_counted_no_further_and_ends_where_it_pages_to()
+    {
+        var recording = new RecordingDatabase(database);
+        // Every statement of the page goes through a database that notes it.
+        await using var host = await TestHost.CreateAsync(database, configure: services =>
+            services.AddSingleton<IDbContextFactory<ExchangePayDbContext>>(recording));
+        var account = await AccountAsync(host, Store, ReadFirst);
+        var reach = ListPagerViewModel.Reach;
+        await EntriesAsync(account, reach + 120, host.Now.AddDays(-30), GiftCardRedemptionState.Redeemed, "long");
+
+        recording.Clear();
+        var (model, view) = await ListAsync(host);
+        var pager = model.Pager!;
+        Assert.Equal((0, reach, true, true, false), (pager.Skip, pager.Total, pager.TotalIsMore, pager.HasNext, pager.AtReach));
+        Assert.Equal($"1 – 50, Total: more than {reach}", view.TextOf("#EntriesRange"));
+        Assert.Equal($"long-{reach + 120:D5}", model.Entries[0].Id);
+        Assert.False(view.Has("#EntriesReach"));
+        // The list goes on, so it is counted, and no further than it pages: a count to the end would read every card the store ever took.
+        var count = Assert.Single(recording.Sent, s => s.Text.Contains("\"GiftCardRedemptions\"") && s.Text.Contains("count(*)") && s.Text.Contains("LIMIT"));
+        Assert.Contains(count.Parameters, p => Equals(p.Value, reach + 1));
+
+        // The page before the last one leads to where the list pages to. An address that asks for more is
+        // taken as that page, and the page says how to see older cards instead of offering "Next".
+        (_, view) = await ListAsync(host, skip: reach - 50);
+        Assert.Equal($"{ListPath}?skip={reach}#Entries", view.Attribute("#EntriesNext", "href"));
+        foreach (var skip in new[] { reach, reach + 50, int.MaxValue })
+        {
+            (model, view) = await ListAsync(host, skip: skip);
+            Assert.Equal((reach, true), (model.Pager!.Skip, model.Pager.AtReach));
+            Assert.Equal(50, model.Entries.Count);
+            Assert.Equal($"long-{120:D5}", model.Entries[0].Id);
+            Assert.False(view.Has("#EntriesNext"));
+            Assert.True(view.Has("#EntriesPrev"));
+            Assert.Equal($"This list is paged through its newest {reach + 50} rows. Narrow it with the filters to see older ones.", view.TextOf("#EntriesReach"));
+            Assert.Empty(view.DeadEnds);
+        }
+
+        // Narrowed to one invoice the same list is short again, and what it shows says how long it is.
+        (model, view) = await ListAsync(host, invoice: "inv-long-00007");
+        Assert.Equal(("long-00007", 1, false), (Assert.Single(model.Entries).Id, model.Pager!.Total, model.Pager.TotalIsMore));
+        Assert.False(view.Has("#EntriesReach"));
+    }
+
+    [Fact]
+    public async Task A_list_that_fills_one_page_to_its_last_row_has_no_next_page()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await AccountAsync(host, Store, ReadFirst);
+        var rows = await EntriesAsync(account, 50, host.Now.AddDays(-2), GiftCardRedemptionState.Redeemed, "made");
+
+        var (model, view) = await ListAsync(host);
+
+        Assert.Equal(rows.Select(r => r.Id).Reverse(), Ids(model.Entries));
+        Assert.False(model.Pager.HasNext);
+        Assert.Equal("1 – 50, Total: 50", view.TextOf("#EntriesRange"));
+        Assert.False(view.Has("#EntriesNext") || view.Has("#EntriesPrev"));
+        Assert.Empty(view.DeadEnds);
+    }
+
+    [Fact]
+    public async Task Cards_are_in_the_order_they_were_entered_whatever_their_ids_and_those_of_one_moment_in_the_order_of_their_ids()
+    {
+        var recording = new RecordingDatabase(database);
+        await using var host = await TestHost.CreateAsync(database, configure: services =>
+            services.AddSingleton<IDbContextFactory<ExchangePayDbContext>>(recording));
+        var account = await AccountAsync(host, Store, Listed);
+        var moment = host.Now.AddHours(-2);
+        // An id is made of random letters at the checkout: the card entered first can have the last id.
+        await EntriesAsync(account, 1, moment.AddMinutes(-10), GiftCardRedemptionState.Undecided, "z-first");
+        // Three of one moment, written in an order that is neither of the two the page has.
+        string[] ids = ["same-2", "same-3", "same-1"];
+        await EntriesAsync(account, 3, moment, GiftCardRedemptionState.Undecided, "same", change: (i, row) =>
+        {
+            row.Id = ids[i - 1];
+            row.CreatedAt = row.UpdatedAt = moment;
+        });
+        await EntriesAsync(account, 1, moment.AddMinutes(10), GiftCardRedemptionState.Undecided, "a-last");
+
+        recording.Clear();
+        var (model, _) = await ListAsync(host);
+
+        // Those that wait: the oldest first. The list: the newest first. Twice the same order, so that a page's end is the next page's start.
+        Assert.Equal(["z-first-00001", "same-1", "same-2", "same-3", "a-last-00001"], Ids(model.Waiting));
+        Assert.Equal(["a-last-00001", "same-3", "same-2", "same-1", "z-first-00001"], Ids(model.Entries));
+        // The database is told the id as well as the moment. Left to itself it gives the cards of one moment in the
+        // order it happens to read them in, which is the right one only as long as it reads them by an index.
+        var orders = recording.Sent.Where(s => s.Text.Contains("\"GiftCardRedemptions\"") && s.Text.Contains("ORDER BY"))
+            .Select(s => s.Text[s.Text.IndexOf("ORDER BY", StringComparison.Ordinal)..].Split('\n')[0].Trim()).ToArray();
+        Assert.Equal(["ORDER BY g.\"CreatedAt\", g.\"Id\"", "ORDER BY g.\"CreatedAt\" DESC, g.\"Id\" DESC"], orders);
+    }
+
+    [Fact]
     public async Task A_waiting_card_whose_code_is_too_short_to_name_by_its_ending_is_named_without_one()
     {
         await using var host = await TestHost.CreateAsync(database);
@@ -284,6 +387,45 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
 
         Assert.StartsWith($"A {ProductOf(Listed)} was entered for invoice inv-short-00001 on {account.View.Label}.", view.TextOf("#NeedsYou li"));
         Assert.Equal(ProductOf(Listed), view.TextOf("#GiftCardEntries tbody td:nth-child(4)"));
+        // Every card that waits is named: there are no more to lead to.
+        Assert.False(view.Has("#NeedsYouMore"));
+    }
+
+    [Theory]
+    [InlineData(GiftCardRedemptionState.Redeemed, "bg-success")]
+    [InlineData(GiftCardRedemptionState.Refused, "bg-danger")]
+    [InlineData(GiftCardRedemptionState.Undecided, "bg-warning")]
+    [InlineData(GiftCardRedemptionState.Sending, "bg-secondary")]
+    [InlineData(GiftCardRedemptionState.Unknown, "bg-secondary")]
+    [InlineData(GiftCardRedemptionState.NotRedeemed, "bg-secondary")]
+    public async Task A_row_of_the_list_is_marked_by_what_became_of_its_card(GiftCardRedemptionState state, string mark)
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await AccountAsync(host, Store, ReadFirst);
+        await EntriesAsync(account, 1, host.Now.AddHours(-1), state, "marked");
+
+        var (_, view) = await ListAsync(host);
+
+        // Green for a card that paid, red for one the exchange turned down, yellow for one that waits for a
+        // person, and grey for every other.
+        var marks = view.Attribute("#GiftCardEntries tbody td:nth-child(6) .badge", "class")!.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(["badge", mark], marks);
+    }
+
+    [Fact]
+    public async Task A_store_without_an_account_that_takes_gift_cards_is_offered_no_account_to_narrow_the_list_to()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await EntriesAsync("account-taken-off", ReadFirst + ":gone", 1, host.Now.AddHours(-1), GiftCardRedemptionState.Redeemed, "gone");
+
+        var (model, view) = await ListAsync(host);
+
+        Assert.Empty(model.Filter.Accounts);
+        Assert.Equal(1, view.Count("#GiftCardEntries tbody tr"));
+        Assert.Contains(PayoutPages.GoneAccountText, view.TextOf("#GiftCardEntries tbody td:nth-child(3)"), StringComparison.Ordinal);
+        Assert.True(view.Has("#GiftCardsState") && view.Has("#GiftCardsInvoice"));
+        Assert.False(view.Has("#GiftCardsAccount"));
+        Assert.Empty(view.DeadEnds);
     }
 
     [Fact]
@@ -321,6 +463,13 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
         Assert.Equal([.. earlier.Select(r => r.Id).Reverse(), .. refused.Select(r => r.Id).Reverse(), .. redeemed.Select(r => r.Id).Reverse()],
             Ids(model.Entries));
         Assert.Equal(read.View.Label, view.TextOf("#GiftCardsAccount option[selected]"));
+        // A list narrowed to an account alone is a narrowed list: it offers to clear its filters.
+        Assert.True(model.Filter.Active);
+        Assert.Equal(ListPath + "#Entries", view.Attribute("#GiftCardsClear", "href"));
+        // Blanks around what an address names are not part of it, for an account as for an invoice.
+        var (spaced, _) = await ListAsync(host, account: $" {read.Id} ");
+        Assert.Equal(read.Id, spaced.Filter.Account);
+        Assert.Equal(Ids(model.Entries), Ids(spaced.Entries));
         // Both.
         (model, view) = await FilterAsync(host, view, ("state", "Redeemed"));
         Assert.Equal(redeemed.Select(r => r.Id).Reverse(), Ids(model.Entries));
@@ -330,6 +479,10 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
         (model, view) = await FilterAsync(host, view, ("state", ""), ("account", ""), ("invoice", " inv-b-refused-00002 "));
         Assert.Equal(["b-refused-00002"], Ids(model.Entries));
         Assert.Equal("inv-b-refused-00002", view.Attribute("#GiftCardsInvoice", "value"));
+        // And so is a list narrowed to an invoice alone.
+        Assert.Equal((null, null, "inv-b-refused-00002"), (model.Filter.State, model.Filter.Account, model.Filter.Invoice));
+        Assert.True(model.Filter.Active);
+        Assert.Equal(ListPath + "#Entries", view.Attribute("#GiftCardsClear", "href"));
         (model, view) = await FilterAsync(host, view, ("invoice", "inv-b-refused"));
         Assert.Empty(model.Entries);
         Assert.StartsWith("No gift card matches these filters.", view.TextOf("#GiftCardsNoMatch"));
@@ -341,9 +494,55 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
         Assert.False(model.Filter.Active);
     }
 
+    [Fact]
+    public async Task An_invoice_id_as_long_as_the_form_takes_is_looked_for()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await AccountAsync(host, Store, ReadFirst);
+        var longest = new string('i', 128);
+        await EntriesAsync(account, 1, host.Now.AddDays(-1), GiftCardRedemptionState.Redeemed, "longest", change: (_, row) => row.InvoiceId = longest);
+        await EntriesAsync(account, 2, host.Now.AddDays(-2), GiftCardRedemptionState.Redeemed, "other");
+
+        var (model, view) = await ListAsync(host, invoice: longest);
+
+        Assert.Equal(["longest-00001"], Ids(model.Entries));
+        Assert.Equal(longest, model.Filter.Invoice);
+        Assert.Equal("128", view.Attribute("#GiftCardsInvoice", "maxlength"));
+    }
+
+    [Fact]
+    public async Task The_other_pages_of_a_narrowed_list_are_narrowed_the_same_way()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var read = await AccountAsync(host, Store, ReadFirst);
+        var listed = await AccountAsync(host, Store, Listed);
+        var first = host.Now.AddDays(-2);
+        // Three kinds of card the filters leave out, each older than the cards looked for: a page that forgot one filter would end with them.
+        await EntriesAsync(read, 2, first, GiftCardRedemptionState.Refused, "other-state", change: (_, row) => row.InvoiceId = "inv-many");
+        await EntriesAsync(listed, 2, first, GiftCardRedemptionState.Redeemed, "other-account", change: (_, row) => row.InvoiceId = "inv-many");
+        await EntriesAsync(read, 2, first, GiftCardRedemptionState.Redeemed, "other-invoice");
+        var wanted = await EntriesAsync(read, 60, first.AddHours(1), GiftCardRedemptionState.Redeemed, "wanted", change: (_, row) => row.InvoiceId = "inv-many");
+        var newestFirst = wanted.Select(r => r.Id).Reverse().ToArray();
+
+        var (model, view) = await ListAsync(host, state: "Redeemed", account: read.Id, invoice: "inv-many");
+        Assert.Equal(newestFirst.Take(50), Ids(model.Entries));
+        Assert.Equal("1 – 50, Total: 60", view.TextOf("#EntriesRange"));
+
+        (model, view) = await PressAsync(host, view, "#EntriesNext");
+        Assert.Equal(newestFirst.Skip(50), Ids(model.Entries));
+        Assert.Equal("51 – 60, Total: 60", view.TextOf("#EntriesRange"));
+        Assert.Equal((GiftCardRedemptionState.Redeemed, read.Id, "inv-many"), (model.Filter.State, model.Filter.Account, model.Filter.Invoice));
+        (model, view) = await PressAsync(host, view, "#EntriesPrev");
+        Assert.Equal(newestFirst.Take(50), Ids(model.Entries));
+        Assert.Equal((GiftCardRedemptionState.Redeemed, read.Id, "inv-many"), (model.Filter.State, model.Filter.Account, model.Filter.Invoice));
+        Assert.Empty(view.DeadEnds);
+    }
+
     [Theory]
     [InlineData("state", "redeemed")]
     [InlineData("state", "1")]
+    [InlineData("state", "99")]
+    [InlineData("state", "-1")]
     [InlineData("state", "Redeemed,Refused")]
     [InlineData("state", "Paid")]
     [InlineData("account", "no-such-account")]
@@ -351,6 +550,7 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
     [InlineData("account", "without")]
     [InlineData("invoice", "long")]
     [InlineData("invoice", "control")]
+    [InlineData("invoice", "half")]
     [InlineData("invoice", "   ")]
     public async Task What_an_address_names_that_the_list_cannot_be_narrowed_to_narrows_nothing(string name, string value)
     {
@@ -360,7 +560,7 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
         var without = await host.AddAccountAsync(Store, "okx");
         await EntriesAsync(account, 3, host.Now.AddDays(-1), GiftCardRedemptionState.Redeemed, "made");
         await EntriesAsync(account, 2, host.Now.AddDays(-2), GiftCardRedemptionState.Refused, "refused");
-        value = value switch { "foreign" => foreign.Id, "without" => without.Id, "long" => new string('i', 129), "control" => "inv\u0001-1", _ => value };
+        value = value switch { "foreign" => foreign.Id, "without" => without.Id, "long" => new string('i', 129), "control" => "inv\u0001-1", "half" => "inv\ud83d\ude00-1", _ => value };
 
         var (model, view) = await ListAsync(host, name == "state" ? value : null, name == "account" ? value : null, name == "invoice" ? value : null);
 
@@ -383,12 +583,30 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
         var (model, view) = await ListAsync(host, skip: 500);
 
         Assert.Empty(model.Entries);
+        // Nothing on the page says how long the list is, so it is counted: the page names the three cards there are.
+        Assert.Equal((500, 3, false), (model.Pager!.Skip, model.Pager.Total, model.Pager.TotalIsMore));
+        Assert.Equal("Total: 3", view.TextOf("#EntriesRange"));
         Assert.StartsWith("There is no gift card this far back.", view.TextOf("#GiftCardsBeyond"));
         Assert.False(view.Has("#GiftCardsNoMatch") || view.Has("#GiftCardEntries"));
         (model, _) = await PressAsync(host, view, "#GiftCardsBeyond a");
         Assert.Equal(3, model.Entries.Count);
         // A start no list has is the first page.
         Assert.Equal(3, (await ListAsync(host, skip: -7)).Model.Entries.Count);
+
+        // A narrowed list is beyond its end in the same way, and its first page is narrowed as it was.
+        (model, view) = await ListAsync(host, state: "Redeemed", skip: 500);
+        Assert.Equal((500, 3), (model.Pager!.Skip, model.Pager.Total));
+        Assert.True(view.Has("#GiftCardsBeyond"));
+        Assert.False(view.Has("#GiftCardsNoMatch"));
+        (model, _) = await PressAsync(host, view, "#GiftCardsBeyond a");
+        Assert.Equal((3, GiftCardRedemptionState.Redeemed), (model.Entries.Count, model.Filter.State));
+        // A narrowed list without any card has no first page to lead back to: wherever it is opened,
+        // it says that nothing matches.
+        (model, view) = await ListAsync(host, state: "Refused", skip: 500);
+        Assert.Empty(model.Entries);
+        Assert.Equal((500, 0), (model.Pager!.Skip, model.Pager.Total));
+        Assert.StartsWith("No gift card matches these filters.", view.TextOf("#GiftCardsNoMatch"));
+        Assert.False(view.Has("#GiftCardsBeyond"));
     }
 
     // ---- The page of one entry --------------------------------------------------------------------
@@ -408,6 +626,9 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
         Assert.Equal(waiting.UpdatedAt.UtcTicks, model.Seen);
         Assert.Equal($"{ProductOf(ReadFirst)} for invoice inv-1", view.Title);
         Assert.Equal("Waits for your decision", view.TextOf("#GiftCardState"));
+        // The plugin's menu says that this page belongs to the gift cards.
+        Assert.Equal("Gift cards", view.TextOf("#SectionNav a.active"));
+        Assert.Equal(ListPath, view.Attribute("#SectionNav a.active", "href"));
         Assert.Contains(GiftCardPages.UndecidedSentence, view.TextOf("#GiftCardSentence"), StringComparison.Ordinal);
         Assert.Equal(waiting.Detail, view.TextOf("#GiftCardDetail"));
         var facts = view.TextOf("#GiftCardFacts");
@@ -435,6 +656,58 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
         Assert.DoesNotContain("http-equiv", view.Section("PageHeadContent") ?? "", StringComparison.Ordinal);
         Assert.Equal(ListPath, view.Attribute(".breadcrumb a", "href"));
         Assert.Empty(view.DeadEnds);
+    }
+
+    [Fact]
+    public async Task The_page_of_an_entry_has_a_row_only_for_what_the_entry_holds()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await AccountAsync(host, Store, ReadFirst);
+        await EntriesAsync(account, 1, host.Now.AddHours(-1), GiftCardRedemptionState.NotRedeemed, "bare", change: (_, row) => row.CodeHint = "");
+
+        var (model, view) = await EntryAsync(host, "bare-00001");
+
+        // A code too short to be named by its ending is named by nothing.
+        Assert.Equal("The code itself is not kept.", view.TextOf("#GiftCardCode"));
+        Assert.Equal("Not known here", view.TextOf("#GiftCardHolds"));
+        // No number, no reference, no deposit, never sent, never looked up: the page has no row for any of them.
+        Assert.Equal((0, null), (model.Lookups, model.NextLookupAt));
+        Assert.Equal(["Invoice", "Entered for", "Code", "Holds", "Entered"], view.TextsOf("#GiftCardFacts th"));
+        Assert.False(view.Has("#GiftCardLookups") || view.Has("#GiftCardDeposit"));
+        Assert.Empty(view.DeadEnds);
+    }
+
+    [Fact]
+    public async Task The_page_of_a_redeemed_card_says_everything_the_entry_holds()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await AccountAsync(host, Store, ReadFirst);
+        var at = host.Now.AddHours(-1);
+        await EntriesAsync(account, 1, at, GiftCardRedemptionState.Redeemed, "whole", change: (_, row) =>
+        {
+            row.Number = Number;
+            row.Asset = "USDT";
+            row.Amount = 25m;
+            row.Reference = "reference-0042";
+            row.DepositRowId = "deposit-whole";
+            row.SentAt = at.AddMinutes(2);
+            row.RedeemedAt = at.AddMinutes(3);
+            row.Lookups = 2;
+        });
+
+        var (_, view) = await EntryAsync(host, "whole-00001");
+
+        Assert.Equal(["Invoice", "Entered for", "Code", "Number of the card", "Holds", "The exchange's reference", "Among the deposits", "Entered", "Code sent",
+            "Redeemed", "Times looked up"], view.TextsOf("#GiftCardFacts th"));
+        var facts = view.TextOf("#GiftCardFacts");
+        Assert.Contains(Number, facts, StringComparison.Ordinal);
+        Assert.Contains("reference-0042", facts, StringComparison.Ordinal);
+        Assert.Equal("25 USDT", view.TextOf("#GiftCardHolds"));
+        Assert.Equal("2", view.TextOf("#GiftCardLookups"));
+        Assert.Equal("/invoices/inv-whole-00001", view.Attribute("#GiftCardInvoice", "href"));
+        Assert.EndsWith("/deposits/deposit-whole", view.Attribute("#GiftCardDeposit", "href"), StringComparison.Ordinal);
+        // The outcome is known: the page asks nobody anything and loads itself no more.
+        Assert.False(view.Has("#SayRedeemed") || view.Has("#SayNotRedeemed") || view.Has("#Refreshing"));
     }
 
     [Fact]
@@ -538,7 +811,13 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
         var (_, after) = await EntryAsync(host, waiting.Id);
         Assert.Equal("Not redeemed", after.TextOf("#GiftCardState"));
         Assert.Contains(GiftCardPages.NotRedeemedSentence, after.TextOf("#GiftCardSentence"), StringComparison.Ordinal);
-        Assert.Contains($"The gift card was not redeemed, {Owner}", after.TextOf("#Decisions li"), StringComparison.Ordinal);
+        // What the person wrote beside the decision is kept with it, whichever of the two they said.
+        var decision = Assert.Single(await DecisionsAsync());
+        Assert.Equal((Pages.UserId, GiftCardPayments.NotRedeemedAction, waiting.Id, "Nothing in the account."),
+            (decision.UserId, decision.Action, decision.GiftCardId, decision.Note));
+        var said = after.TextOf("#Decisions li");
+        Assert.Contains($"The gift card was not redeemed, {Owner}", said, StringComparison.Ordinal);
+        Assert.EndsWith("Nothing in the account.", said, StringComparison.Ordinal);
         Assert.False(after.Has("#SayRedeemed") || after.Has("#SayNotRedeemed"));
     }
 
@@ -583,6 +862,39 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
         Assert.Equal(GiftCardRedemptionState.Undecided, (await RowAsync(host)).State);
         Assert.Empty(await DecisionsAsync());
         Assert.Empty(host.Payments.Added);
+    }
+
+    [Fact]
+    public void The_two_pages_are_read_and_the_two_decisions_are_only_ever_posted()
+    {
+        var type = typeof(UIExchangePayGiftCardsController);
+        // A decision writes money on an invoice or frees a code for another try: it is never made by following a link.
+        Assert.All(new[]
+        {
+            (Action: nameof(UIExchangePayGiftCardsController.Redeemed), Template: "gift-cards/{entryId}/redeemed"),
+            (Action: nameof(UIExchangePayGiftCardsController.NotRedeemed), Template: "gift-cards/{entryId}/not-redeemed")
+        }, decision =>
+        {
+            var method = type.GetMethod(decision.Action)!;
+            Assert.Equal(decision.Template, Assert.Single(method.GetCustomAttributes<HttpPostAttribute>()).Template);
+            Assert.Empty(method.GetCustomAttributes<HttpGetAttribute>());
+        });
+        Assert.All(new[]
+        {
+            (Action: nameof(UIExchangePayGiftCardsController.GiftCards), Template: "gift-cards"),
+            (Action: nameof(UIExchangePayGiftCardsController.GiftCard), Template: "gift-cards/{entryId}")
+        }, page =>
+        {
+            var method = type.GetMethod(page.Action)!;
+            Assert.Equal(page.Template, Assert.Single(method.GetCustomAttributes<HttpGetAttribute>()).Template);
+            Assert.Empty(method.GetCustomAttributes<HttpPostAttribute>());
+        });
+        // Who gets in, and the check that a post comes from the plugin's own page, are those of every page of a store: nothing here loosens them.
+        Assert.True(typeof(ExchangePayStoreController).IsAssignableFrom(type));
+        Assert.DoesNotContain(
+            type.GetCustomAttributes(inherit: false).Concat(type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+                .SelectMany(method => method.GetCustomAttributes(inherit: false))),
+            a => a is AuthorizeAttribute or AllowAnonymousAttribute or IgnoreAntiforgeryTokenAttribute);
     }
 
     [Theory]
@@ -678,6 +990,15 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
 
         Assert.Equal((word, sentence), (model.StateText, model.Sentence));
         Assert.Equal(word, view.TextOf("#GiftCardState"));
+        // The word is marked as its row in the list is: green, red, yellow, or grey.
+        var mark = state switch
+        {
+            GiftCardRedemptionState.Redeemed => "bg-success",
+            GiftCardRedemptionState.Refused => "bg-danger",
+            GiftCardRedemptionState.Undecided => "bg-warning",
+            _ => "bg-secondary"
+        };
+        Assert.Equal(["badge", mark, "me-2"], view.Attribute("#GiftCardState", "class")!.Split(' ', StringSplitOptions.RemoveEmptyEntries));
         Assert.Equal((state == GiftCardRedemptionState.Undecided, refreshes), (model.Waits, model.Refreshes));
         Assert.Equal(model.Waits, view.Has("#SayRedeemed") && view.Has("#SayNotRedeemed"));
         Assert.Equal(model.Waits ? 2 : 0, view.Count("input[name=seen]"));
@@ -714,6 +1035,24 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
     }
 
     [Fact]
+    public async Task A_card_s_page_names_no_account_of_another_store()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        await AccountAsync(host, Store, Listed);
+        var foreign = await AccountAsync(host, Other, ReadFirst);
+        // A row of this store that carries the id of another store's account: the page reads accounts of its own store only.
+        var row = Assert.Single(await EntriesAsync(foreign, 1, host.Now.AddHours(-1), GiftCardRedemptionState.Undecided, "astray"));
+
+        var (model, view) = await EntryAsync(host, row.Id);
+
+        Assert.Null(model.AccountId);
+        Assert.Equal(PayoutPages.GoneAccountText, model.AccountLabel);
+        Assert.Contains($"{PayoutPages.GoneAccountText} ({NameOf(ReadFirst)})", view.TextOf("#GiftCardFacts"), StringComparison.Ordinal);
+        Assert.DoesNotContain(foreign.Id, view.Html, StringComparison.Ordinal);
+        Assert.Empty(view.DeadEnds);
+    }
+
+    [Fact]
     public async Task The_decisions_of_an_entry_are_listed_in_their_order_and_one_by_somebody_who_left_the_store_says_so()
     {
         await using var host = await TestHost.CreateAsync(database);
@@ -746,6 +1085,38 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
         Assert.Contains(SettlementOverview.UnknownUserText, view.TextsOf("#Decisions li")[1], StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Decisions_of_one_moment_are_listed_by_their_id_and_the_users_are_asked_for_only_where_there_is_a_decision()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var account = await AccountAsync(host, Store, ReadFirst);
+        var row = Assert.Single(await EntriesAsync(account, 1, host.Now.AddHours(-3), GiftCardRedemptionState.Undecided, "one"));
+
+        // Nobody decided anything yet: the page has no name to look up, so it does not ask for the store's users.
+        var asked = host.Stores.UserNameReads;
+        var (model, view) = await EntryAsync(host, row.Id);
+        Assert.Empty(model.Decisions);
+        Assert.False(view.Has("#Decisions li"));
+        Assert.Equal(asked, host.Stores.UserNameReads);
+
+        // Three decisions of one moment, written in an order that is not the order of their ids.
+        foreach (var id in new[] { "d-b", "d-c", "d-a" })
+        {
+            await using var db = database.CreateContext();
+            db.Decisions.Add(new DecisionData
+            {
+                Id = id, StoreId = Store, UserId = Pages.UserId, At = host.Now.AddMinutes(-10), Action = GiftCardPayments.NotRedeemedAction, GiftCardId = row.Id,
+                Details = "{}", Note = id
+            });
+            await db.SaveChangesAsync();
+        }
+
+        (model, _) = await EntryAsync(host, row.Id);
+
+        Assert.Equal(["d-a", "d-b", "d-c"], model.Decisions.Select(d => d.Note));
+        Assert.Equal(asked + 1, host.Stores.UserNameReads);
+    }
+
     // ---- The dashboard ----------------------------------------------------------------------------
 
     private static async Task<RenderedView> DashboardAsync(TestHost host, string store)
@@ -768,6 +1139,7 @@ public sealed class GiftCardPagesTests(TestDatabase database) : IClassFixture<Te
         var foreign = await AccountAsync(host, Other, ReadFirst);
         await EntriesAsync(account, 4, host.Now.AddDays(-1), GiftCardRedemptionState.Redeemed, "done");
         await EntriesAsync(account, 1, host.Now.AddDays(-1), GiftCardRedemptionState.Unknown, "asked");
+        await EntriesAsync(account, 1, host.Now.AddDays(-1), GiftCardRedemptionState.Sending, "sent");
         await EntriesAsync(foreign, 3, host.Now.AddDays(-1), GiftCardRedemptionState.Undecided, "foreign", Other);
 
         // Nothing of this store waits: the box is as it was before gift cards.
