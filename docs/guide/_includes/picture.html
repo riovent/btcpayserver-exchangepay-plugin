@@ -1,0 +1,13 @@
+{%- comment -%}
+  A picture with its caption.
+  file: the file's name in assets/images. alt: what the picture shows, for readers who do not see it.
+  caption: the line under the picture. width: the widest the picture is drawn, in pixels (optional).
+{%- endcomment -%}
+<figure class="guide-picture">
+  <a href="{{ '/assets/images/' | append: include.file | relative_url }}">
+    <img src="{{ '/assets/images/' | append: include.file | relative_url }}" alt="{{ include.alt | escape }}"{% if include.width %} style="max-width: {{ include.width }}px"{% endif %} loading="lazy">
+  </a>
+  {%- if include.caption %}
+  <figcaption>{{ include.caption | escape }}</figcaption>
+  {%- endif %}
+</figure>

@@ -113,9 +113,9 @@ Only someone who may change the server's settings can open the page.
    way at that moment.
 4. Type `REMOVE EXCHANGEPAY`, in capitals, and send the form.
 5. The page now shows six steps and how far the removal is. It can be left and opened again.
-   1. The plugin stops working. Its workers end; its pages, the webhook address, the rate source
-      and the checkout's address answer "not found". Work that is under way gets up to 30 seconds
-      to end and is cut off after that.
+   1. The plugin stops working. Its workers end; its pages, the webhook address, the page of its
+      rate source `cex` and the checkout's address answer "not found". Work that is under way gets
+      up to 30 seconds to end and is cut off after that.
    2. The stores stop naming the plugin. They are saved through BTCPay Server, so the running
       server knows the change at once.
    3. Payouts that wait are cancelled, through BTCPay Server's own payout service.

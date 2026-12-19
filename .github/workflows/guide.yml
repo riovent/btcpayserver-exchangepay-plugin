@@ -1,0 +1,123 @@
+# Builds the user guide under docs/guide with Jekyll and publishes it as this repository's GitHub
+# Pages site: https://riovent.github.io/btcpayserver-exchangepay-plugin/
+#
+# It runs when a push to main changes the guide or this file, and when it is started by hand.
+#
+# The repository's Pages setting has to name "GitHub Actions" as the source (Settings, Pages). After
+# that setting is made for the first time, start this workflow once by hand ("Run workflow"); from
+# then on every push that changes the guide publishes it. A push does nothing in a private
+# repository and in one whose Pages are switched off, such as a fork, so that nothing fails there.
+# The site's address is not written in the guide: the build asks GitHub Pages for it.
+#
+# Actions used, each pinned to a commit: GitHub's own for checking out and for Pages, and the Ruby
+# project's ruby/setup-ruby for Ruby and the two gems of the site (docs/guide/Gemfile.lock). The
+# build reads the repository and nothing else; only the second job may write, and only to Pages.
+name: User guide
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "docs/guide/**"
+      - ".github/workflows/guide.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One publication at a time; a newer one waits for the one that is under way.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build the site
+    # Started by hand it always builds. A push builds only in a public repository whose Pages are
+    # switched on. toJSON makes a missing value count as "no".
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (toJSON(github.event.repository.private) == 'false' &&
+       toJSON(github.event.repository.has_pages) == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Ruby and the site's gems
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: docs/guide
+
+      - name: Ask GitHub Pages for the site's address
+        id: pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Build the site
+        working-directory: docs/guide
+        shell: bash
+        env:
+          JEKYLL_ENV: production
+          SITE_ORIGIN: ${{ steps.pages.outputs.origin }}
+          SITE_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+        run: |
+          set -euo pipefail
+          printf 'url: "%s"\nbaseurl: "%s"\n' "$SITE_ORIGIN" "$SITE_BASE_PATH" > "$RUNNER_TEMP/site.yml"
+          bundle exec jekyll build --source . --destination "$RUNNER_TEMP/site$SITE_BASE_PATH" \
+            --config "_config.yml,$RUNNER_TEMP/site.yml"
+
+      - name: Check that every link and picture of the site leads somewhere
+        shell: bash
+        env:
+          SITE_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/site" "$SITE_BASE_PATH" <<'PY'
+          import re, sys
+          from pathlib import Path
+          root, base = Path(sys.argv[1]), sys.argv[2]
+          broken = set()
+          for page in root.rglob("*.html"):
+              for found in re.finditer(r'(?:src|href|poster)="([^"#?]+)[^"]*"', page.read_text(encoding="utf-8", errors="ignore")):
+                  address = found.group(1)
+                  if re.match(r"(https?:|mailto:|data:|//)", address):
+                      continue
+                  if address.startswith("/") and base and not address.startswith(base + "/") and address != base:
+                      broken.add(f"{page.relative_to(root)}: {address} (outside the site)")
+                      continue
+                  target = root / address.lstrip("/") if address.startswith("/") else page.parent / address
+                  if target.is_dir():
+                      target = target / "index.html"
+                  if not target.exists():
+                      broken.add(f"{page.relative_to(root)}: {address}")
+          for line in sorted(broken):
+              print(f"::error::{line}")
+          sys.exit(1 if broken else 0)
+          PY
+
+      - name: Hand the site to GitHub Pages
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/site${{ steps.pages.outputs.base_path }}
+
+  publish:
+    name: Publish the site
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -1,0 +1,12 @@
+{
+  "name": "guide-checkout",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Renders the plugin's checkout component to static HTML for the pictures of the user guide.",
+  "license": "MIT",
+  "dependencies": {
+    "qrcode": "1.5.4",
+    "vue": "2.7.14",
+    "vue-server-renderer": "2.7.14"
+  }
+}

@@ -27,6 +27,9 @@ off by default, and each only works from the accounts the merchant allowed it fo
 
 [Settlement](#settlement) describes the first two, [Payouts](#payouts) the third.
 
+**The user guide** explains every page, every setting and every exchange with pictures:
+<https://riovent.github.io/btcpayserver-exchangepay-plugin/>. This file is the short version.
+
 **The plugin is experimental.** Nothing in it has been run against a real exchange account yet.
 Selling, sending and payouts move money, and they are newer than the rest. Read
 [Status and limits](#status-and-limits) before you use it, and test with small amounts.
@@ -247,7 +250,8 @@ more asset and accepts it when the account takes it.
 The plugin knows a fixed list of assets (`src/ExchangePay.Core/Catalog/AssetCatalog.cs`). More can
 be added when the server starts, with the setting `exchangepay-assets` (environment variable
 `BTCPAY_EXCHANGEPAY_ASSETS`). Its value is a list such as `ARKM,PENDLE:8:2,MYCOIN:6:1:My Coin`:
-the code, then optionally the decimals, the decimals of an exact amount, and a name.
+the code, then optionally the decimals, the decimals of an exact amount, and a name. Commas or
+semicolons separate the assets, so a name can hold neither.
 
 ### 3. Settings
 
@@ -321,16 +325,19 @@ invoice holds the account then, it goes to the invoice that held the account las
 
 ## How a payment is found
 
-1. The payer picks the asset in the checkout and is asked "Which network will you send USDT on?".
-   Where the store gave the asset a name of its own, the question says both, as in "Dollar Tether
-   (USDT)". Each network is one large button. With more than six networks the list has a search
+1. The payer picks the asset in the checkout and is asked, for example, "Which network will you
+   send Tether USD (USDT) on?". The question says the name the asset has on the Names page and its
+   code, and the code alone where that name is the code again, as in "Which network will you send
+   BNB on?". Each network is one large button. With more than six networks the list has a search
    field above it and scrolls within the checkout instead of growing; typing a part of a network's
    name narrows it. After the pick the checkout shows one line with the asset and the network and
    "Change" beside it, then the amount, the QR code, the address and, where the network needs one,
    the memo or tag. A press on a row or on its copy button copies what the row shows, and the row
    says that it was copied. "Show full address" opens the whole address in groups of four
-   characters. The payer can change the network until a payment was received; the network in use
-   is marked, and in a long list it stands first. A pick that gets no answer within 30 seconds is
+   characters. The payer can change the network until a payment has arrived on an account the
+   invoice holds for the asset; a change that needs another account is also refused once the
+   invoice has used up what "Accounts one invoice may hold" allows. The network in use is marked,
+   and in a long list it stands first. A pick that gets no answer within 30 seconds is
    given up and can be tried again with one press. The layout is the same on a phone, a tablet and
    a desktop: BTCPay Server's payment box is between 256 and 320 pixels wide on all of them.
 2. While an invoice waits on an account, the server reads the account's deposit history with the
@@ -363,8 +370,8 @@ the deposit. It counts as settled only when the exchange calls the deposit final
 
 The server keeps asking about a deposit of an invoice that the exchange has not finished: with
 every read for an invoice on that account, and afterwards about every 10 minutes during the 14
-days after it first read the deposit. After that, "Ask the exchange again" on the deposit's page
-does it on request.
+days after it first read the deposit. After that, "Read this deposit again" on the deposit's page,
+under "Ask the exchange again", does it on request.
 
 ### The Deposits page
 
@@ -418,8 +425,10 @@ one payment.
   by its number before it is redeemed, so a card in another asset is turned down and stays the
   payer's. What a WhiteBIT Code holds is known only after it was applied: a code in another asset
   is in your account all the same, and waits on the Deposits page under "To decide".
-- **A code is not kept.** The plugin stores a digest of it and its last four characters. Where the
-  outcome has to be looked up afterwards, the code is kept encrypted until the outcome is known.
+- **A code is not kept.** The plugin stores a digest of it and, of a code of eight characters or
+  more, its last four. There is one exception: at WhiteBIT, whose list of redeemed codes can be
+  asked about a code afterwards, the code is kept encrypted from before it is sent until the
+  outcome is known or the entry waits for you.
 - **A lost answer is looked up.** When the exchange does not answer, the plugin does not send the
   code again; it looks up what became of the card. When that cannot be found out, the entry waits
   for you.
@@ -504,7 +513,7 @@ The Settings page has a section "Settlement" with a form of its own.
 | Smallest sale | In the asset you sell for. Less than this waits until more has come in. 0: only the exchange's own minimum applies. | 0 |
 | Largest sale | More than this is sold in several sales. | 1000 |
 | Largest total in 24 hours | Over all accounts of the store. Once it is reached, sales wait. | 10000 |
-| Largest price gap | Percent, 0.1 to 20. A sale is not sent when the exchange's price is further than this from the expected price. | 2 |
+| Largest price gap | Percent, 0.1 to 20. A sale is not sent when the exchange's price is lower than the expected price by more than this. A higher price stops nothing. | 2 |
 | Send to my main account | Sends what was settled to the main account chosen here, only from accounts that may withdraw. | Off |
 | Smallest transfer | Less than this waits until more has come in. 0: only the exchanges' own minimums apply. | 0 |
 | Largest fee share | Percent. A transfer waits while the withdrawal fee is more than this share of its amount. | 1 |
@@ -544,10 +553,11 @@ withdrawal fee apply and are the store's.
   the amount the page names, ordinary transfers follow once it has been seen among the main
   account's deposits, and an address the exchange changed waits for you again.
 - **Runs** lists the sales and transfers that are open, the transfers that were sent and whose
-  arrival is awaited, and the ones that ended. The ended runs are shown 50 on a page, or 100, 250
-  or 500, the newest first. They can be narrowed by account, by kind (sales, or transfers to the
-  main account), by how they ended (done, failed, cancelled) and by days, which are whole days in
-  your browser's time zone. The pages reach 10,000 runs back; narrow the list to see older ones.
+  arrival is awaited, and the ones that ended. The ended runs are shown 50 on a page, the newest
+  first; "Page Size" also offers 100, 250 and 500, each once the list has that many runs. They
+  can be narrowed by account, by kind (sales, or transfers to the main account), by how they ended
+  ("Done", "Failed" or "Stopped") and by days, which are whole days in your browser's time zone.
+  The pages reach one page beyond the newest 10,000 runs; narrow the list to see older ones.
   Each run has a page with its steps, its figures and what was asked of the exchange.
 
 Only the people who may change the store's settings see these pages and decide there.
@@ -562,7 +572,8 @@ tested against simulated exchanges only. Start with small payouts, and send the 
 each exchange to an address of your own, to compare what arrives with what was sent.
 
 **Which accounts can pay.** Today payouts are paid from accounts at OKX (not OKX Europe) and at
-WhiteBIT (not whitebit.eu and whitebit.tr). For the other exchanges it is not yet known how they
+WhiteBIT (not whitebit.eu and whitebit.tr). Coinbase and Bitstamp accounts cannot withdraw through
+the plugin, so they pay no payouts. For the other exchanges it is not yet known how they
 take their withdrawal fee, and the plugin does not guess with a recipient's money. The account
 form's section "Paying payouts" has the switch "This account may pay payouts" where an account can
 pay, and one line that says why where it cannot. The switch needs "This account may withdraw" and
@@ -574,10 +585,10 @@ payout method `<ASSET>-EXCHANGEPAY`, for example `USDT-EXCHANGEPAY`, for the ass
 can withdraw, in pull payments and in the refund dialog. The recipient gives the destination as
 `network:address`, for example `tron:T...` or `TRC20:T...`, and adds `?memo=...` where the
 receiving side needs a memo or tag. An address and a memo are taken in plain letters, digits and
-signs only, and the spaces around a memo are dropped. A Tron address has to pass the check it
-carries in itself, and so has an address of `0x` and forty hexadecimal digits that mixes capital
-and small letters; written in small letters only, such an address carries no check. Every other
-address is checked by the exchange when the withdrawal is requested.
+signs only, a memo also with spaces in it, and the spaces around a memo are dropped. A Tron address
+has to pass the check it carries in itself, and so has an address of `0x` and forty hexadecimal
+digits that mixes capital and small letters; written in letters of one case, such an address
+carries no check. Every other address is checked by the exchange when the withdrawal is requested.
 
 **Paying.** A payout is paid only when a person who may manage the store's payouts selects it on
 BTCPay Server's payouts page and presses "Send". Nothing is paid automatically, and there is no
@@ -590,10 +601,11 @@ with it.
 
 **Following a payout.** Each withdrawal has a page of its own, linked from the payout in BTCPay
 Server, and "Payout withdrawals" lists them all: first the ones that need you, then the ones that
-have not ended, then the ended ones, 50 on a page or 100, 250 or 500, the newest first. The ended
-ones can be narrowed by state, asset and days, and the id of a payout finds that payout's
-withdrawals in any state. The Settlement page shows the first ten of each and links to the full
-list. The payout is in progress while the withdrawal is
+have not ended, then the ended ones, the newest first and 50 on a page. "Page Size" also offers
+100, 250 and 500, each once the list has that many withdrawals, and the pages reach one page
+beyond the newest 10,000. The ended ones can be narrowed by state, asset and days, and the id of
+a payout finds that payout's withdrawals in any state. The Settlement page shows the first ten of
+each and links to the full list. The payout is in progress while the withdrawal is
 on its way, and completed, with the transaction id, when the exchange reports the withdrawal as
 done. When the exchange refuses the withdrawal, the payout is back among those awaiting payment,
 and the withdrawal's page has the exchange's sentence. When the exchange
@@ -629,14 +641,16 @@ another plugin already prices keeps that rule.
 default rules above are not used. The script therefore needs a rule for every asset the store
 accepts that leads to the currency of its invoices.
 
-An invoice cannot be paid with an asset that has no rate. The Overview page shows the rules that
-were registered for the accepted assets, and "Check the rates now" asks for the rate of each one
-the way a new invoice does.
+An invoice cannot be paid with an asset that has no rate. The Overview page names each accepted
+asset that no rate rule can price, and "Check the rates now" asks for the rate of each accepted
+asset the way a new invoice does. Where the store's rate rules are a script, the page also shows,
+as an example, which default rules the plugin registered for one of the accepted assets.
 
 ## Security
 
-- API key, secret and passphrase are stored encrypted with the server's data protection keys. A
-  saved key is never shown again. To replace it, type the new key completely.
+- API key, secret and passphrase are stored encrypted with the server's data protection keys, and
+  so are an account's webhook secret and the token of its webhook address. A saved key is never
+  shown again. To replace it, type the new key completely.
 - Give a key what its account needs and nothing else. An account that only receives needs a key
   that can read, as the first table says. A key that can only read cannot move your money if it
   leaks.
@@ -711,15 +725,17 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 - **A rate is needed.** An asset without a rate rule cannot be used to pay.
 - **An account is read only while something waits on it.** Deposits at other times are found with
   "Read the account" on the Deposits page.
-- **The list of assets and networks can be up to about half an hour old.** A network that the
-  exchange switched off can still be offered until the next read.
+- **The list of assets and networks can be about half an hour old**, or as old as the setting "Read
+  an account's assets and networks again after" lets it get. A network that the exchange switched
+  off can still be offered until the next read.
 - **An account that an invoice holds cannot be deleted.** Disable it, and delete it once no
   invoice holds it.
 
 ## Checking a download
 
-The release workflow signs the files of a download with a key that is used for nothing else. Its
-fingerprint is:
+The release workflow signs two files with a key that is used for nothing else: `SHA256SUMS`, which
+holds the checksums of a download's package and manifest, and the manifest hash that BTCPay
+Server's plugin directory asks for. The key's fingerprint is:
 
 ```
 77A1952CFD8664DDE39F51940634BB28E3E87129

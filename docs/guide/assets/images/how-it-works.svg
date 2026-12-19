@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 470" width="920" height="470" role="img" aria-labelledby="title desc" font-family="'Open Sans', 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="title">How a payment reaches the invoice</title>
+  <desc id="desc">The checkout of BTCPay Server shows the deposit address of an exchange account. The payer sends the coins to that address. The plugin reads the account's deposits with the account's API key and records the payment on the invoice.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#51b13e"/>
+    </marker>
+    <marker id="arrow-grey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#6e7681"/>
+    </marker>
+  </defs>
+  <rect width="920" height="470" fill="#ffffff"/>
+
+  <!-- BTCPay Server with the plugin -->
+  <rect x="300" y="24" width="320" height="132" rx="10" fill="#f0f9ee" stroke="#51b13e" stroke-width="2"/>
+  <text x="460" y="56" text-anchor="middle" font-size="19" font-weight="700" fill="#1f2328">BTCPay Server</text>
+  <text x="460" y="80" text-anchor="middle" font-size="14" fill="#1f2328">with the ExchangePay plugin</text>
+  <rect x="324" y="96" width="272" height="44" rx="6" fill="#ffffff" stroke="#51b13e" stroke-width="1.2"/>
+  <text x="340" y="123" font-size="13.5" fill="#1f2328"><tspan font-weight="700" fill="#2f7d21">4</tspan>  The payment is written on the invoice</text>
+
+  <!-- The payer -->
+  <rect x="30" y="268" width="250" height="104" rx="10" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="155" y="304" text-anchor="middle" font-size="19" font-weight="700" fill="#1f2328">Payer</text>
+  <text x="155" y="328" text-anchor="middle" font-size="14" fill="#57606a">sends from a wallet</text>
+  <text x="155" y="348" text-anchor="middle" font-size="14" fill="#57606a">or from an exchange</text>
+
+  <!-- The merchant's exchange account -->
+  <rect x="640" y="268" width="250" height="104" rx="10" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="765" y="304" text-anchor="middle" font-size="19" font-weight="700" fill="#1f2328">Your exchange account</text>
+  <text x="765" y="328" text-anchor="middle" font-size="14" fill="#57606a">Binance, OKX, Kraken ...</text>
+  <text x="765" y="348" text-anchor="middle" font-size="14" fill="#57606a">with its deposit address</text>
+
+  <!-- 1: the checkout shows the address -->
+  <path d="M330 156 L190 262" fill="none" stroke="#51b13e" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <text x="40" y="186" font-size="13.5" fill="#1f2328"><tspan font-weight="700" fill="#2f7d21">1</tspan>  The checkout shows the</text>
+  <text x="56" y="205" font-size="13.5" fill="#1f2328">deposit address of your</text>
+  <text x="56" y="224" font-size="13.5" fill="#1f2328">exchange account</text>
+
+  <!-- 2: the payer pays -->
+  <path d="M280 320 L634 320" fill="none" stroke="#51b13e" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <text x="457" y="308" text-anchor="middle" font-size="13.5" fill="#1f2328"><tspan font-weight="700" fill="#2f7d21">2</tspan>  The payer sends the coins to that address</text>
+
+  <!-- 3: the plugin reads the deposits -->
+  <path d="M730 262 L590 156" fill="none" stroke="#51b13e" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <text x="682" y="186" font-size="13.5" fill="#1f2328"><tspan font-weight="700" fill="#2f7d21">3</tspan>  The plugin reads the</text>
+  <text x="698" y="205" font-size="13.5" fill="#1f2328">account's deposits with</text>
+  <text x="698" y="224" font-size="13.5" fill="#1f2328">the account's API key</text>
+
+  <!-- what stays where -->
+  <rect x="30" y="404" width="860" height="44" rx="8" fill="#fff8e6" stroke="#e3b341" stroke-width="1.2"/>
+  <text x="460" y="431" text-anchor="middle" font-size="14" fill="#1f2328">The money arrives in your own exchange account and stays there. To take payments the plugin needs a key that can only read.</text>
+</svg>
