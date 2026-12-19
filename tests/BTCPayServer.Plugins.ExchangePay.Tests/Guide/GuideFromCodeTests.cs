@@ -128,4 +128,32 @@ public sealed class GuideFromCodeTests
         Assert.Contains("{% include video.html", File.ReadAllText(PathOf("index.md")), StringComparison.Ordinal);
         Assert.Contains("{% include video.html", File.ReadAllText(PathOf("start/video.md")), StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Every_page_of_the_guide_is_drawn_in_a_layout_of_the_theme()
+    {
+        // The theme gives a page no layout by itself. A page without one is published as bare text: no
+        // menu, no search, no styles. So the site's settings name the layout "default" for every page.
+        var settings = File.ReadAllText(PathOf("_config.yml")).ReplaceLineEndings("\n");
+        Assert.Contains("\ndefaults:\n  - scope:\n      path: \"\"\n      type: \"pages\"\n    values:\n      layout: \"default\"\n", settings, StringComparison.Ordinal);
+
+        // A folder whose name begins with an underscore holds parts of pages and the built site, not pages.
+        var pages = Directory.EnumerateFiles(Guide, "*.md", SearchOption.AllDirectories)
+            .Select(file => Path.GetRelativePath(Guide, file))
+            .Where(file => file != "README.md" && !file.Split(Path.DirectorySeparatorChar).Any(part => part.StartsWith('_')))
+            .Select(file => (File: file.Replace(Path.DirectorySeparatorChar, '/'), Text: File.ReadAllText(Path.Combine(Guide, file)).ReplaceLineEndings("\n")))
+            .ToArray();
+        Assert.True(pages.Length > 50, $"Only {pages.Length} pages were found.");
+
+        // The settings reach a file only when it begins with front matter. Without it the file is copied as
+        // it is written.
+        Assert.All(pages, page => Assert.True(Regex.IsMatch(page.Text, @"\A---\n(?:.*\n)+?---\n"), $"{page.File} does not begin with front matter."));
+
+        // A page may name a layout of its own, as the home page does. None may switch its layout off.
+        var named = pages
+            .Select(page => (page.File, Layout: Regex.Match(page.Text, @"\A---\n(?:.*\n)*?layout: *(\S*)\n(?:.*\n)*?---\n").Groups[1].Value.Trim('"')))
+            .Where(page => page.Layout.Length > 0)
+            .ToArray();
+        Assert.Equal(new[] { (File: "index.md", Layout: "home") }, named);
+    }
 }

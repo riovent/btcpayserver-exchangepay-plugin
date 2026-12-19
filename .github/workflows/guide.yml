@@ -72,7 +72,7 @@ jobs:
           bundle exec jekyll build --source . --destination "$RUNNER_TEMP/site$SITE_BASE_PATH" \
             --config "_config.yml,$RUNNER_TEMP/site.yml"
 
-      - name: Check that every link and picture of the site leads somewhere
+      - name: Check that every page has the site's layout and every link and picture leads somewhere
         shell: bash
         env:
           SITE_BASE_PATH: ${{ steps.pages.outputs.base_path }}
@@ -84,7 +84,11 @@ jobs:
           root, base = Path(sys.argv[1]), sys.argv[2]
           broken = set()
           for page in root.rglob("*.html"):
-              for found in re.finditer(r'(?:src|href|poster)="([^"#?]+)[^"]*"', page.read_text(encoding="utf-8", errors="ignore")):
+              text = page.read_text(encoding="utf-8", errors="ignore")
+              # A page that was given no layout is bare text: it has no head, no menu and no styles.
+              if "<html" not in text[:1000].lower() or 'class="site-nav' not in text:
+                  broken.add(f"{page.relative_to(root)}: the page is not drawn in the site's layout")
+              for found in re.finditer(r'(?:src|href|poster)="([^"#?]+)[^"]*"', text):
                   address = found.group(1)
                   if re.match(r"(https?:|mailto:|data:|//)", address):
                       continue

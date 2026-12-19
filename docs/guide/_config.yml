@@ -54,6 +54,16 @@ kramdown:
   input: GFM
   hard_wrap: false
 
+# Every page is drawn in the theme's layout "default", with the menu and the search. The theme does
+# not do this by itself: a page that names no layout comes out as bare text. The home page names
+# its own layout, "home".
+defaults:
+  - scope:
+      path: ""
+      type: "pages"
+    values:
+      layout: "default"
+
 exclude:
   - Gemfile
   - Gemfile.lock
