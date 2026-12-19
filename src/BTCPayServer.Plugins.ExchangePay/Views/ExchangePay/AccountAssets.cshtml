@@ -28,7 +28,7 @@
 @if (Model.KeyRejected)
 {
     <div class="alert alert-danger text-break" role="alert" id="KeyRefusedNote">
-        <span text-translate="true">The exchange refused this account's key, so the account is not read any more and payers are not sent to it. The list is the one of its last read.</span>
+        <span text-translate="true">This account's key does not work, so the account is not read any more and payers are not sent to it. The list is the one of its last read.</span>
         <a asp-action="EditAccount" asp-route-storeId="@Model.StoreId" asp-route-accountId="@Model.AccountId" class="alert-link" text-translate="true">Look at the account</a>
         @if (!string.IsNullOrEmpty(Model.LastError))
         {

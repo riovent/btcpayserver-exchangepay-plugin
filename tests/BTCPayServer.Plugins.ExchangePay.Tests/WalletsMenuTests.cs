@@ -343,7 +343,7 @@ public sealed class WalletsMenuTests(TestDatabase database) : IClassFixture<Test
         await host.AccountMarks.MarkErrorAsync(account.Id, "The exchange did not answer.", false);
         var failing = await OneAsync(host, store);
         Assert.Equal((AccountState.CallsFail, MenuLight.Trouble), (failing.State, failing.Light));
-        Assert.Equal("The last call to the exchange failed, and none has worked since.", Said(MenuTexts.Of(failing)));
+        Assert.Equal("A call to the exchange failed, and no read of the account has worked since.", Said(MenuTexts.Of(failing)));
         // And a read that works ends it.
         await host.AccountMarks.MarkReadAsync(account.AccountKey, host.Now);
         Assert.Equal(AccountState.Fine, (await OneAsync(host, store)).State);
@@ -795,7 +795,7 @@ public sealed class WalletsMenuTests(TestDatabase database) : IClassFixture<Test
         [
             "No trouble. Networks payers can pay on here: 2.",
             "Switched off.",
-            "The exchange refused its key. Check the key at the exchange and save the account again."
+            "Its key does not work: the exchange refused it, or the stored key can't be read on this server. Check the key and enter it again on the account's page."
         ];
         Assert.Equal(words, rows.Select(row => row.Attribute("title")));
         Assert.Equal(words, rows.Select(row => row.TextOf("span.visually-hidden")));
@@ -1108,7 +1108,7 @@ public sealed class WalletsMenuTests(TestDatabase database) : IClassFixture<Test
         await host.AccountMarks.MarkErrorAsync(account.Id, "The exchange did not answer.", false);
         page = await AccountPageAsync(host, store, account.Id);
         Assert.Equal("disabled", page.Attribute("#AccountLight", "data-light"));
-        Assert.Equal("The last call to the exchange failed, and none has worked since.", page.TextOf("#AccountLight"));
+        Assert.Equal("A call to the exchange failed, and no read of the account has worked since.", page.TextOf("#AccountLight"));
         Assert.True(page.Has("#AccountLight span.btcpay-status.btcpay-status--disabled"));
         // The menu that is drawn with the page says the same.
         var nav = await ShowAsync(host.WalletsMenu, store, account.Id, page.ActivePage);

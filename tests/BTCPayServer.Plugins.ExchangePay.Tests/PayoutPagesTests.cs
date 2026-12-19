@@ -603,6 +603,9 @@ public sealed partial class PayoutWithdrawalTests
         Assert.Contains("Take the id from the entry at OKX that shows exactly these.", view.TextOf("#HappenedForm"));
         Assert.Contains(string.Format(PayoutWithdrawals.DidNotHappenWarningText, "OKX"), view.TextOf("#WentNowhere"));
         Assert.True(view.Has("#DidNotHappenForm"));
+        // The decision stands under the red box, not in it: a red button on the box's red cannot be seen.
+        Assert.True(view.Has("#WentNowhereDecisions #DidNotHappen"));
+        Assert.False(view.Has("#WentNowhere #DidNotHappen"));
         Assert.False(view.Has("#FailedAtExchangeForm") || view.Has("#TakeBackForm") || view.Has("#LeftForm"));
         Assert.Equal(model.Seen.ToString(CultureInfo.InvariantCulture), view.Attribute("#DidNotHappenForm input[name=seen]", "value"));
         Assert.Empty(view.DeadEnds);
@@ -800,6 +803,8 @@ public sealed partial class PayoutWithdrawalTests
         Assert.True(view.Has("#FailedAtExchangeForm"));
         Assert.False(view.Has("#DidNotHappenForm"));
         Assert.Contains(string.Format(PayoutWithdrawals.DidNotHappenWarningText, "OKX"), view.TextOf("#WentNowhere"));
+        Assert.True(view.Has("#WentNowhereDecisions #FailedAtExchange"));
+        Assert.False(view.Has("#WentNowhere #FailedAtExchange"));
 
         // The funds are back: no box is asked for.
         setup.Money.SetBalance("USDT", 1000m);

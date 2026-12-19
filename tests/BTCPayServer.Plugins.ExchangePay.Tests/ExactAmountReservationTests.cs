@@ -147,6 +147,27 @@ public sealed class ExactAmountReservationTests(TestDatabase database) : IClassF
     }
 
     [Fact]
+    public async Task After_two_partial_payments_the_invoice_can_still_take_another_asset()
+    {
+        await using var host = await ExactHostAsync(s => s.MaxReservationsPerInvoice = 3);
+        await host.AddAccountAsync(Store, configure: e => e.Offer("USDT", "tron").Offer("USDC", "tron"));
+        host.OpenInvoice(Store, "inv-1", "USDT", "USDC");
+        var claim = await host.ReserveAsync(Store, "inv-1", amount: 10m);
+
+        // Two payments that were too small: each time the old claim is given back and one is taken for the rest.
+        foreach (var rest in new[] { 6m, 2m })
+        {
+            await host.Reservations.ReleaseAsync(claim.Id);
+            claim = (await host.Reservations.ReserveAsync(host.Request(Store, "inv-1", amount: rest) with { Renewal = true })).Reservation!;
+        }
+        var otherAsset = await host.Reservations.ReserveAsync(host.Request(Store, "inv-1", "USDC", amount: 2m));
+
+        // Three rows by now, one of them held. The limit of 3 is on what the invoice holds.
+        Assert.Equal(3, (await host.AllReservationsAsync()).Count(r => r.InvoiceId == "inv-1" && r.PaymentMethodId == claim.PaymentMethodId));
+        Assert.Equal(ReserveOutcome.Reserved, otherAsset.Outcome);
+    }
+
+    [Fact]
     public async Task With_the_network_lock_the_same_amount_can_be_asked_for_on_two_networks()
     {
         await using var host = await ExactHostAsync(s => s.LockScope = LockScope.Network);

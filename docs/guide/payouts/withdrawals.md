@@ -111,7 +111,7 @@ Such a withdrawal is in the list under "Needs you", on the Settlement page under
 it counts in the number on the dashboard. While a withdrawal without an answer waits, nothing else
 is sent from that exchange account, neither payouts nor settlement.
 
-{% include picture.html file="payout-withdrawal-decide.png" alt="The page of a payout withdrawal in the state No answer: the sentence OKX did not answer a withdrawal of 250 USDT, and it cannot be found there. Below The request, the lines Open the withdrawal history of OKX and look for 250 USDT, the field The exchange's id of the withdrawal with the button It happened, and a red box with the warning about paying twice and the line about the two lookups and the balance. The button It did not happen stands at the bottom of the red box and cannot be made out on the picture, because its words and its border have the red of the box." caption="A withdrawal without an answer: the decisions on its request. The button It did not happen is at the bottom of the red box, in the box's own red." %}
+{% include picture.html file="payout-withdrawal-decide.png" alt="The page of a payout withdrawal in the state No answer: the sentence OKX did not answer a withdrawal of 250 USDT, and it cannot be found there. Below The request, the lines Open the withdrawal history of OKX and look for 250 USDT, the field The exchange's id of the withdrawal with the button It happened, and a red box with the warning about paying twice and the line about the two lookups and the balance. Under the red box stands the button It did not happen, outlined in red." caption="A withdrawal without an answer: the decisions on its request." %}
 
 ### Look at the exchange first
 
@@ -171,10 +171,8 @@ says what the plugin saw itself: "{Exchange} did not list this withdrawal at {ti
 "If the withdrawal did happen and you send this payout again, the recipient is paid twice. Look at
 the withdrawal history of {exchange} first."
 
-{: .note }
-In version 2.5.0 the button **It did not happen** is hard to see. It stands at the bottom of the
-red box, under these sentences, and in BTCPay Server's default theme its words and its border have
-the same red as the box. The words show, in white, while the pointer is over the button.
+The button **It did not happen** stands under the red box that holds these sentences. (In version
+2.5.0 it stood inside the box, in the box's own red, and was hard to see.)
 
 When the balance is lower than it would be without the request, or the deposits since the request
 could not be counted, the page shows the figures ("Before the request:", "Now:" and, where
@@ -195,9 +193,8 @@ lists, and for one that is still open after 24 hours. The page answers "The with
 as failed at the exchange. Nothing left the account for it." The payout is awaiting payment again.
 The balance is checked as for **It did not happen**.
 
-{: .note }
-This button stands in the same red box as **It did not happen**, and in version 2.5.0 it is as
-hard to see: it is at the bottom of the box and shows while the pointer is over it.
+This button stands under the same red box, where **It did not happen** stands when that is the
+decision on offer.
 
 ### How much left the account
 
@@ -251,11 +248,11 @@ has looked ("A request the exchange had not listed turned up later.";
 | What the page says | What it means |
 | --- | --- |
 | "This withdrawal was settled by a person and turned up at the exchange later." | It reached the exchange after all, and it is settled as the exchange reports it now. |
-| "This withdrawal was settled as not sent and turned up at the exchange later. It failed there: nothing left the account for it." | It reached the exchange and failed there. Nothing was paid. |
+| "This withdrawal was settled by a person and turned up at the exchange later. It failed there: nothing left the account for it." | It reached the exchange and failed there. Nothing was paid. |
 | "An earlier withdrawal of this payout turned up at its exchange. This one was not sent and is taken back." | A second withdrawal was stopped in time. |
-| "This withdrawal was settled as not sent and turned up at the exchange after another withdrawal of the same payout had been sent. It has not ended yet." | State "Sent a second time". Both requests reached an exchange. |
-| "This withdrawal was settled as not sent, turned up at the exchange after another withdrawal of the same payout had been sent, and completed. The recipient was paid twice, and nothing the plugin can do changes that." | State "Sent a second time". Getting the second amount back is between you and the recipient. |
-| "This withdrawal was settled as not sent and turned up at the exchange after another withdrawal of the same payout had been sent. It failed at the exchange: nothing left the account for it." | State "Sent a second time". Nothing was paid by this withdrawal. |
+| "This withdrawal was settled by a person and turned up at the exchange after another withdrawal of the same payout had been sent. It has not ended yet." | State "Sent a second time". Both requests reached an exchange. |
+| "This withdrawal was settled by a person, turned up at the exchange after another withdrawal of the same payout had been sent, and completed. The recipient was paid twice, and nothing the plugin can do changes that." | State "Sent a second time". Getting the second amount back is between you and the recipient. |
+| "This withdrawal was settled by a person and turned up at the exchange after another withdrawal of the same payout had been sent. It failed at the exchange: nothing left the account for it." | State "Sent a second time". Nothing was paid by this withdrawal. |
 
 ## The list "Payout withdrawals"
 

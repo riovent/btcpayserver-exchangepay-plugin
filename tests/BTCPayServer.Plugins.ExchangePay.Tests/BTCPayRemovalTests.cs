@@ -168,10 +168,13 @@ public sealed class BTCPayRemovalTests
         var store = await server.AddStoreWithThePluginAsync("store-1");
         var account = await server.Host.AddAccountAsync(store.Id);
         var paid = await server.PaidInvoiceAsync(store, account, "dep-1", 40m);
+        // The store took gift cards when the invoice was made: its prompt says of which exchanges.
+        await server.Database.ExecuteAsync(
+            $"UPDATE \"Invoices\" SET \"Blob2\" = jsonb_set(\"Blob2\", '{{prompts,{Usdt},details,giftCards}}', '[\"whitebit\"]') WHERE \"Id\" = '{paid.Id}'");
         var before = await checkout.InvoiceAsync(paid.Id);
         var address = before.GetPaymentPrompt(Usdt)!.Destination;
         var details = (JObject)before.GetPaymentPrompt(Usdt)!.Details;
-        Assert.All(new[] { "exchange", "accountId", "reservationId", "address", "networkId" }, name => Assert.NotNull(details[name]));
+        Assert.All(new[] { "exchange", "accountId", "reservationId", "giftCards", "address", "networkId" }, name => Assert.NotNull(details[name]));
         var payments = "SELECT string_agg(xmin::text || \"Blob2\"::text, ',') FROM \"Payments\" WHERE \"InvoiceDataId\" = '" + paid.Id + "'";
         var paymentsBefore = await server.Database.ScalarAsync<string>(payments);
 
@@ -187,7 +190,7 @@ public sealed class BTCPayRemovalTests
         Assert.Null(stored["defaultPaymentMethod"]);
         var after = await checkout.InvoiceAsync(paid.Id);
         var kept = (JObject)after.GetPaymentPrompt(Usdt)!.Details;
-        Assert.All(new[] { "exchange", "accountId", "accountLabel", "reservationId" }, name => Assert.Null(kept[name]));
+        Assert.All(new[] { "exchange", "accountId", "accountLabel", "reservationId", "giftCards" }, name => Assert.Null(kept[name]));
         Assert.Equal(details["address"], kept["address"]);
         Assert.Equal(details["networkId"], kept["networkId"]);
         Assert.Equal(address, after.GetPaymentPrompt(Usdt)!.Destination);

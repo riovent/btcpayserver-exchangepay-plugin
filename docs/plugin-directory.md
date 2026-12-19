@@ -105,6 +105,12 @@ For 2.5.0:
 New: the store's exchange accounts stand in the "Wallets" part of BTCPay Server's menu, one line for each account, with a light: green when nothing is wrong, red when somebody has to look at the account, grey when nothing is paid there. Under an account stand the networks on which the exchange takes no deposits now, as red lines, and while one of the account's pages is open, all its networks stand there. The account's page carries the same light with its reason. The menu asks no exchange anything and shows no balance. For gift cards: what a redeemed card held is called "Gift card" among the deposits, and the removal page counts the cards whose outcome is not known yet.
 ```
 
+For 2.5.1:
+
+```
+Fixes. On the page of a payout withdrawal that went nowhere, the buttons "It did not happen" and "It failed at the exchange" now stand under the red warning; before they stood inside it in the same red and could not be seen. Approving a transfer to the main account that can no longer be sent now answers that it was cancelled and why; before the page answered "The transfer is approved." An invoice whose payments are told apart by the amount is no longer refused an address after partial payments: "Accounts one invoice may hold" counts the accounts the invoice holds, not the ones it gave back. A gift card's payment no longer names a deposit address as its destination. Removing the plugin also takes the list of gift card exchanges out of the invoices it keeps. Six texts say more exactly what happens, among them the menu's sentence for a key that does not work.
+```
+
 ## What the listing request asks for
 
 The directory takes a listing request only when all of this is there:

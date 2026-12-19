@@ -91,8 +91,9 @@ deposit on the page **Deposits** and press **Read this deposit again**.
 A gift card that was redeemed for the invoice is a payment like the others and has its own row:
 
 - **Network** reads "Transfer inside the exchange".
-- **Destination** is empty where the invoice showed no address for the card's asset. Where it
-  showed one, that address stands there, although the card was not paid to it.
+- **Destination** is empty: a card is paid to no address. A card that was redeemed with version
+  2.5.0 or earlier keeps the address its invoice showed at that moment, although the card was not
+  paid to it.
 - **Exchange status** reads "Received", with "The exchange's own word for it: redeemed".
 - The line "The exchange's deposit id" holds an id that starts with `gift-card:`. It is the
   plugin's own id for the card's entry; the exchange reports no deposit for a gift card.

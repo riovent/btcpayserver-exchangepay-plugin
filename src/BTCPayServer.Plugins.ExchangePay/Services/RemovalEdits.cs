@@ -16,7 +16,7 @@ public static partial class RemovalEdits
     /// What only the store's owner may read in the details of a prompt. With the plugin its handler holds
     /// them back from everybody else; without the handler BTCPay Server hands the details out as stored.
     /// </summary>
-    private static readonly string[] OwnerOnlyDetails = ["exchange", "accountId", "accountLabel", "reservationId"];
+    private static readonly string[] OwnerOnlyDetails = ["exchange", "accountId", "accountLabel", "reservationId", "giftCards"];
 
     private const string DefaultMethod = "defaultPaymentMethod";
 

@@ -77,14 +77,18 @@ public abstract class ExchangePayPageController(IStringLocalizer stringLocalizer
 
     /// <summary>
     /// Says above the next page what became of a decision: the sentence for a decision that was written,
-    /// else the reason it was refused.
+    /// else the reason it was refused. A decision that was written but ended as something else than the
+    /// person asked for (an approval that found the transfer could no longer be sent, and cancelled it) is
+    /// reported as a failure with its own sentence, never with the sentence for "done".
     /// </summary>
     protected void Report(DecisionOutcome outcome, string done)
     {
-        if (outcome.Written)
-            Success(StringLocalizer[done].Value);
-        else
+        if (!outcome.Written)
             Failure(StringLocalizer[outcome.Refusal!].Value);
+        else if (outcome.Cancelled is { } cancelled)
+            Failure(StringLocalizer[cancelled].Value);
+        else
+            Success(StringLocalizer[done].Value);
     }
 
     /// <summary>

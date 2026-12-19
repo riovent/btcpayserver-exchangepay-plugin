@@ -96,7 +96,7 @@ public sealed class SettlementPlanner(
     public const string NoMarketUsdtText =
         " Some exchanges do not trade USDT for customers in the EEA; if that is the cause, the account can be given another asset to sell for, for example USDC.";
     public const string NoPriceText = "No price for {0}/{1} on this exchange.";
-    public const string PriceFarText = "The price on this exchange is far from the other exchanges.";
+    public const string PriceFarText = "The price on this exchange is far below the other exchanges.";
     public const string DailyLimitText = "The largest sum of sales a day is reached.";
     /// <summary>The limit an exchange or an account has of its own, beside the store's: where it is set.</summary>
     public const string OwnDailyLimitText = "The largest total of this account's own sales in 24 hours, set in {0}, is reached.";

@@ -155,9 +155,8 @@ before stays held for the invoice as well, because a payment may already be on i
 number caps how many of your accounts a single invoice can keep busy. A payer who has used them up
 is asked to pay to an address the invoice already showed."
 
-Where the payer chooses between several networks, the payer then reads: "This invoice can't switch
-to another network any more. Please use an address it already showed, or ask the merchant for a
-new invoice."
+The payer then reads: "This invoice can't take another asset or network any more. Please pay to an
+address it already showed, or ask the merchant for a new invoice."
 
 **When you change it:** a higher number lets one payer try more assets and networks, and lets one
 invoice keep more of your accounts from other invoices. With 1 an invoice can hold one account

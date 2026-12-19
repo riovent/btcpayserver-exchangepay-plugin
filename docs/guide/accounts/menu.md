@@ -37,9 +37,9 @@ The lines are for the people who may change the store's settings.
 
 | The sentence | What to do |
 | --- | --- |
-| The exchange refused its key. Check the key at the exchange and save the account again. | The account is not read any more. Check the key at the exchange, enter a new one if needed, and save. |
+| Its key does not work: the exchange refused it, or the stored key can't be read on this server. Check the key and enter it again on the account's page. | The account is not read any more. Check the key at the exchange and enter it again on the account's page, then save. Where the server could not read the key it had stored, entering it again is all it takes. |
 | The exchange refused its key when money was to be moved. Check what the key may do, then test it. | A sale, a transfer or a payout was refused. Give the key the right it needs and press "Test key". |
-| The last call to the exchange failed, and none has worked since. | The account's page shows what the exchange answered. A failure that follows a working call within three minutes is not shown: one failed call is not trouble yet. |
+| A call to the exchange failed, and no read of the account has worked since. | The account's page shows what the exchange answered. A failure that follows a working call within three minutes is not shown: one failed call is not trouble yet. |
 | Its assets and networks could not be read the last 2 times. | The server reads them again by itself once they are older than the setting "Read an account's assets and networks again after" allows: 30 minutes unless you changed it. A read that failed is tried again half an hour later, and after longer waits when it fails again. Two failed reads in a row turn the light red; the number counts on while it lasts. |
 | The exchange takes no deposits now on any network the store uses here. | Nothing can be paid there now. It turns green by itself once the exchange opens a network again and the account was read. |
 

@@ -35,8 +35,11 @@ public sealed class BTCPayPaymentRecorder(
 
         var blob = new PaymentBlob
         {
-            // The address this payer was shown, which is not always the one the prompt shows now.
-            Destination = payment.Destination ?? prompt.Destination,
+            // The address this payer was shown, which is not always the one the prompt shows now. A gift
+            // card's money was redeemed into the account and went to no address, so its payment names none,
+            // whatever address the prompt of its asset shows at that moment.
+            Destination = payment.Destination ??
+                (payment.Details.DepositId is { } depositId && DepositService.GiftCardEntryId(depositId) is not null ? null : prompt.Destination),
             PaymentMethodFee = payment.AmountOffset,
             Divisibility = prompt.Divisibility
         }.SetDetails(handler, payment.Details);

@@ -37,6 +37,11 @@ public sealed record DecisionOutcome
     public bool DepositsUncounted { get; init; }
     /// <summary>LiftPause: what the balance check found, when it was run.</summary>
     public AccountCheck? Check { get; init; }
+    /// <summary>
+    /// ApproveForward: the decision was written, but the transfer could no longer be sent and was cancelled
+    /// in its place. The sentence that says why, for the page: it must not answer "approved" then.
+    /// </summary>
+    public string? Cancelled { get; init; }
 
     public bool Written => Refusal is null;
 
@@ -638,15 +643,20 @@ public sealed class SettlementDecisions(
     /// destination are checked again first; where they no longer fit, the run is cancelled and its pool
     /// planned again.
     /// </summary>
-    public Task<DecisionOutcome> ApproveForwardAsync(string storeId, string userId, string runId, DateTimeOffset seenUpdatedAt, string? note = null,
-        CancellationToken cancellationToken = default) =>
-        AwaitingDecisionAsync(storeId, userId, runId, seenUpdatedAt, ApproveForwardAction, note, async (db, run, decision, now) =>
+    public async Task<DecisionOutcome> ApproveForwardAsync(string storeId, string userId, string runId, DateTimeOffset seenUpdatedAt, string? note = null,
+        CancellationToken cancellationToken = default)
+    {
+        string? cancelled = null;
+        var outcome = await AwaitingDecisionAsync(storeId, userId, runId, seenUpdatedAt, ApproveForwardAction, note, async (db, run, decision, now) =>
         {
+            // The transaction may be run again: what an earlier try found counts for nothing.
+            cancelled = null;
             if (await SettlementForwarding.WhyNotApprovedAsync(db, run, cancellationToken) is { } why)
             {
                 var reason = string.Format(CultureInfo.InvariantCulture, NotApprovedText, why);
                 await CancelAwaitingAsync(db, run, reason, planAgain: true, now, cancellationToken);
                 decision.Details = JsonConvert.SerializeObject(new { approved = false, reason = why });
+                cancelled = reason;
                 return null;
             }
             run.State = SettlementRunState.Ready;
@@ -657,6 +667,9 @@ public sealed class SettlementDecisions(
             decision.Details = JsonConvert.SerializeObject(new { approved = true, run.Amount, fee = run.ReservedAmount - run.Amount, run.IsProof });
             return null;
         }, cancellationToken);
+        // The decision is written either way. A person who approved has to be told when nothing will be sent.
+        return outcome.Written && cancelled is not null ? outcome with { Cancelled = cancelled } : outcome;
+    }
 
     /// <summary>DeclineForward: a transfer that waits for approval is cancelled and its reservation returns. The pool is planned again when it grows or on SettleNow.</summary>
     public Task<DecisionOutcome> DeclineForwardAsync(string storeId, string userId, string runId, DateTimeOffset seenUpdatedAt, string? note = null,

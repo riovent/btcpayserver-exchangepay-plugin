@@ -184,7 +184,7 @@ public static class SettingCatalog
             null, 0m, false, null, s => s.Settlement.OwnMaxSaleValuePerDay, (s, v) => s.Settlement.OwnMaxSaleValuePerDay = v,
             withoutValue: "No limit of its own"),
         Amount(MaxPriceGapPercent, SettingGroup.Conversion, "Largest price gap",
-            "A sale is not sent when the price is further than this from the expected one.",
+            "A sale is not sent when the price is more than this below the expected one.",
             "percent", SettlementSettings.LowestPriceGapPercent, true, SettlementSettings.HighestPriceGapPercent,
             s => s.Settlement.MaxPriceGapPercent, (s, v) => s.Settlement.MaxPriceGapPercent = v),
 

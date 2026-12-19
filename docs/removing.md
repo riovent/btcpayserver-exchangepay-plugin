@@ -59,7 +59,8 @@ keys are encrypted with the server's own data-protection keys; the plugin adds n
 - **The prompt of the plugin on an invoice that was paid through it.** BTCPay Server works out what
   an invoice received from its prompts and its payments together; without the prompt a settled
   invoice would not add up. The prompt loses what only the store's owner could read (the exchange,
-  the account, its label and the reservation). Where such an invoice also has prompts of other
+  the account, its label, the reservation and the exchanges whose gift cards the store took). Where
+  such an invoice also has prompts of other
   payment methods, the kept prompt becomes the invoice's default method, so that BTCPay Server's
   checkout page shows the receipt for it.
 - **Payouts that were paid through the plugin, with their proofs,** and the rows of the cancelled

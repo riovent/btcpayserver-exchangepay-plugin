@@ -44,7 +44,7 @@ public sealed class ExchangePayStoreSettings
     /// <summary>Keep the claim this long after the invoice was paid in full.</summary>
     public int PaidCooldownMinutes { get; set; } = 2;
 
-    /// <summary>How many claims one invoice may take, over all assets.</summary>
+    /// <summary>How many claims one invoice may hold at a time, over all assets. A claim that was given back does not count.</summary>
     public int MaxReservationsPerInvoice { get; set; } = 3;
 
     /// <summary>Exact-amount mode: amounts kept apart per account and asset.</summary>

@@ -128,6 +128,20 @@ public sealed class AccountOwnSettingsPagesTests(TestDatabase database) : IClass
     }
 
     [Fact]
+    public async Task The_help_under_Test_key_speaks_of_a_saved_key_only_where_one_is_saved()
+    {
+        await using var host = await TestHost.CreateAsync(database);
+        var controller = Controller(host);
+
+        var fresh = await ViewRenderer.Default.RenderAsync(controller, nameof(UIExchangePayAccountsController.NewAccount), controller.NewAccount("okx"));
+        var saved = (await OpenAsync(host, await host.AddAccountAsync(Store, "okx", "909"))).Page;
+
+        // On a new account empty fields are answered with "There is no key to test yet."
+        Assert.Equal("Asks the exchange what the key may do. Nothing is saved.", fresh.TextOf("#TestKeyHelp"));
+        Assert.Equal("Asks the exchange what the key may do. Nothing is saved. With empty fields the saved key is tested.", saved.TextOf("#TestKeyHelp"));
+    }
+
+    [Fact]
     public async Task The_first_entry_of_the_assets_to_sell_for_names_whose_choice_holds_without_the_account_s_own()
     {
         await using var host = await TestHost.CreateAsync(database);

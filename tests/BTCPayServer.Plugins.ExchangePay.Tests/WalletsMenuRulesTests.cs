@@ -383,9 +383,9 @@ public sealed class WalletsMenuRulesTests
         Assert.Equal(sentences.Count, sentences.Values.Distinct(StringComparer.Ordinal).Count());
         Assert.Equal("No trouble. Networks payers can pay on here: 2.", sentences[AccountState.Fine]);
         Assert.Equal("Switched off.", sentences[AccountState.SwitchedOff]);
-        Assert.Equal("The exchange refused its key. Check the key at the exchange and save the account again.", sentences[AccountState.KeyRefused]);
+        Assert.Equal("Its key does not work: the exchange refused it, or the stored key can't be read on this server. Check the key and enter it again on the account's page.", sentences[AccountState.KeyRefused]);
         Assert.Equal("The exchange refused its key when money was to be moved. Check what the key may do, then test it.", sentences[AccountState.MoneyKeyRefused]);
-        Assert.Equal("The last call to the exchange failed, and none has worked since.", sentences[AccountState.CallsFail]);
+        Assert.Equal("A call to the exchange failed, and no read of the account has worked since.", sentences[AccountState.CallsFail]);
         Assert.Equal("Its assets and networks could not be read the last 3 times.", sentences[AccountState.ExchangeSilent]);
         Assert.Equal("The exchange takes no deposits now on any network the store uses here.", sentences[AccountState.DepositsClosed]);
         Assert.Equal("Its assets and networks have not been read yet.", sentences[AccountState.ListNotRead]);

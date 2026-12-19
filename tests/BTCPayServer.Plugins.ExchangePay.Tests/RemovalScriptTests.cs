@@ -92,6 +92,11 @@ public sealed partial class RemovalScriptTests
             + $"WHERE \"Id\" = '{seeded.PaidBeside}'");
         await server.Database.ExecuteAsync(
             $"UPDATE \"Invoices\" SET \"Blob2\" = jsonb_set(\"Blob2\", '{{defaultPaymentMethod}}', '\"{usdt}\"') WHERE \"Id\" = '{seeded.Open}'");
+        // And a store that took gift cards wrote into the prompt of which exchanges: here on the paid invoice.
+        await server.Database.ExecuteAsync(
+            $"UPDATE \"Invoices\" SET \"Blob2\" = jsonb_set(\"Blob2\", '{{prompts,{usdt},details,giftCards}}', '[\"whitebit\"]') WHERE \"Id\" = '{seeded.Paid}'");
+        Assert.Equal(1L, await server.Database.ScalarAsync<long>(
+            $"SELECT count(*) FROM \"Invoices\" WHERE \"Id\" = '{seeded.Paid}' AND \"Blob2\" #> '{{prompts,{usdt},details}}' ? 'giftCards'"));
         Assert.Equal(1L, await server.Database.ScalarAsync<long>(
             $"SELECT count(*) FROM \"Payments\" WHERE \"InvoiceDataId\" = '{seeded.Paid}' AND \"PaymentMethodId\" = '{small}'"));
         Assert.Equal(1L, await server.Database.ScalarAsync<long>(
@@ -120,6 +125,7 @@ public sealed partial class RemovalScriptTests
         var byPage = await RowsAsync(server.Database);
 
         Assert.Equal(ContentOf(byPage), ContentOf(byScript));
+        Assert.DoesNotContain(ContentOf(byScript), row => row.Contains("giftCards", StringComparison.Ordinal));
         // The script writes the rows it changes and no other: every other row stands where it stood.
         string[] expected =
         [

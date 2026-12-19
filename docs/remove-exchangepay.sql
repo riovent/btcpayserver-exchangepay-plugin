@@ -130,7 +130,7 @@ BEGIN
             kept := kept || method;
             IF jsonb_typeof(prompts -> method -> 'details') = 'object' THEN
                 prompts := jsonb_set(prompts, ARRAY[method, 'details'],
-                    (prompts -> method -> 'details') - ARRAY['exchange', 'accountId', 'accountLabel', 'reservationId']);
+                    (prompts -> method -> 'details') - ARRAY['exchange', 'accountId', 'accountLabel', 'reservationId', 'giftCards']);
             END IF;
         ELSE
             prompts := prompts - method;

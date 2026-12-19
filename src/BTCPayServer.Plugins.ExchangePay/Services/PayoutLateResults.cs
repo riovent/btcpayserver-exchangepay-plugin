@@ -39,16 +39,16 @@ public sealed class PayoutLateResults(
     public static readonly TimeSpan FreshFor = TimeSpan.FromMinutes(1);
 
     public const string DuplicatePendingText =
-        "This withdrawal was settled as not sent and turned up at the exchange after another withdrawal of the same payout had been sent. It has not ended yet.";
+        "This withdrawal was settled by a person and turned up at the exchange after another withdrawal of the same payout had been sent. It has not ended yet.";
     public const string DuplicateCompletedText =
-        "This withdrawal was settled as not sent, turned up at the exchange after another withdrawal of the same payout had been sent, and completed. " +
+        "This withdrawal was settled by a person, turned up at the exchange after another withdrawal of the same payout had been sent, and completed. " +
         "The recipient was paid twice, and nothing the plugin can do changes that.";
     public const string DuplicateFailedText =
-        "This withdrawal was settled as not sent and turned up at the exchange after another withdrawal of the same payout had been sent. " +
+        "This withdrawal was settled by a person and turned up at the exchange after another withdrawal of the same payout had been sent. " +
         "It failed at the exchange: nothing left the account for it.";
     public const string TurnedUpText = "This withdrawal was settled by a person and turned up at the exchange later.";
     public const string TurnedUpFailedText =
-        "This withdrawal was settled as not sent and turned up at the exchange later. It failed there: nothing left the account for it.";
+        "This withdrawal was settled by a person and turned up at the exchange later. It failed there: nothing left the account for it.";
     public const string OtherTurnedUpText =
         "An earlier withdrawal of this payout turned up at its exchange. This one was not sent and is taken back.";
     /// <summary>The note of the entry of a withdrawal that completed after it had been settled.</summary>

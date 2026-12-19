@@ -338,9 +338,9 @@ public static class MenuTexts
         return account.State switch
         {
             AccountState.SwitchedOff => new("Switched off."),
-            AccountState.KeyRefused => new("The exchange refused its key. Check the key at the exchange and save the account again."),
+            AccountState.KeyRefused => new("Its key does not work: the exchange refused it, or the stored key can't be read on this server. Check the key and enter it again on the account's page."),
             AccountState.MoneyKeyRefused => new("The exchange refused its key when money was to be moved. Check what the key may do, then test it."),
-            AccountState.CallsFail => new("The last call to the exchange failed, and none has worked since."),
+            AccountState.CallsFail => new("A call to the exchange failed, and no read of the account has worked since."),
             AccountState.ExchangeSilent => new("Its assets and networks could not be read the last {0} times.", account.BackgroundFailures),
             AccountState.DepositsClosed => new("The exchange takes no deposits now on any network the store uses here."),
             AccountState.ListNotRead => new("Its assets and networks have not been read yet."),

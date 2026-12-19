@@ -167,6 +167,38 @@ public sealed class GiftCardCheckoutTests(TestDatabase database) : IClassFixture
     }
 
     [Fact]
+    public async Task A_card_s_payment_names_no_destination_even_where_the_checkout_shows_an_address()
+    {
+        await using var checkout = await Checkout.CreateAsync(database);
+        var host = checkout.Host;
+        var store = await checkout.AddStoreAsync(NewStoreId());
+        var account = await AccountAsync(host, store.Id, Listed);
+        var created = await OpenedAsync(checkout, store, 100m);
+        // The payer picked a network first, so the prompt shows a deposit address when the card is entered.
+        var picked = await checkout.PickAsync(created.Id, "tron");
+        Assert.True(picked.Ok, picked.Message);
+        var address = (await checkout.PromptAsync(created.Id)).Destination;
+        Assert.False(string.IsNullOrEmpty(address));
+        Desk(account).Add(Code, "USDT", 30m);
+
+        var answer = await EnterAsync(checkout, created.Id, new GiftCardRequest { Kind = Listed, Code = Code });
+
+        Assert.Contains("\"outcome\":\"credited\"", Json(answer));
+        // Nothing was sent to that address: the invoice, its receipt, the payments report and the API would
+        // otherwise name a deposit address for money that came as a code.
+        var card = Assert.Single((await checkout.InvoiceAsync(created.Id)).GetPayments(false));
+        Assert.Equal(30m, card.Value);
+        Assert.True(string.IsNullOrEmpty(card.Destination), card.Destination);
+
+        // A deposit to the address is recorded with the address, as before.
+        host.Advance(TimeSpan.FromSeconds(15));
+        account.Exchange.Put(host.Deposit("dep-rest", 70m));
+        Assert.Equal(1, await host.WatchAsync());
+        var sent = Assert.Single((await checkout.InvoiceAsync(created.Id)).GetPayments(false), p => p.Value == 70m);
+        Assert.Equal(address, sent.Destination);
+    }
+
+    [Fact]
     public async Task A_second_card_pays_what_the_first_left_due()
     {
         await using var checkout = await Checkout.CreateAsync(database);

@@ -170,9 +170,9 @@ on the account's line in the menu, and it stands at the top of the account's pag
 
 | The sentence | What to do |
 | --- | --- |
-| The exchange refused its key. Check the key at the exchange and save the account again. | See [The exchange refuses the key](#the-exchange-refuses-the-key). |
+| Its key does not work: the exchange refused it, or the stored key can't be read on this server. Check the key and enter it again on the account's page. | See [The exchange refuses the key](#the-exchange-refuses-the-key). |
 | The exchange refused its key when money was to be moved. Check what the key may do, then test it. | Give the key the permission the account needs, or switch selling or sending off for the account. Then press **Test key** ([Accounts that sell and send]({% link settlement/accounts.md %})). |
-| The last call to the exchange failed, and none has worked since. | Read the exchange's message on the account's page ([When the exchange says no]({% link accounts/errors.md %})). This reason ends with the next read of the account's deposits, or of its assets and networks, that works. |
+| A call to the exchange failed, and no read of the account has worked since. | Read the exchange's message on the account's page ([When the exchange says no]({% link accounts/errors.md %})). This reason ends with the next read of the account's deposits, or of its assets and networks, that works. |
 | Its assets and networks could not be read the last 3 times. | The same: read the exchange's message. The number is an example. |
 | The exchange takes no deposits now on any network the store uses here. | The exchange has closed deposits on these networks. Payers are not sent to this account until it opens one of them again. |
 
@@ -278,8 +278,8 @@ tells you what to look for in the withdrawal history at the exchange. Then say w
   looked at the withdrawal history of … This request is not there. …" and to press **Decide**.
 
 {: .note }
-In version 2.5.0 the button **It did not happen** is hard to see on this page: it stands at the
-bottom of the red box and has the box's own red. It shows while the pointer is over it.
+The button **It did not happen** stands under the red box. In version 2.5.0 it stood inside the
+box, in the box's own red, and was hard to see.
 
 [Payouts]({% link payouts/index.md %}) describes each box of that page.
 

@@ -140,8 +140,8 @@ received for this invoice, so the network can't be changed any more." Only a net
 the invoice still holds can be picked again.
 
 An invoice cannot keep any number of your accounts busy. A payer who has used up what the setting
-**Accounts one invoice may hold** allows reads: "This invoice can't switch to another network any
-more. Please use an address it already showed, or ask the merchant for a new invoice."
+**Accounts one invoice may hold** allows reads: "This invoice can't take another asset or network
+any more. Please pay to an address it already showed, or ask the merchant for a new invoice."
 
 ## A transfer inside the exchange
 

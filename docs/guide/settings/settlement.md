@@ -196,7 +196,8 @@ by itself, and the store's limit holds as well.
 
 Percent, 0.1 to 20. A new store has 2.
 
-"A sale is not sent when the exchange's price is further than this from the expected price."
+"A sale is not sent when the exchange's price is more than this below the expected price. A higher
+price never stops a sale."
 
 A market order is filled at the market's price of that moment. This setting is the guard against
 selling at a price that is much lower than it should be. The plugin checks the price three times:
@@ -204,7 +205,7 @@ selling at a price that is much lower than it should be. The plugin checks the p
 1. **When a sale is planned.** The price on the account's exchange is compared with the prices of
    the other exchanges for the same market, when at least two of them have one. If it is lower
    than the middle value of all these prices, its own among them, by more than the gap, nothing is
-   sold, and the Settlement page says "The price on this exchange is far from the other
+   sold, and the Settlement page says "The price on this exchange is far below the other
    exchanges."
 2. **Just before the sale is sent.** The price is read again and compared with the price the sale
    was planned with. If it fell by more than the gap, the sale is not sent: "The price fell from …

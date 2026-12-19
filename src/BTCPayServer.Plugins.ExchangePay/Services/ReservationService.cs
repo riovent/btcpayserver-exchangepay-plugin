@@ -65,7 +65,7 @@ public sealed record ReserveResult(ReserveOutcome Outcome, ReservationData? Rese
     {
         ReserveOutcome.NetworkUnavailable => new("This network is not available for {0} right now. Please pick another network.", asset),
         ReserveOutcome.Busy => new("All accounts are busy for {0} right now. Please try again in a moment or pick another asset.", asset),
-        ReserveOutcome.LimitReached => new("This invoice can't switch to another network any more. Please use an address it already showed, or ask the merchant for a new invoice."),
+        ReserveOutcome.LimitReached => new("This invoice can't take another asset or network any more. Please pay to an address it already showed, or ask the merchant for a new invoice."),
         ReserveOutcome.PaymentReceived => new("A payment was already received for this invoice, so the network can't be changed any more."),
         ReserveOutcome.AmountRequired => new("{0} can't be used for an invoice without a fixed amount.", asset),
         _ => new("")
@@ -331,7 +331,10 @@ public sealed class ReservationService(
                     return same.Address is null
                         ? new ClaimAttempt(ReserveOutcome.Busy, null, null)
                         : new ClaimAttempt(ReserveOutcome.Existing, null, same);
-                if (mine.Count >= settings.MaxReservationsPerInvoice)
+                // The limit is on what the invoice holds. A claim that was given back keeps no account busy,
+                // so it is not counted: otherwise an invoice that was paid in part, whose claim the plugin
+                // itself replaced, could be refused an address while it holds less than the limit.
+                if (mine.Count(r => r.Active) >= settings.MaxReservationsPerInvoice)
                     return new ClaimAttempt(ReserveOutcome.LimitReached, null, null);
             }
 

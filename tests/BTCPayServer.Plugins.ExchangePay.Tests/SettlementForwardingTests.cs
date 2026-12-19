@@ -1,3 +1,4 @@
+using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.Plugins.ExchangePay.Configuration;
 using BTCPayServer.Plugins.ExchangePay.Controllers;
 using BTCPayServer.Plugins.ExchangePay.Data;
@@ -840,11 +841,64 @@ public sealed partial class SettlementForwardingTests(TestDatabase database) : I
 
         var controller = Controller(setup);
         Pages.Redirect(await controller.ApproveForward(waiting.Id, ask.RunSeen, "run", null), "Run");
+        Assert.Equal("The transfer is approved.", Pages.StatusText(controller));
         Assert.Equal(Pages.UserId, (await RunAsync(waiting.Id)).ApprovedBy);
         await PassAsync(setup);
         Assert.Single(Withdrawals(setup));
         Assert.DoesNotContain((await PageAsync(setup)).Model.NeedsYou, n => n.Kind == NeedsYouKind.Approval);
         await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public async Task Approving_a_transfer_that_can_no_longer_be_sent_is_answered_with_why_it_was_cancelled_and_not_with_approved()
+    {
+        var setup = await SetupAsync(s => s.ForwardApproval = ForwardApproval.Manual);
+        await PaidAsync(setup, "dep-1", 100m);
+        await PassAsync(setup);
+        var read = Assert.Single(await DestinationsAsync());
+        Assert.True((await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id)).Written);
+        await PassAsync(setup);
+        var waiting = Assert.Single(await RunsAsync());
+        Assert.Equal(SettlementRunState.AwaitingApproval, waiting.State);
+        // While the transfer waited, the account it would leave was switched off.
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"Accounts\" SET \"Enabled\" = false WHERE \"Id\" = '{waiting.AccountId}'");
+        var why = "The transfer could not be approved and was cancelled: " + SettlementForwarding.AccountOffText;
+
+        var controller = Controller(setup);
+        Pages.Redirect(await controller.ApproveForward(waiting.Id, waiting.UpdatedAt.UtcTicks, "run", null), "Run");
+
+        // Nothing will be sent. A person who reads "approved" would wait for a transfer that is not coming.
+        Assert.Equal(why, Pages.StatusText(controller));
+        Assert.True(controller.TempData.ContainsKey(WellKnownTempData.ErrorMessage));
+        Assert.False(controller.TempData.ContainsKey(WellKnownTempData.SuccessMessage));
+        var cancelled = await RunAsync(waiting.Id);
+        Assert.Equal((SettlementRunState.Cancelled, why, 0m), (cancelled.State, cancelled.Reason, cancelled.ReservedAmount));
+        Assert.Null(cancelled.ApprovedBy);
+        Assert.Empty(Withdrawals(setup));
+        await AssertInvariantsAsync();
+    }
+
+    [Fact]
+    public async Task The_decision_that_cancelled_a_transfer_in_place_of_approving_it_says_so_itself()
+    {
+        var setup = await SetupAsync(s => s.ForwardApproval = ForwardApproval.Manual);
+        await PaidAsync(setup, "dep-1", 100m);
+        await PassAsync(setup);
+        var read = Assert.Single(await DestinationsAsync());
+        Assert.True((await setup.Decisions.ConfirmDestinationAsync(Store, User, read.Id)).Written);
+        await PassAsync(setup);
+        var waiting = Assert.Single(await RunsAsync());
+        await database.ExecuteAsync($"UPDATE \"{S}\".\"Accounts\" SET \"Enabled\" = false WHERE \"Id\" = '{waiting.AccountId}'");
+
+        var approved = await setup.Decisions.ApproveForwardAsync(Store, User, waiting.Id, waiting.UpdatedAt);
+
+        // Written, because a person decided and the run changed; and the outcome carries what the run's page says.
+        Assert.True(approved.Written, approved.Refusal);
+        Assert.Equal("The transfer could not be approved and was cancelled: " + SettlementForwarding.AccountOffText, approved.Cancelled);
+        Assert.Equal(approved.Cancelled, (await RunAsync(waiting.Id)).Reason);
+        // A second press finds a transfer that waits for nothing: refused, and nothing is called cancelled twice.
+        var again = await setup.Decisions.ApproveForwardAsync(Store, User, waiting.Id, (await RunAsync(waiting.Id)).UpdatedAt);
+        Assert.Equal((false, (string?)null), (again.Written, again.Cancelled));
     }
 
     [Fact]
@@ -1615,6 +1669,8 @@ public sealed partial class SettlementForwardingTests(TestDatabase database) : I
 
         var approved = await setup.Decisions.ApproveForwardAsync(Store, User, waiting.Id, waiting.UpdatedAt);
         Assert.True(approved.Written, approved.Refusal);
+        // The approval itself found nothing wrong: it is the worker that cancels, before it asks anything.
+        Assert.Null(approved.Cancelled);
         await PassAsync(setup);
         await PassAsync(setup);
 

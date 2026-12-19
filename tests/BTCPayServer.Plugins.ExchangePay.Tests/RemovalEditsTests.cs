@@ -197,7 +197,7 @@ public sealed class RemovalEditsTests
         """
         {"details": {"mode": "address", "asset": "USDT", "address": "addr-1", "exchange": "binance", "networks": ["tron"],
          "accountId": "acc-1", "assetName": "Tether", "networkId": "tron", "networkName": "Tron",
-         "accountLabel": "Main desk", "reservationId": "res-1"},
+         "accountLabel": "Main desk", "reservationId": "res-1", "giftCards": ["whitebit"]},
          "currency": "USDT", "destination": "addr-1", "divisibility": 6}
         """;
 
@@ -248,6 +248,9 @@ public sealed class RemovalEditsTests
         Assert.DoesNotContain("acc-1", edit.Blob);
         Assert.DoesNotContain("Main desk", edit.Blob);
         Assert.DoesNotContain("res-1", edit.Blob);
+        // Which exchanges' gift cards the store took: the handler holds that back as well while it is there.
+        Assert.DoesNotContain("giftCards", edit.Blob);
+        Assert.DoesNotContain("whitebit", edit.Blob);
         // With only the plugin's prompts on it the invoice gets no default method: its checkout page finds
         // no handler at all and shows the receipt.
         Assert.False(after.ContainsKey("defaultPaymentMethod"));

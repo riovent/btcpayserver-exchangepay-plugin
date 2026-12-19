@@ -267,7 +267,7 @@ public sealed class ReservationTests(TestDatabase database) : IClassFixture<Test
         Assert.Equal(ReserveOutcome.Reserved, usdt.Outcome);
         Assert.Equal(ReserveOutcome.Reserved, usdc.Outcome);
         Assert.Equal(ReserveOutcome.LimitReached, dai.Outcome);
-        Assert.Contains("can't switch to another network any more", dai.PayerMessage("DAI"));
+        Assert.Contains("can't take another asset or network any more", dai.PayerMessage("DAI"));
         // What it already has can still be asked for.
         Assert.Equal(ReserveOutcome.Existing, (await host.Reservations.ReserveAsync(host.Request(Store, "inv-1", "USDT", "tron"))).Outcome);
         // The limit is the invoice's own: another invoice still gets the asset this one was refused.
@@ -275,12 +275,13 @@ public sealed class ReservationTests(TestDatabase database) : IClassFixture<Test
     }
 
     [Fact]
-    public async Task Released_claims_still_count_against_the_invoices_limit()
+    public async Task Claims_that_were_given_back_do_not_count_against_the_invoices_limit()
     {
         await using var host = await TestHost.CreateAsync(database);
         await host.AddAccountAsync(Store);
         await host.SaveSettingsAsync(Store, s => s.MaxReservationsPerInvoice = 2);
 
+        // The setting is "Accounts one invoice may hold": a claim that was given back holds nothing.
         for (var i = 0; i < 2; i++)
         {
             var reservation = await host.ReserveAsync(Store, "inv-1");
@@ -288,7 +289,9 @@ public sealed class ReservationTests(TestDatabase database) : IClassFixture<Test
         }
         var third = await host.Reservations.ReserveAsync(host.Request(Store, "inv-1"));
 
-        Assert.Equal(ReserveOutcome.LimitReached, third.Outcome);
+        Assert.Equal(ReserveOutcome.Reserved, third.Outcome);
+        Assert.Equal(3, (await host.AllReservationsAsync()).Count(r => r.InvoiceId == "inv-1"));
+        Assert.Single(await host.AllReservationsAsync(), r => r.InvoiceId == "inv-1" && r.Active);
     }
 
     [Fact]

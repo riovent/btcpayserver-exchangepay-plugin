@@ -72,7 +72,7 @@
                     <p class="mb-2" text-translate="true">Copy this address now and enter it at the exchange. It is shown only this once. Any address made earlier for this account has stopped working.</p>
                     <div class="input-group">
                         <input id="WebhookAddress" class="form-control font-monospace" readonly value="@fresh.Address" />
-                        <button type="button" class="btn btn-outline-secondary only-for-js" data-clipboard-target="#WebhookAddress" data-clipboard-confirm="@StringLocalizer["Copied"]" aria-label="@StringLocalizer["Copy the address"]">
+                        <button type="button" class="btn btn-light only-for-js" data-clipboard-target="#WebhookAddress" data-clipboard-confirm="@StringLocalizer["Copied"]" aria-label="@StringLocalizer["Copy the address"]">
                             <vc:icon symbol="actions-copy" />
                         </button>
                     </div>
@@ -394,7 +394,15 @@
                     </div>
                 }
                 <button type="submit" id="TestKey" class="btn btn-secondary" asp-action="TestKey" asp-route-storeId="@Model.StoreId" text-translate="true">Test key</button>
-                <div class="form-text" text-translate="true">Asks the exchange what the key may do. Nothing is saved. With empty fields the saved key is tested.</div>
+                @if (Model.HasSavedKey)
+                {
+                    <div class="form-text" id="TestKeyHelp" text-translate="true">Asks the exchange what the key may do. Nothing is saved. With empty fields the saved key is tested.</div>
+                }
+                else
+                {
+                    @* A new account has no saved key: empty fields are answered with "There is no key to test yet." *@
+                    <div class="form-text" id="TestKeyHelp" text-translate="true">Asks the exchange what the key may do. Nothing is saved.</div>
+                }
             </div>
 
             @if (Model.HasWebhook)

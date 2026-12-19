@@ -37,7 +37,7 @@ on how many of them payers of this store can pay now, and when the account was l
 
 A note stands there when the account is not one payers are sent to:
 
-- **The exchange refused this account's key**, so the account is not read any more and payers are
+- **This account's key does not work**, so the account is not read any more and payers are
   not sent to it. The list is the one of its last read.
 - **The account is switched off**, so payers are not sent to it. The list shows what it lists at
   the exchange all the same.

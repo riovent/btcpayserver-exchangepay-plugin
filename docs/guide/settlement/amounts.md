@@ -193,10 +193,10 @@ arrives.
 With **Ask me before each transfer** a planned transfer does nothing until you decide. It is in
 "Needs you" and reads "Waits for your approval: 1500 USDT to {main account} over {network}, fee 1."
 
-- **Approve**: the page answers "The transfer is approved." The plugin checks the fee and the
-  address once more. When they still fit, the transfer is sent. When they do not, the run ends as
-  "Stopped" with the reason "The transfer could not be approved and was cancelled:" and what no
-  longer fits, and the pool is planned again.
+- **Approve**: the plugin checks the fee and the address once more. When they still fit, the page
+  answers "The transfer is approved." and the transfer is sent. When they do not, the page answers
+  in red "The transfer could not be approved and was cancelled:" with what no longer fits; the run
+  ends as "Stopped" with the same reason, and the pool is planned again.
 - **Decline**: "The transfer is declined. What was reserved is back in the pool." The pool is
   planned again when it has grown, or when you press **Settle now**.
 

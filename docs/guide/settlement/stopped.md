@@ -388,6 +388,5 @@ A payout withdrawal can need the same kinds of decisions. Its line in "Needs you
 {amount} {asset} from {account}:" with the reason, and **Look at it** opens the withdrawal's page.
 That page is for people who may manage the store's payouts.
 [Following a payout]({% link payouts/withdrawals.md %}) describes it. On that page the buttons
-**It did not happen** and **It failed at the exchange** stand inside a red box at the bottom of
-the request's card, not on the card itself as on a run's page, and in version 2.5.0 they are hard
-to see there.
+**It did not happen** and **It failed at the exchange** stand under a red box at the bottom of
+the request's card.

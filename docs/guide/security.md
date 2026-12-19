@@ -43,8 +43,9 @@ A saved key is never shown again:
 - The key fields of the form are empty when you open a saved account. A grey hint in them reads
   "saved - leave empty to keep it"; it is not the key. Above them the page says: "Leave the fields
   below empty to keep it. To replace it, enter the new key completely."
-- **Test key** "Asks the exchange what the key may do. Nothing is saved. With empty fields the
-  saved key is tested." When you tested a key you had just typed, the page says: "The key you
+- **Test key** "Asks the exchange what the key may do. Nothing is saved." On the page of an account
+  that has a key, it goes on: "With empty fields the saved key is tested." When you tested a key
+  you had just typed, the page says: "The key you
   typed was tested. It was not saved, and the page does not keep it: type it again to save it."
 - Texts of errors that the plugin keeps or shows are cleaned of the account's key first.
 

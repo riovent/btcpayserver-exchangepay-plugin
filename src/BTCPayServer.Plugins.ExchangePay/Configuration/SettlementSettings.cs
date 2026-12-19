@@ -78,7 +78,7 @@ public sealed class SettlementSettings
     /// <summary>The sum of the store's sales into one target asset in any 24 hours, in the same unit.</summary>
     public decimal MaxSaleValuePerDay { get; set; } = 10000m;
 
-    /// <summary>A sale is not sent when the price is further than this from the expected one.</summary>
+    /// <summary>A sale is not sent when the price is more than this below the expected one; a higher price never stops it.</summary>
     public decimal MaxPriceGapPercent { get; set; } = 2m;
 
     /// <summary>The smallest transfer of the target asset. 0: only the exchange's own minimum applies.</summary>

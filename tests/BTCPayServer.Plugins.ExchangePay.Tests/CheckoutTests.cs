@@ -31,7 +31,7 @@ namespace BTCPayServer.Plugins.ExchangePay.Tests;
 public sealed class CheckoutTests(TestDatabase database) : IClassFixture<TestDatabase>
 {
     private const string BusyText = "All accounts are busy for USDT right now. Please try again in a moment or pick another asset.";
-    private const string LimitText = "This invoice can't switch to another network any more. Please use an address it already showed, or ask the merchant for a new invoice.";
+    private const string LimitText = "This invoice can't take another asset or network any more. Please pay to an address it already showed, or ask the merchant for a new invoice.";
     private const string PaidText = "A payment was already received for this invoice, so the network can't be changed any more.";
     private const string NoAmountText = "USDT can't be used for an invoice without a fixed amount.";
 
@@ -804,6 +804,32 @@ public sealed class CheckoutTests(TestDatabase database) : IClassFixture<TestDat
         Assert.Contains("USDT-EXCHANGEPAY: a payment left the invoice partly paid and no account was free for the amount still due. The payer has to pick the network again.",
             await checkout.InvoiceLogTextAsync(created.Id));
         Assert.Equal(60m, prompt.Calculate().Due);
+    }
+
+    [Fact]
+    public async Task After_a_renewal_that_found_no_account_the_payer_can_pick_again_even_at_a_limit_of_one()
+    {
+        await using var checkout = await Checkout.CreateAsync(database);
+        var host = checkout.Host;
+        var store = await ExactStoreAsync(checkout);
+        await host.SaveSettingsAsync(store.Id, s => s.MaxReservationsPerInvoice = 1);
+        var account = await host.AddAccountAsync(store.Id);
+        var created = await OpenedAsync(checkout, store, 100m);
+        var first = (await checkout.PickAsync(created.Id, "tron")).Details!;
+        Assert.Equal(PaymentRecordOutcome.Added, await host.Get<IPaymentRecorder>().AddAsync(Payment(checkout, created.Id, first, 40m)));
+        Assert.True((await host.Accounts.UpdateAsync(store.Id, account.Id, new AccountUpdate { Enabled = false })).Ok);
+        await checkout.Prompts.RenewExactAmountClaimsAsync(created.Id);
+        Assert.False((await checkout.DetailsAsync(created.Id)).HasSelection);
+
+        // The account is back. The claim the invoice had was given back, so the invoice holds nothing and the
+        // payer is not told that it "can't take another asset or network any more".
+        Assert.True((await host.Accounts.UpdateAsync(store.Id, account.Id, new AccountUpdate { Enabled = true })).Ok);
+        var again = await checkout.PickAsync(created.Id, "tron");
+
+        Assert.True(again.Ok, again.Message);
+        Assert.NotNull((await checkout.PromptAsync(created.Id)).Destination);
+        Assert.Equal(60m, Math.Floor(again.Details!.ExpectedAmount!.Value));
+        Assert.Single(await host.AllReservationsAsync(), r => r.Active);
     }
 
     [Fact]

@@ -291,22 +291,25 @@
                         }
                         @if (Model.CanSayNotHappened || Model.CanSayFailedAtExchange)
                         {
-                            <div class="alert alert-danger mb-0" id="WentNowhere">
+                            <div class="alert alert-danger mb-2" id="WentNowhere">
                                 <div>@StringLocalizer[PayoutWithdrawals.DidNotHappenWarningText, Model.ExchangeName]</div>
                                 @if (Model.Evidence is { } evidence)
                                 {
                                     <div class="mt-1" id="Evidence"><span data-sensitive>@StringLocalizer[evidence]</span></div>
                                 }
+                            </div>
+                            @* The two decisions stand under the red box and not in it: a red button on the box's red cannot be seen. *@
+                            <div class="d-flex flex-wrap gap-2" id="WentNowhereDecisions">
                                 @if (Model.CanSayNotHappened)
                                 {
-                                    <form method="post" asp-action="DidNotHappen" asp-route-storeId="@Model.StoreId" asp-route-rowId="@Model.Id" class="mt-2" id="DidNotHappenForm">
+                                    <form method="post" asp-action="DidNotHappen" asp-route-storeId="@Model.StoreId" asp-route-rowId="@Model.Id" id="DidNotHappenForm">
                                         <input type="hidden" name="seen" value="@Model.Seen" />
                                         <button type="submit" class="btn btn-sm btn-outline-danger" id="DidNotHappen" text-translate="true">It did not happen</button>
                                     </form>
                                 }
                                 @if (Model.CanSayFailedAtExchange)
                                 {
-                                    <form method="post" asp-action="FailedAtExchange" asp-route-storeId="@Model.StoreId" asp-route-rowId="@Model.Id" class="mt-2" id="FailedAtExchangeForm">
+                                    <form method="post" asp-action="FailedAtExchange" asp-route-storeId="@Model.StoreId" asp-route-rowId="@Model.Id" id="FailedAtExchangeForm">
                                         <input type="hidden" name="seen" value="@Model.Seen" />
                                         <button type="submit" class="btn btn-sm btn-outline-danger" id="FailedAtExchange" text-translate="true">It failed at the exchange</button>
                                     </form>
