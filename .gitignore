@@ -7,3 +7,5 @@ Plugins/packed
 *.DotSettings.user
 /publish/
 /packed/
+__pycache__/
+*.pyc

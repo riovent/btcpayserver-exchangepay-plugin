@@ -66,6 +66,24 @@ once, `npm ci` in `scripts/guide-checkout`. A scene names its picture
 (`GuidePictures.Save("accounts-list", page)`) and may show a part of the page only; the head of the
 script lists the choices. Without the variable the scenes run as tests like any other.
 
+## The video
+
+The home page and the page "The video, step by step" show one video, `assets/video/exchangepay-how-to-use.mp4`.
+It is made from the guide's own pictures: `_data/video.yml` is its storyboard, a list of slides
+with a title, a text and mostly one picture each, and `scripts/guide-video.py` draws the slides and
+joins them. The video has no sound, so that what it says can be read, searched and changed like the
+rest of the guide.
+
+```sh
+python3 scripts/guide-video.py --stills /tmp/slides   # every slide as a picture, to look at first
+python3 scripts/guide-video.py                        # the video and its poster, into assets/video
+```
+
+The script needs Python 3 with `weasyprint`, `pyyaml` and `pillow`, `pdftoppm` and `ffmpeg` with
+libx264. Make the video again after a picture it shows or the storyboard has changed, and commit
+the two files it writes. A picture that is too tall to read at once glides through its window; the
+storyboard's `from` and `to` cut a picture to the part worth showing.
+
 ## Publishing it
 
 The workflow `.github/workflows/guide.yml` builds the site and publishes it with GitHub Pages at

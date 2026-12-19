@@ -1,0 +1,177 @@
+# The storyboard of the guide's video.
+#
+# scripts/guide-video.py makes the video from this file and from the guide's pictures, and the page
+# start/video.md shows the same steps in writing. The video has no sound: what a slide says stands
+# on it.
+#
+# A slide has a title and a text. With "picture" it shows one of the files in assets/images
+# ("from" and "to" cut it to a part, counted in the picture's own pixels from its top; "whole" keeps
+# a large picture from gliding and shows all of it at once); with "steps"
+# it shows a numbered list; with "lines" it is a title slide. "page" is the page of the guide that
+# says more, as the file's path in this folder. "seconds" sets how long the slide stays; without it
+# the script works the time out from the length of the text.
+file: exchangepay-how-to-use.mp4
+poster: exchangepay-how-to-use.jpg
+title: How to use ExchangePay
+slides:
+  - title: ExchangePay
+    lines:
+      - A plugin for BTCPay Server
+      - Your customers pay an invoice straight into your own exchange account.
+    text: How to use it, step by step. The video has no sound. Every step is written on the screen.
+    seconds: 7
+
+  - title: How it works
+    text: >-
+      The checkout shows a deposit address of your exchange account, and the payer sends there.
+      The plugin reads the account, finds the deposit and records the payment on the invoice.
+      The money stays in your exchange account.
+    picture: how-it-works.svg
+    whole: true
+    page: index.md
+    seconds: 12
+
+  - title: Install the plugin
+    text: You need BTCPay Server 2.5.0 or later and the right to change the server's settings.
+    steps:
+      - Open Manage Plugins in BTCPay Server's menu.
+      - Find ExchangePay in the list and press Install.
+      - Restart the server when it asks you to.
+    page: start/installing.md
+    seconds: 10
+
+  - title: Find it in the store's menu
+    text: >-
+      After the restart every store has the entry ExchangePay under the plugins, and the Wallets
+      part of the menu has a place for your exchange accounts.
+    picture: wallets-menu.png
+    page: accounts/menu.md
+
+  - title: Choose your exchange
+    text: >-
+      Open ExchangePay, go to Accounts and press Add account. Then choose the exchange where your
+      account is.
+    picture: choose-exchange.png
+    page: accounts/adding.md
+
+  - title: Create an API key that can only read
+    text: >-
+      At the exchange, create an API key for the account. To take payments it only has to read
+      the account: give it no right to trade and none to withdraw. Paste the key and its secret
+      into the form.
+    picture: account-new.png
+    page: accounts/keys.md
+    seconds: 14
+
+  - title: Test the key, then save
+    text: >-
+      Test key asks the exchange what the key may do and saves nothing. The page does not keep a
+      tested key, so type it once more and press Save.
+    picture: key-test.png
+    page: accounts/adding.md
+
+  - title: Your accounts
+    text: >-
+      Each account has a line with its state. After saving, the server reads which assets and
+      networks the account offers.
+    picture: accounts-list.png
+    page: accounts/list.md
+
+  - title: Accept the assets you want
+    text: >-
+      On Assets, tick Accept for the assets payers may use, for example USDT, and press Save.
+      Each accepted asset becomes a payment method of the store.
+    picture: assets-list.png
+    page: assets-and-networks/accepting.md
+
+  - title: The settings can stay as they are
+    text: >-
+      The defaults work: one invoice holds one account at a time. Settings is where you change
+      how the store's invoices share its accounts.
+    picture: settings-store.png
+    to: 1500
+    page: settings/store.md
+
+  - title: Look at the Overview
+    text: >-
+      Overview says what still keeps the store from being paid, if anything, and leads to the
+      page that mends it. It also shows the rate of each accepted asset.
+    picture: overview.png
+    to: 1700
+    page: start/pages.md
+
+  - title: The payer picks a network
+    text: >-
+      Create an invoice as you always do. At the checkout the payer picks the asset and then the
+      network they will send on.
+    picture: checkout-networks.png
+    page: payments/checkout.md
+
+  - title: The payer sends to your account
+    text: >-
+      The checkout shows the amount, a QR code and the deposit address of your exchange account
+      on that network.
+    picture: checkout-address.png
+    page: payments/checkout.md
+
+  - title: The invoice is paid
+    text: >-
+      The payment is recorded as soon as the exchange reports the deposit, and it counts as
+      settled when the exchange calls the deposit final. The invoice shows the deposit.
+    picture: invoice-exchange-deposits.png
+    page: payments/invoice.md
+
+  - title: A light for every account
+    text: >-
+      The Wallets menu shows each account with a light. Green: no trouble. Red: somebody has to
+      look. Grey: nothing is paid there. A network the exchange has closed stands under its
+      account in red.
+    picture: wallets-menu-open.png
+    page: accounts/menu.md
+    seconds: 12
+
+  - title: Deposits that wait for you
+    text: >-
+      A deposit that could not be matched to one invoice waits on the Deposits page. You credit
+      it to an invoice yourself, or set it aside.
+    picture: deposits-to-decide.png
+    to: 1000
+    page: payments/deposits.md
+
+  - title: "More, when you switch it on: gift cards"
+    text: >-
+      A payer can pay with a gift card of the exchange: a Binance Gift Card or a WhiteBIT Code.
+      The plugin redeems it into your account. Off until you switch it on.
+    picture: gift-cards-list.png
+    page: payments/gift-cards.md
+
+  - title: "More, when you switch it on: settlement"
+    text: >-
+      The plugin can sell what arrived for one asset and send it to your main account. Off until
+      you switch it on, and the key then needs more rights.
+    picture: settlement-page.png
+    to: 1500
+    page: settlement/index.md
+
+  - title: "More, when you switch it on: payouts"
+    text: >-
+      BTCPay Server's payouts and refunds can be paid from an exchange account, by a withdrawal
+      to the recipient's address.
+    picture: payout-send.png
+    page: payouts/index.md
+
+  - title: When something is wrong
+    text: >-
+      The Overview names what is wrong and where to mend it. The guide's page "When something is
+      wrong" lists the messages and what to do.
+    picture: overview-setup-problems.png
+    page: troubleshooting.md
+
+  - title: The whole guide
+    lines:
+      - Every page, every setting and every exchange, with pictures
+      - riovent.github.io/btcpayserver-exchangepay-plugin
+    text: >-
+      ExchangePay is experimental. Make one small test payment at each exchange you connect
+      before you rely on it.
+    seconds: 10

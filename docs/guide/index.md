@@ -32,6 +32,13 @@ assets the server needs no wallet and no node.
 > Selling, sending, payouts and gift cards move money, and they are newer than the rest. Read
 > [Status and limits]({% link limits.md %}) before you use it, and test with small amounts.
 
+## The video
+
+{% include video.html caption="How to use ExchangePay, from installing it to a paid invoice. The video has no sound: every step is written on the screen." %}
+
+[The same steps in writing]({% link start/video.md %}) ·
+[The video as a file]({{ '/assets/video/' | append: site.data.video.file | relative_url }})
+
 ## What the plugin does
 
 Receiving is all the plugin does until you switch more on. For receiving, it uses the key to read

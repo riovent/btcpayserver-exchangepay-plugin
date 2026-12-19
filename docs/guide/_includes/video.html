@@ -1,0 +1,14 @@
+{%- comment -%}
+  The guide's video with its poster picture. _data/video.yml names the two files in assets/video.
+  caption: the line under the video.
+{%- endcomment -%}
+{%- assign video_file = '/assets/video/' | append: site.data.video.file | relative_url -%}
+<figure class="guide-video">
+  <video controls preload="metadata" playsinline poster="{{ '/assets/video/' | append: site.data.video.poster | relative_url }}" style="width: 100%; height: auto; border: 1px solid #d9dee4; border-radius: 6px">
+    <source src="{{ video_file }}" type="video/mp4">
+    Your browser does not play this video here. <a href="{{ video_file }}">Open the video file.</a>
+  </video>
+  {%- if include.caption %}
+  <figcaption>{{ include.caption | escape }}</figcaption>
+  {%- endif %}
+</figure>

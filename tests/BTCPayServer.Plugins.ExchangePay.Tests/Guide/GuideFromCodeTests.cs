@@ -105,4 +105,27 @@ public sealed class GuideFromCodeTests
         var unused = pictures.Except(named.Select(use => use.Picture)).Except(["exchangepay-logo.svg"]).ToArray();
         Assert.True(unused.Length == 0, "Pictures no page names: " + string.Join(", ", unused));
     }
+
+    [Fact]
+    public void The_video_s_storyboard_names_pictures_and_pages_of_the_guide_and_its_two_files_lie_there()
+    {
+        var storyboard = File.ReadAllText(PathOf("_data/video.yml"));
+        string[] All(string key) => Regex.Matches(storyboard, $@"^\s+{key}: (\S+)\s*$", RegexOptions.Multiline)
+            .Select(match => match.Groups[1].Value).ToArray();
+        string One(string key) => Regex.Match(storyboard, $@"^{key}: (\S+)\s*$", RegexOptions.Multiline).Groups[1].Value;
+
+        var pictures = All("picture");
+        Assert.NotEmpty(pictures);
+        Assert.All(pictures, picture => Assert.True(File.Exists(PathOf("assets/images/" + picture)), $"The storyboard names the picture {picture}, which is not in assets/images."));
+
+        var pages = All("page");
+        Assert.NotEmpty(pages);
+        Assert.All(pages, page => Assert.True(File.Exists(PathOf(page)), $"The storyboard names the page {page}, which is not in the guide."));
+
+        // The video and its poster are made by scripts/guide-video.py and lie where the pages look for them.
+        Assert.True(File.Exists(PathOf("assets/video/" + One("file"))), "The video named by the storyboard is not in assets/video.");
+        Assert.True(File.Exists(PathOf("assets/video/" + One("poster"))), "The poster named by the storyboard is not in assets/video.");
+        Assert.Contains("{% include video.html", File.ReadAllText(PathOf("index.md")), StringComparison.Ordinal);
+        Assert.Contains("{% include video.html", File.ReadAllText(PathOf("start/video.md")), StringComparison.Ordinal);
+    }
 }
